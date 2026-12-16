@@ -545,6 +545,11 @@ pub fn run_tui(cfg: TuiConfig) -> io::Result<()> {
                         sampling.temperature = t;
                         if t <= 0.0 {
                             sampling.repeat_penalty = 1.0;
+                        } else if sampling.top_k == 0 {
+                            sampling.top_k = 40;
+                            sampling.top_p = 0.9;
+                            sampling.min_p = 0.05;
+                            sampling.repeat_penalty = 1.1;
                         }
                         writeln!(out, "{FG_DIM}temperature -> {:.2}{RESET}\n", sampling.temperature)?;
                     } else {

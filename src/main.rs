@@ -1745,7 +1745,14 @@ fn cmd_app(args: &[String]) {
 }
 
 fn cmd_tui(args: &[String]) {
-    let opts = CliOpts::parse_allow_auto_model(args);
+    let mut opts = CliOpts::parse_allow_auto_model(args);
+    if !opts.temp_explicit {
+        opts.sampling.temperature = 0.7;
+        opts.sampling.top_k = 40;
+        opts.sampling.top_p = 0.9;
+        opts.sampling.min_p = 0.05;
+        opts.sampling.repeat_penalty = 1.1;
+    }
     let (mode, head_strategy) = opts.engine_and_head_mode();
     let cache_dir = opts
         .kv_cache_dir

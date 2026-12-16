@@ -9,8 +9,9 @@ All notable changes to BeeBit are documented in this file.
 - **LAN admin endpoint guard:** When bound to `0.0.0.0`, mutating/admin `/api/beebit/*` routes (`pull`, `pull/status`, `hf`, `select`, `gpu`, `thermal`) require loopback or a verified `--api-key` Bearer token (`403` otherwise); `/api/beebit/browse` remains strictly loopback-only.
 
 ### Fixed
-- **Perplexity (`beebit ppl`) BOS parity:** Tokenize evaluation text with the model's BOS rule and replace chunk start with BOS to match `llama-perplexity` chunk boundaries (`Llama-3.2-3B` PPL matches `llama-perplexity` within `0.01%`).
-- **Faster `beebit ppl`:** Batch-prefill the unscored first half of each chunk via `prefill_tokens_logits` (~2x faster PPL with identical scored logits) and reject `--ctx-size < 4`.
+- **Perplexity (`beebit ppl`) BOS parity & full-chunk batching:** Tokenize evaluation text with the model's BOS rule and evaluate full chunks via decode-exact batched layer forward (`eval_chunk_nlls`), matching `llama-perplexity b13378` within `±0.04%` on Llama/Qwen2.5 (`20×512` WikiText-2) while running `12%–22%` faster than `llama-perplexity` on 3B–8B models.
+- **Web UI, TUI & OpenAI chat sampling defaults:** Switched interactive chat default from greedy `t=0.0` (`repeat_penalty=1.0`, which caused repetition loops on small models like Qwen3-0.6B) to `t=0.7`, `top_k=40`, `top_p=0.9`, `min_p=0.05`, `repeat_penalty=1.1` (still toggleable to `t=0.0` greedy in 1 click).
+- **Web UI QA hardening:** Fixed chat ID uniqueness, stream abort handling on empty turns and chat switches, control locking during streaming, strict markdown bullet lists, narrow `640px` layout (`+ New` mobile button, `0px` horizontal overflow), and visible error messages on model/GPU switch failures.
 - **Bind-all desktop launch URL:** Opening `beebit app --host 0.0.0.0` now launches the browser on `http://127.0.0.1:<port>/` instead of unconnectable `0.0.0.0`.
 - **Instant loading screen polish:** Match `#111112` dark charcoal theme, embed the Sliced Speed Bee SVG favicon, and validate `Host` headers on the temporary startup listener.
 

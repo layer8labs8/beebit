@@ -49,6 +49,15 @@ REPORT_JSON = OUTDIR / "beebit_v091_results.json"
 
 PPL_CHUNKS = int(os.environ.get("BEEBIT_PPL_CHUNKS", "20"))
 PPL_CTX = 512
+BENCH_REPS = int(os.environ.get("BEEBIT_BENCH_REPS", "3"))
+MODEL_FILTER = {
+    x.strip().lower()
+    for x in os.environ.get("BEEBIT_MODELS", "").split(",")
+    if x.strip()
+}
+INCLUDE_BITNET = os.environ.get("BEEBIT_INCLUDE_BITNET", "1") == "1"
+RUN_SECURITY = os.environ.get("BEEBIT_RUN_SECURITY", "1") == "1"
+SKIP_TESTS = os.environ.get("BEEBIT_SKIP_TESTS", "0") == "1"
 
 MODELS = [
     {
@@ -294,12 +303,15 @@ def step_build_and_test():
     bin_bytes = beebit_bin.stat().st_size
     bin_warns = sum(1 for l in p_bin.stdout.splitlines() if l.startswith("warning:"))
 
-    t1 = time.time()
-    p_so = run("cargo build --profile release-dll -p beebit-ffi", cwd=src_dir, env=env, timeout=600, check=True)
-    so_s = time.time() - t1
-    so_path = src_dir / "target" / "release-dll" / "libbeebit.so"
-    so_bytes = so_path.stat().st_size
-    so_warns = sum(1 for l in p_so.stdout.splitlines() if l.startswith("warning:"))
+    if not SKIP_TESTS:
+        t1 = time.time()
+        p_so = run("cargo build --profile release-dll -p beebit-ffi", cwd=src_dir, env=env, timeout=600, check=True)
+        so_s = time.time() - t1
+        so_path = src_dir / "target" / "release-dll" / "libbeebit.so"
+        so_bytes = so_path.stat().st_size
+        so_warns = sum(1 for l in p_so.stdout.splitlines() if l.startswith("warning:"))
+    else:
+        so_s, so_bytes, so_warns = 0.0, 0, 0
     ver_out = run([str(beebit_bin), "--version"]).stdout.strip()
 
     RESULTS["versions"]["beebit"] = ver_out
@@ -318,21 +330,22 @@ def step_build_and_test():
         f"libbeebit.so={so_bytes/(1024*1024):.3f} MiB ({so_warns} warn)"
     )
 
-    p_simd = run("cargo test --release -- --skip test_opencl_gpu", cwd=src_dir, env=env, timeout=600, check=True)
-    simd_sum = [l.strip() for l in p_simd.stdout.splitlines() if "test result:" in l]
-    env_sc = env.copy()
-    env_sc["BEEBIT_SCALAR"] = "1"
-    p_sc = run("cargo test --release -- --skip test_opencl_gpu", cwd=src_dir, env=env_sc, timeout=600, check=True)
-    sc_sum = [l.strip() for l in p_sc.stdout.splitlines() if "test result:" in l]
-    RESULTS["tests"] = {"simd": simd_sum, "scalar": sc_sum}
-    log(f"Tests PASS! SIMD={simd_sum} | Scalar={sc_sum}")
+    if not SKIP_TESTS:
+        p_simd = run("cargo test --release -- --skip test_opencl_gpu", cwd=src_dir, env=env, timeout=600, check=True)
+        simd_sum = [l.strip() for l in p_simd.stdout.splitlines() if "test result:" in l]
+        env_sc = env.copy()
+        env_sc["BEEBIT_SCALAR"] = "1"
+        p_sc = run("cargo test --release -- --skip test_opencl_gpu", cwd=src_dir, env=env_sc, timeout=600, check=True)
+        sc_sum = [l.strip() for l in p_sc.stdout.splitlines() if "test result:" in l]
+        RESULTS["tests"] = {"simd": simd_sum, "scalar": sc_sum}
+        log(f"Tests PASS! SIMD={simd_sum} | Scalar={sc_sum}")
     return beebit_bin, hw["physical_cores"], hw["vcpus"]
 
 
 def step_install_tools():
     log("=== 2. Installing Prerequisites (llama.cpp, Ollama, WikiText-2) ===")
     if IN_KAGGLE:
-        run("apt-get update -qq && apt-get install -y -qq zstd", timeout=300, check=True)
+        run("apt-get update -qq || sleep 5 && apt-get update -qq || true; apt-get install -y -qq zstd", timeout=300, check=True)
     if not shutil.which("ollama"):
         run("curl -fsSL https://ollama.com/install.sh | sh", timeout=300, check=True)
     ol_ver = run("ollama --version").stdout.strip().splitlines()[-1]
@@ -436,13 +449,14 @@ def run_llama_bench(llama_bin, model_path, threads, pp, tg, reps=3):
     return res, p.returncode
 
 
-def run_abba_speed(beebit_bin, llama_bench, model_path, threads, pp, tg):
+def run_abba_speed(beebit_bin, llama_bench, model_path, threads, pp, tg, reps=BENCH_REPS):
     """Fair ABBA order: llama -> beebit(turbo-dense) -> beebit(dense) -> beebit(turbo-dense) -> llama."""
-    l1, _ = run_llama_bench(llama_bench, model_path, threads, pp=pp, tg=tg, reps=3)
-    td1, _ = run_beebit_bench(beebit_bin, model_path, threads, "turbo-dense", pp=pp, tg=tg, reps=3)
-    d1, _ = run_beebit_bench(beebit_bin, model_path, threads, "dense", pp=pp, tg=tg, reps=3)
-    td2, _ = run_beebit_bench(beebit_bin, model_path, threads, "turbo-dense", pp=pp, tg=tg, reps=3)
-    l2, _ = run_llama_bench(llama_bench, model_path, threads, pp=pp, tg=tg, reps=3)
+    log(f"ABBA speed start [{model_path.name} | -t {threads} | pp{pp}/tg{tg} | reps={reps}]...")
+    l1, _ = run_llama_bench(llama_bench, model_path, threads, pp=pp, tg=tg, reps=reps)
+    td1, _ = run_beebit_bench(beebit_bin, model_path, threads, "turbo-dense", pp=pp, tg=tg, reps=reps)
+    d1, _ = run_beebit_bench(beebit_bin, model_path, threads, "dense", pp=pp, tg=tg, reps=reps)
+    td2, _ = run_beebit_bench(beebit_bin, model_path, threads, "turbo-dense", pp=pp, tg=tg, reps=reps)
+    l2, _ = run_llama_bench(llama_bench, model_path, threads, pp=pp, tg=tg, reps=reps)
 
     pp_k, tg_k = f"pp{pp}", f"tg{tg}"
     out = {"threads": threads, "pp_key": pp_k, "tg_key": tg_k}
@@ -476,6 +490,7 @@ def run_ppl_pair(beebit_bin, llama_ppl_bin, model_path, wt_txt, threads, chunks=
     lib_dir = str(pathlib.Path(llama_ppl_bin).parent)
     env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env.get('LD_LIBRARY_PATH', '')}"
 
+    log(f"PPL [{model_path.name}]: starting llama-perplexity ({chunks}x{ctx}, -t {threads})...")
     t0 = time.time()
     p_l = run(
         [
@@ -490,6 +505,7 @@ def run_ppl_pair(beebit_bin, llama_ppl_bin, model_path, wt_txt, threads, chunks=
     m_l = re.search(r"Final estimate:\s*PPL\s*=\s*([0-9.]+)\s*\+/-\s*([0-9.]+)", p_l.stdout)
     llama_ppl = float(m_l.group(1)) if m_l else None
     llama_se = float(m_l.group(2)) if m_l else None
+    log(f"PPL [{model_path.name}]: llama-perplexity done -> {llama_ppl} +/- {llama_se} in {llama_s}s; starting beebit ppl...")
 
     t1 = time.time()
     p_b = run(
@@ -748,11 +764,15 @@ def main():
     models_dir.mkdir(parents=True, exist_ok=True)
     write_reports()
 
+    selected = [
+        s for s in MODELS
+        if not MODEL_FILTER or s["short"].lower() in MODEL_FILTER or s["name"].lower() in MODEL_FILTER
+    ]
     try:
-        for idx, spec in enumerate(MODELS):
+        for idx, spec in enumerate(selected):
             name = spec["name"]
             fpath = models_dir / spec["filename"]
-            log(f"=== Model {idx + 1}/{len(MODELS)}: {name} ===")
+            log(f"=== Model {idx + 1}/{len(selected)}: {name} ===")
             m_res = {}
             RESULTS["models"][name] = m_res
             try:
@@ -774,7 +794,7 @@ def main():
                     m_res["ollama"] = bench_ollama_vs_beebit(
                         beebit_bin, fpath, spec["short"], threads=vcpu_t,
                         ollama_proc=ollama_proc, ollama_env=ollama_env,
-                        num_predict=spec["ollama_n"], run_security=(idx == 0),
+                        num_predict=spec["ollama_n"], run_security=(RUN_SECURITY and idx == 0),
                     )
                     write_reports()
             except Exception as e:
@@ -786,7 +806,8 @@ def main():
                     fpath.unlink()
 
         # BitNet b1.58 2B 20-chunk WikiText-2 PPL
-        try:
+        if INCLUDE_BITNET:
+          try:
             log("=== BitNet-b1.58-2B-4T 20-chunk WikiText-2 PPL ===")
             run([str(beebit_bin), "pull", "bitnet-2b", "--dir", str(models_dir)], timeout=300, check=True)
             bn_path = models_dir / "BitNet-b1.58-2B-4T-i2_s.gguf"
@@ -813,7 +834,7 @@ def main():
                 log(f"BitNet 2B PPL ({PPL_CHUNKS}x{PPL_CTX}): {m_bn.group(1)} +/- {m_bn.group(2)} ({bn_s}s)")
             if bn_path.exists():
                 bn_path.unlink()
-        except Exception as e:
+          except Exception as e:
             log(f"ERROR on BitNet PPL: {e}")
             RESULTS["errors"].append(f"BitNet PPL: {e}")
         write_reports()

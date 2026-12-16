@@ -1767,10 +1767,10 @@ pub fn resolve_endpoint_sampling(
         match endpoint {
             ApiEndpoint::OpenAi => {
                 defaults.temperature = 1.0;
-                defaults.top_k = 0;
-                defaults.top_p = 1.0;
-                defaults.min_p = 0.0;
-                defaults.repeat_penalty = 1.0;
+                defaults.top_k = 40;
+                defaults.top_p = 0.95;
+                defaults.min_p = 0.05;
+                defaults.repeat_penalty = 1.1;
             }
             ApiEndpoint::Ollama => {
                 defaults.temperature = 0.8;

@@ -553,7 +553,7 @@
     </div>
   </div>
   <div class="settings-bar" id="settings-bar">
-    <label class="setting-field">temp <input type="number" id="in-temp" min="0" max="2" step="0.1" value="0.0" style="width:62px"></label>
+    <label class="setting-field">temp <input type="number" id="in-temp" min="0" max="2" step="0.1" value="0.7" style="width:62px"></label>
     <label class="setting-field">max tokens <input type="number" id="in-max" min="16" max="4096" step="32" value="512" style="width:74px"></label>
     <label class="setting-field" style="flex:1;min-width:200px">system <input type="text" id="in-sys" placeholder="Optional system prompt..." style="width:100%"></label>
   </div>
@@ -569,7 +569,7 @@
           <button class="ctrl-pill" id="btn-models" title="Open local .gguf file or download from HuggingFace / URL">+ Models</button>
           <button class="ctrl-pill" id="btn-gpu" title="Toggle CPU vs OpenCL GPU backend">CPU</button>
           <button class="ctrl-pill" id="btn-thermal" title="Cycle CPU thermal profile (Performance / Balanced / Cool)">Perf</button>
-          <button class="ctrl-pill" id="btn-temp-quick" title="Toggle greedy (0.0) vs sampled (0.7)">t=0.0</button>
+          <button class="ctrl-pill" id="btn-temp-quick" title="Toggle sampled (0.7) vs greedy (0.0)">t=0.7</button>
         </div>
         <button class="send-btn" id="btn-send" title="Send (Enter)">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
@@ -1300,18 +1300,27 @@ async function sendOrStop() {
   const tStart = performance.now();
   let streamedTokens = 0;
 
+  const reqTemp = Math.min(2, Math.max(0, parseFloat(elInTemp.value || '0') || 0));
+  const reqBody = {
+    model: elModelSel.value || (state.status && state.status.model) || 'beebit',
+    stream: true,
+    temperature: reqTemp,
+    max_tokens: Math.min(4096, Math.max(1, parseInt(elInMax.value || '512', 10) || 512)),
+    messages: payloadMsgs,
+  };
+  if (reqTemp > 0) {
+    reqBody.top_k = 40;
+    reqBody.top_p = 0.9;
+    reqBody.min_p = 0.05;
+    reqBody.repeat_penalty = 1.1;
+  }
+
   try {
     const resp = await fetch('/v1/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: state.abortCtrl.signal,
-      body: JSON.stringify({
-        model: elModelSel.value || (state.status && state.status.model) || 'beebit',
-        stream: true,
-        temperature: Math.min(2, Math.max(0, parseFloat(elInTemp.value || '0') || 0)),
-        max_tokens: Math.min(4096, Math.max(1, parseInt(elInMax.value || '512', 10) || 512)),
-        messages: payloadMsgs,
-      }),
+      body: JSON.stringify(reqBody),
     });
     if (!resp.ok) {
       const errTxt = await resp.text();

@@ -1,7 +1,7 @@
 # BeeBit Roadmap
 
-State: **v0.9.0**, verified on Windows x86-64 (i7-8565U, 8T) and Cloud Linux x86-64 (Xeon, 4 vCPU,
-[bench_results/kaggle_v0.9.0_linux_cpu.md](bench_results/kaggle_v0.9.0_linux_cpu.md)).
+State: **v0.9.1**, verified on Windows x86-64 (i7-8565U, 8T) and Cloud Linux x86-64 (Xeon, 2C/4T,
+[bench_results/kaggle_v0.9.1_linux_cpu.md](bench_results/kaggle_v0.9.1_linux_cpu.md)).
 
 | model (turbo-dense / dense) | pp512 vs llama.cpp | tg128 vs llama.cpp | PPL vs llama.cpp |
 | --- | ---: | ---: | ---: |
@@ -162,6 +162,15 @@ Speed and quality claims are always checked with `scripts/compare.ps1`.
 - **Hardening (`F1–F6`):** `Utf8Stream` split multi-byte safety (`0` `U+FFFD`), strict localhost CORS/Origin + `--api-key` Bearer auth, `beebit serve` greedy `turbo-dense` + `SubspaceTopK` sampling, full Ollama compatibility (`/api/tags`, `/api/ps`, `/api/show`, `/api/version`, `HEAD /`, live dynamic switching), laptop thermal profiles (`--thermal performance|balanced|cool`, `--cool-ms`), `F16/BF16/F32 -> Q8` tiles, `pull` filename sanitization + HTTPS enforcement, and `beebit_version` / `beebit_abi_version`.
 - **Cloud Linux verification (0.6B–8B + BitNet 2B):** beat `llama.cpp b13338` on 3B/4B/7B/8B (`+50%…+62%` prefill, `+4.5%…+14.2%` decode, WikiText-2 PPL within `+0.23%…+2.46%`), beat Ollama on HTTP (`+65%` on 0.6B, `+56%` on 1B, `+17%` on 8B), and beat `bitnet.cpp` by `+67.2%` on decode.
 - **Cross-platform CI & Releases:** Windows x64, static Linux x64 (`musl` binary + `glibc` `libbeebit.so`), and native Apple Silicon macOS ARM64 (`macos-latest`).
+
+---
+
+## v0.9.1 — Security Hardening, Fair 20-Chunk Benchmarks, UI QA & Attested Release [DONE]
+
+- **HTTP Security:** Strict `Host` header DNS-rebinding guard (`403` on non-allowlisted hosts, `400` on missing/duplicate `Host`, supports `beebit.localhost`) and LAN admin endpoint isolation (`/api/beebit/*` restricted to loopback or verified `--api-key` on `0.0.0.0`).
+- **BOS-Matched Batched `beebit ppl`:** Verified over **20 chunks × 512 ctx** on WikiText-2 across 0.6B–8B (`±0.02%…±0.04%` vs `llama-perplexity b13378` on Llama/Qwen2.5, `12%–22%` faster wall-clock on 3B–8B) + fair `-t 2` & `-t 4` ABBA benchmarks (`scripts/kaggle_bench_v091.py`).
+- **Desktop First-Run & UI QA:** Double-click `beebit.exe` starter-model prompt + instant dark `#111112` loading screen, interactive `t=0.7`/`top_k=40`/`repeat_penalty=1.1` chat defaults, 10-flow headless Edge QA (`0` console errors), plus `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and honest macOS (`xattr` / CPU-only NEON) docs.
+- **Public Signed Provenance:** GitHub Actions `actions/attest-build-provenance@v2` verified via `gh attestation verify`.
 
 ---
 

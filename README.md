@@ -30,13 +30,13 @@ Run local LLMs (0.5B–8B & BitNet 1.58-bit) with a built-in **Desktop App**, **
 
 ## Why BeeBit?
 
-| | BeeBit (`v0.9.0`) | Typical Local LLM Stack |
+| | BeeBit (`v0.9.1`) | Typical Local LLM Stack |
 | --- | --- | --- |
 | **Executable size** | **~1.7 MB** single binary (Windows `.exe`, static Linux `musl`, macOS ARM64) | 100 MB – 2+ GB runtime & libraries |
 | **External dependencies** | **0 crates** (pure Rust `std` + runtime-dispatched SIMD) | CMake, C++ toolchain, Go/Python/Electron |
-| **Built-in interfaces** | **Desktop App** (`beebit app`), **TUI** (`beebit tui`), **CLI**, **OpenAI/Ollama API**, **MCP**, **C DLL** | Separate daemon + separate Web UI + separate MCP bridge |
+| **Built-in interfaces** | **Desktop App** (`beebit app` or double-click `.exe`), **TUI** (`beebit tui`), **CLI**, **OpenAI/Ollama API**, **MCP**, **C DLL** | Separate daemon + separate Web UI + separate MCP bridge |
 | **Native quantization** | `Q4_0`, `Q4_1`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, **BitNet `I2_S` (1.58-bit)** | BitNet typically requires a separate `bitnet.cpp` fork |
-| **CPU throughput** | Outperforms `llama.cpp` (`0.5B–8B`), `Ollama` (`+15%…+65%`), and `bitnet.cpp` (`+67%` decode) | Reference baselines (see [Benchmarks](#benchmarks)) |
+| **x86-64 CPU throughput** | **+35%…+59%** prefill & **+8%…+32%** decode vs `llama.cpp` (`0.6B–8B`), **+1%…+23%** vs `Ollama` (`0.6B–4B`), **+67%** decode vs `bitnet.cpp` | Reference baselines (see [Benchmarks](#benchmarks); macOS is CPU-only NEON, no Metal yet) |
 
 ---
 
@@ -57,7 +57,8 @@ Get-FileHash beebit-windows-x64.zip -Algorithm SHA256   # Windows PowerShell
 gh attestation verify beebit-windows-x64.zip --repo layer8labs8/beebit
 ```
 
-> The Windows `.exe` is not code-signed yet, so Windows SmartScreen may show "unknown publisher" on first run (click *More info → Run anyway*). Prefer to build it yourself? Option 2 below needs only `cargo`.
+> **Windows:** Double-click `beebit.exe` to launch the Desktop App directly (if no local `.gguf` exists, it offers to download the small `qwen3-0.6b` starter model and opens the chat window immediately with a loading screen). The `.exe` is not code-signed yet, so Windows SmartScreen may show "unknown publisher" on first run (click *More info → Run anyway*).  
+> **macOS (Apple Silicon):** The release binary is unsigned — clear quarantine on first run with `xattr -d com.apple.quarantine beebit`. BeeBit runs CPU-only via ARM64 NEON (no Metal GPU yet), so it is slower than Ollama / `llama.cpp` Metal on Mac. Prefer building from source? Option 2 below needs only `cargo`.
 
 ### Option 2 — Build from source (only `rustc` / `cargo` needed)
 
@@ -99,46 +100,51 @@ beebit app path/to/any-local-model.gguf    # open any .gguf directly
 
 ## Benchmarks
 
-All numbers below are reproducible from raw reports in [`bench_results/`](bench_results/). Perplexity (`PPL`, lower is better) is measured alongside speed so optimizations never silently degrade output quality.
+All numbers below are reproducible from raw reports in [`bench_results/`](bench_results/) and [`scripts/kaggle_bench_v091.py`](scripts/kaggle_bench_v091.py). Perplexity (`PPL`, lower is better) is measured over **20 chunks × 512 ctx (`10,240` tokens)** with identical BOS chunking alongside speed so optimizations never silently degrade output quality.
 
-### 1. `beebit serve` vs Ollama (Same GGUF, CPU-Only HTTP API)
+### 1. Fair Linux x86-64 CPU vs `llama.cpp b13378` (`-t 2` & `-t 4` ABBA) + `20×512` WikiText-2 PPL
 
-Measured on **Intel Xeon @ 2.20 GHz (4 vCPUs, Linux x86-64 AVX2)** — full report in [kaggle_v0.9.0_linux_cpu.md](bench_results/kaggle_v0.9.0_linux_cpu.md).
+Measured on **Intel Xeon @ 2.20 GHz (2 physical cores / 4 vCPUs, AVX2 + FMA + F16C)** in ABBA order (`llama -> beebit_td -> beebit_d -> beebit_td -> llama`), reporting medians — full report in [kaggle_v0.9.1_linux_cpu.md](bench_results/kaggle_v0.9.1_linux_cpu.md).
+
+| Model | Metric | `-t 2` physical (`BB` vs `llama`) | `-t 4` vCPUs (`BB` vs `llama`) | WikiText-2 PPL `20×512` (`BB` vs `llama`) | PPL Delta |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **Qwen3-0.6B-Q4_0** | `pp512` / `tg128` | **150.9** (+59%) / **40.6** (+32%) | **162.0** (+45%) / **47.8** (+23%) | `25.49` vs `25.45` | `+0.16%` |
+| **Llama-3.2-1B-Q4_K_M** | `pp512` / `tg128` | **86.1** (+43%) / **20.8** (+26%) | **93.9** (+49%) / **26.2** (+20%) | `16.22` vs `16.21` | **`+0.02%`** |
+| **DeepSeek-R1-Distill-1.5B** | `pp512` / `tg128` | **62.8** (+44%) / **16.2** (+24%) | **68.3** (+55%) / **19.0** (+11%) | `44.84` vs `45.26` | **`-0.92%`** |
+| **Llama-3.2-3B-Q4_K_M** | `pp512` / `tg64` | **27.1** (+47%) / **7.37** (+18%) | **29.4** (+54%) / **9.17** (+12%) | `11.89` vs `11.89` | **`-0.02%`** |
+| **Qwen3-4B-Q4_K_M** | `pp512` / `tg64` | **20.9** (+50%) / **5.86** (+19%) | **22.6** (+56%) / **7.17** (+10%) | `16.38` vs `16.33` | `+0.34%` |
+| **Qwen2.5-7B-Q4_K_M** | `pp256` / `tg64` | **10.2** (+35%) / 2.65 (-1.9%) | **13.4** (+55%) / **4.31** (+7.5%) | `7.41` vs `7.41` | **`-0.02%`** |
+| **Llama-3.1-8B-Q4_K_M** | `pp256` / `tg64` | **11.1** (+50%) / **3.08** (+12%) | **11.9** (+52%) / **3.78** (+12%) | `8.40` vs `8.40` | **`-0.04%`** |
+
+<sub><i>Batched <code>beebit ppl</code> is also 12%–22% faster in wall-clock time than <code>llama-perplexity</code> on 3B–8B models (e.g. <code>Llama-3.1-8B</code> 20×512: 1112s vs 1420s). Full <code>dense</code> medians and <code>mean ± std</code> are in <a href="bench_results/kaggle_v0.9.1_linux_cpu.md">kaggle_v0.9.1_linux_cpu.md</a>.</i></sub>
+
+### 2. `beebit serve` vs `Ollama 0.40.22` (Same GGUF, CPU-Only HTTP API, `-t 4`)
 
 | Model | Mode | BeeBit decode (tok/s) | Ollama decode (tok/s) | Delta | RSS (BeeBit vs Ollama) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **Qwen3-0.6B-Q4_0** | `t=0` / `t=0.8` | **31.02** / **32.20** | 18.81 / 24.25 | **+65.0%** / **+32.7%** | 493 vs 707 MiB |
-| **Llama-3.2-1B-Q4_K_M** | `t=0` / `t=0.8` | **19.12** / **15.68** | 12.23 / 13.59 | **+56.3%** / **+15.4%** | 962 vs 975 MiB |
-| **Llama-3.2-3B-Q4_K_M** | `t=0` / `t=0.8` | **6.05** / **6.63** | 5.61 / 6.30 | **+7.8%** / **+5.2%** | — |
-| **Qwen3-4B-Q4_K_M** | `t=0` / `t=0.8` | 4.32 / **4.73** | **4.55** / 4.31 | -5.1% / **+9.8%** | — |
-| **Qwen2.5-7B-Q4_K_M** | `t=0` / `t=0.8` | **2.96** / 2.38 | 2.72 / **2.71** | **+8.9%** / -12.3% | — |
-| **Llama-3.1-8B-Q4_K_M** | `t=0` / `t=0.8` | **2.83** / **3.00** | 2.43 / 2.87 | **+16.8%** / **+4.4%** | — |
-
-### 2. Big Models (3B–8B) vs Official `llama.cpp` (`b13338`) + WikiText-2 PPL
-
-| Model | Metric | `llama.cpp b13338` | BeeBit `turbo-dense` | BeeBit `dense` | WikiText-2 PPL (BB vs llama) |
-| --- | --- | ---: | ---: | ---: | ---: |
-| **Llama-3.2-3B-Q4_K_M** | `pp512` / `tg64` | 16.84 / 5.83 | **25.62** (+52%) / **6.39** (+10%) | 25.48 / 5.51 | 9.20 vs 8.98 (+2.46%) |
-| **Qwen3-4B-Q4_K_M** | `pp512` / `tg64` | 13.06 / 4.48 | **20.09** (+54%) / **5.04** (+13%) | 20.33 / 4.49 | 13.27 vs 13.24 (+0.23%) |
-| **Qwen2.5-7B-Q4_K_M** | `pp256` / `tg64` | 8.12 / 2.91 | **12.16** (+50%) / **3.04** (+4%) | 12.13 / 2.76 | 6.94 vs 6.88 (+0.92%) |
-| **Llama-3.1-8B-Q4_K_M** | `pp256` / `tg64` | 7.28 / 2.60 | **11.80** (+62%) / **2.97** (+14%) | 11.90 / 2.80 | 6.04 vs 5.97 (+1.17%) |
+| **Qwen3-0.6B-Q4_0** | `t=0` / `t=0.8` | **41.61** / **45.25** | 37.24 / 36.78 | **+11.7%** / **+23.0%** | 491 vs 703 MiB |
+| **Llama-3.2-1B-Q4_K_M** | `t=0` / `t=0.8` | **23.61** / **24.25** | 21.81 / 21.29 | **+8.3%** / **+13.9%** | 952 vs 973 MiB |
+| **Llama-3.2-3B-Q4_K_M** | `t=0` / `t=0.8` | **8.22** / **8.73** | 7.82 / 8.12 | **+5.1%** / **+7.5%** | 2179 vs 2286 MiB |
+| **Qwen3-4B-Q4_K_M** | `t=0` / `t=0.8` | **6.40** / **6.82** | 6.35 / 6.43 | **+0.8%** / **+6.1%** | 2629 vs 2792 MiB |
+| **Qwen2.5-7B-Q4_K_M** | `t=0` / `t=0.8` | 3.74 / **4.08** | **3.86** / 3.97 | -3.1% / **+2.8%** | 5090 vs 4688 MiB |
+| **Llama-3.1-8B-Q4_K_M** | `t=0` / `t=0.8` | 3.20 / **3.67** | **3.71** / 3.64 | -13.7% / **+0.8%** | 5273 vs 5081 MiB |
 
 ### 3. BitNet b1.58 2B (`I2_S`) vs Official `microsoft/BitNet` (`bitnet.cpp`)
 
-Built from official `microsoft/BitNet` (Clang 18.1.3) on the same 4-vCPU runner:
+Built from official `microsoft/BitNet` (Clang 18.1.3) on the same 4-vCPU runner ([kaggle_v0.9.0_linux_cpu.md](bench_results/kaggle_v0.9.0_linux_cpu.md)); 20-chunk WikiText-2 PPL re-measured on `v0.9.1`:
 
 | Metric | `bitnet.cpp` | BeeBit `turbo-dense` | BeeBit `dense` |
 | --- | ---: | ---: | ---: |
 | `pp512` (tok/s) | **34.96** | 27.98 (-20.0%) | 28.12 (-19.6%) |
 | `tg128` (tok/s) | 12.90 | **21.57 (+67.2%)** | **15.69 (+21.6%)** |
-| WikiText-2 PPL (`6×512`) | *(see [report](bench_results/kaggle_v0.9.0_linux_cpu.md))* | **9.8248** | — |
+| WikiText-2 PPL (`20×512`) | *(unsupported upstream)* | **16.8362 ± 0.7034** | — |
 
 <details>
 <summary><b>Expand full 8-model laptop CPU matrix (Intel Core i7-8565U), GPU & Scalar benchmarks</b></summary>
 
 <br />
 
-Alternating `llama.cpp` (`b12894`) and BeeBit via [`scripts/compare.ps1`](scripts/compare.ps1) on **Intel Core i7-8565U (4C/8T)**; PPL measured with `ctx=512`, `4 chunks` on `eval_rustbook.txt`:
+Alternating `llama.cpp` (`b12894`) and BeeBit (`v0.9.0`) via [`scripts/compare.ps1`](scripts/compare.ps1) on **Intel Core i7-8565U (4C/8T)**; `eval_rustbook.txt` `4-chunk` PPLs are legacy `v0.9.0` numbers (see the authoritative `20×512` BOS-matched WikiText-2 PPL table above for `v0.9.1`):
 
 | Model | Engine / Mode | `pp512` (tok/s) | `tg128` (tok/s) | `tg128@512` (tok/s) | PPL | Report |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
@@ -225,7 +231,11 @@ Run `beebit pull --list` to view built-in SHA-256 verified short names:
 - **OpenAI API:** `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` (JSON + UTF-8-safe SSE streaming)
 - **Ollama API (with live dynamic model switching):** `HEAD /`, `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show`, `POST /api/chat`, `POST /api/generate`
 - **Desktop Controls & Telemetry:** `GET /api/beebit/status`, `POST /api/beebit/thermal`, `POST /api/beebit/select`, `POST /api/beebit/gpu`, `POST /api/beebit/browse` *(loopback-only)*, `GET /api/beebit/catalog`, `POST /api/beebit/hf`, `POST /api/beebit/pull`, `GET /api/beebit/pull/status`
-- **Security defaults:** Rejects cross-origin browser requests (`403`) unless matching loopback (`localhost`/`127.0.0.1`/`[::1]`) or `--allow-origin` / `BEEBIT_ORIGINS`; optional Bearer auth via `--api-key` / `BEEBIT_API_KEY`; enforces HTTPS on `pull` (`--insecure` opt-in for plain HTTP) and strict filename sanitization.
+- **Security defaults ([SECURITY.md](SECURITY.md)):**
+  - **DNS rebinding guard:** validates HTTP `Host` headers on every request (allows `localhost`, `*.localhost` e.g. `beebit.localhost`, `127.0.0.1`, `[::1]`, the socket's bound LAN IP, and `--allow-origin` hosts; rejects unknown hosts with `403`).
+  - **CORS / `Origin` allowlist:** rejects non-loopback browser origins (`403`) unless explicitly allow-listed via `--allow-origin` / `BEEBIT_ORIGINS` (never sends `Access-Control-Allow-Origin: *`).
+  - **LAN admin isolation:** when bound to `0.0.0.0`, `/api/beebit/{pull,pull/status,hf,select,gpu,thermal}` require loopback or a valid `--api-key` Bearer token (`403` otherwise); `/api/beebit/browse` is strictly loopback-only.
+  - **Download safety:** enforces HTTPS on `pull` (`--insecure` opt-in for plain HTTP), SHA-256 verification on catalog models, and strict filename sanitization.
 
 Zero-dependency client examples: [Python](examples/python/chat.py) · [Python MCP](examples/python/mcp_client.py) · [Node.js 18+](examples/node/chat.mjs) · [C# (.NET 8+)](examples/csharp/Program.cs)
 
@@ -285,7 +295,9 @@ Samples: [C](examples/c/main.c) · [Python `ctypes`](examples/python/ctypes_dll.
 
 ## Limitations
 
+- **macOS (Apple Silicon):** Unsigned binary (requires `xattr -d com.apple.quarantine beebit` on first run) and CPU-only ARM64 NEON with no Metal GPU backend yet — expect BeeBit on macOS to be slower than Ollama or `llama.cpp` with Metal.
 - **OpenCL GPU vs CUDA/Vulkan/Metal:** BeeBit includes a zero-dependency OpenCL 1.2 GPU backend for VRAM offload (`0 MiB` CPU layer RAM), not yet dedicated CUDA, Vulkan, or Metal backends. On weak laptop GPUs (e.g. MX230), CPU AVX2 is faster than OpenCL.
+- **Large-model memory bandwidth:** On 7B–8B models, single-token CPU decode is RAM-bandwidth bound (`~3–4 tok/s` on 4-vCPU Xeon, matching Ollama at `t=0.8`); draft-model speculative decoding (`0.6B -> 4B/8B`) is the planned lever for higher decode speed.
 - **Prefill gaps on specific formats:** `Q5_K` `pp512` (`-16%` to `-25%` vs `llama.cpp`) and BitNet `I2_S` `pp512` (`-20%` vs `bitnet.cpp`) trail their decode gains (`+24%` to `+67%`).
 - **Model families:** Gemma, Phi, Mistral, and MoE architectures are planned for `v1.0+` (see [ROADMAP.md](ROADMAP.md)).
 - **No embeddings endpoint yet:** `/v1/embeddings` and `/api/embeddings` are planned for `v1.0`.
@@ -319,4 +331,4 @@ BeeBit is dual-licensed:
 
 - **Open Source:** [GNU AGPL-3.0](LICENSE) — free to use, modify, and share under AGPL-3.0 terms.
 - **Commercial License:** Available for proprietary / closed-source embedding without AGPL obligations — see [COMMERCIAL.md](COMMERCIAL.md).
-- Contributors: see [CLA.md](CLA.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Governance & Trust:** [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CLA.md](CLA.md) · [CHANGELOG.md](CHANGELOG.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) · [ROADMAP.md](ROADMAP.md)

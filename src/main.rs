@@ -92,10 +92,31 @@ fn cmd_double_click() {
     eprintln!("BeeBit {} - offline AI engine", env!("CARGO_PKG_VERSION"));
     eprintln!("Keep this window open while you use BeeBit. Close it to stop BeeBit.\n");
 
-    if discover_local_models(None).is_empty() {
-        let spec = "qwen3-0.6b";
-        let size_mib = lookup_catalog(spec).map(|c| c.size_bytes / (1024 * 1024)).unwrap_or(365);
-        let dir = default_models_dir();
+    let custom_dir = env::var("BEEBIT_MODELS_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let has_models = if let Some(ref d) = custom_dir {
+        std::fs::read_dir(d)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                let p = e.path();
+                p.is_file()
+                    && p.extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| x.eq_ignore_ascii_case("gguf"))
+            })
+    } else {
+        !discover_local_models(None).is_empty()
+    };
+    if !has_models {
+        let spec = env::var("BEEBIT_STARTER_MODEL").unwrap_or_else(|_| "qwen3-0.6b".to_string());
+        let size_mib = lookup_catalog(&spec).map(|c| c.size_bytes / (1024 * 1024)).unwrap_or(365);
+        let dir = custom_dir.clone().unwrap_or_else(default_models_dir);
         eprintln!("No model found in {}.", dir.display());
         eprint!("Download the small starter model {spec} ({size_mib} MiB) now? [Y/n] ");
         let _ = io::stderr().flush();
@@ -107,11 +128,19 @@ fn cmd_double_click() {
             wait_for_enter();
             return;
         }
-        or_die(pull_model_with_opts(spec, &dir, false, false), "Model download failed");
+        let allow_http = env::var("BEEBIT_STARTER_INSECURE").as_deref() == Ok("1");
+        or_die(
+            pull_model_with_opts(&spec, &dir, false, allow_http),
+            "Model download failed",
+        );
         eprintln!();
     }
 
-    cmd_app(&[]);
+    if let Some(ref d) = custom_dir {
+        cmd_app(&["--models-dir".to_string(), d.to_string_lossy().into_owned()]);
+    } else {
+        cmd_app(&[]);
+    }
 }
 
 fn or_die<T, E: Display>(res: Result<T, E>, ctx: &str) -> T {
@@ -139,7 +168,9 @@ fn parse_arg<T: FromStr>(args: &[String], i: &mut usize, flag: &str) -> T {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 2 && launched_from_explorer() {
+    if args.len() < 2
+        && (launched_from_explorer() || env::var("BEEBIT_SIMULATE_DOUBLE_CLICK").as_deref() == Ok("1"))
+    {
         cmd_double_click();
         return;
     }
@@ -1301,6 +1332,9 @@ fn cmd_ppl(args: &[String]) {
     }
     let (engine_mode, _) = opts.engine_and_head_mode();
     let n_ctx = opts.ctx_len;
+    if n_ctx < 4 {
+        die("ppl requires --ctx-size >= 4");
+    }
 
     let text = or_die(std::fs::read_to_string(&file), "Failed to read -f file");
     let gguf = or_die(GgufFile::open(&opts.model_path), "Failed to open GGUF");
@@ -1345,25 +1379,25 @@ fn cmd_ppl(args: &[String]) {
     let mut logits = Vec::new();
     let mut nlls: Vec<f64> = Vec::new();
     let t0 = Instant::now();
+    let bos_override = if tokenizer.add_bos_token {
+        tokenizer.bos_token_id
+    } else {
+        None
+    };
     pool.enter_burst();
     for c in 0..n_chunks {
         let chunk = &tokens[c * n_ctx..(c + 1) * n_ctx];
-        let mut start = 0usize;
-        if tokenizer.add_bos_token {
-            if let Some(bos) = tokenizer.bos_token_id {
-                // Like llama.cpp: the chunk's first token is replaced by BOS.
-                engine.forward_token_logits(bos, 0, &mut kv, &mut scratch, &pool, engine_mode, &mut logits);
-                start = 1;
-            }
-        }
-        for j in start..n_ctx - 1 {
-            engine.forward_token_logits(chunk[j], j, &mut kv, &mut scratch, &pool, engine_mode, &mut logits);
-            if j >= first {
-                let m = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
-                let lse = m + logits.iter().map(|&z| (z as f64 - m).exp()).sum::<f64>().ln();
-                nlls.push(lse - logits[chunk[j + 1] as usize] as f64);
-            }
-        }
+        engine.eval_chunk_nlls(
+            chunk,
+            bos_override,
+            first,
+            &mut kv,
+            &mut scratch,
+            &pool,
+            engine_mode,
+            &mut logits,
+            &mut nlls,
+        );
         let mean = nlls.iter().sum::<f64>() / nlls.len() as f64;
         eprintln!("  chunk {}/{}: running PPL = {:.4}", c + 1, n_chunks, mean.exp());
     }
@@ -1534,6 +1568,9 @@ fn cmd_serve(args: &[String]) {
 }
 
 fn open_desktop_app_window(url: &str) {
+    if env::var("BEEBIT_NO_BROWSER").as_deref() == Ok("1") {
+        return;
+    }
     #[cfg(windows)]
     {
         let app_arg = format!("--app={url}");
@@ -1596,17 +1633,22 @@ fn open_desktop_app_window(url: &str) {
 }
 
 /// Page shown in the app window while the model is still loading; it reloads itself every
-/// second until the real web UI answers.
+/// second until the real web UI answers. Matches `#111112` matte theme and app favicon.
 const LOADING_PAGE: &str = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>BeeBit</title>\
-<meta http-equiv=\"refresh\" content=\"1\"><style>html,body{height:100%;margin:0;background:#0b0e14;\
-color:#ececef;font-family:'Segoe UI',system-ui,sans-serif;display:flex;align-items:center;\
-justify-content:center}.b{text-align:center}.s{width:34px;height:34px;margin:0 auto 18px;\
-border:3px solid #2c2c33;border-top-color:#d49b2a;border-radius:50%;animation:r .9s linear infinite}\
-@keyframes r{to{transform:rotate(360deg)}}p{color:#9a9aa3;font-size:14px}</style></head><body>\
+<link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Crect x='2' y='2' width='60' height='60' rx='14' fill='%23141417' stroke='%232c2c33' stroke-width='2'/%3E%3Cg transform='translate(0,1)'%3E%3Cpath d='M25 25C24 14 33 9 43 11C42 20 35 26 25 25Z' fill='%23ececef'/%3E%3Cpath d='M12.5 42.5L21.5 29H31.5L22.5 42.5H12.5Z' fill='%23ececef'/%3E%3Cpath d='M26 42.5L35 29H43L34 42.5H26Z' fill='%23d49b2a'/%3E%3Cpath d='M37.5 42.5L46.5 29H51C53.7 29 55 32 53.3 34.2L47.3 42.5H37.5Z' fill='%23ececef'/%3E%3Cpolygon points='8.5,49.5 11.4,45.1 19.2,45.1' fill='%23ececef'/%3E%3C/g%3E%3C/svg%3E\">\
+<meta http-equiv=\"refresh\" content=\"1\"><style>html,body{height:100%;margin:0;background:#111112;\
+color:#ececef;font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',system-ui,sans-serif;display:flex;align-items:center;\
+justify-content:center}.b{text-align:center}.s{width:30px;height:30px;margin:0 auto 16px;\
+border:2.5px solid #26262a;border-top-color:#d49b2a;border-radius:50%;animation:r .9s linear infinite}\
+@keyframes r{to{transform:rotate(360deg)}}h2{margin:0 0 6px;font-size:17px;font-weight:600}p{margin:0;color:#8a8a93;font-size:13px;font-family:ui-monospace,Consolas,monospace}</style></head><body>\
 <div class=\"b\"><div class=\"s\"></div><h2>BeeBit</h2><p>Loading model...</p></div></body></html>";
 
 /// Answers every request with `LOADING_PAGE` (or 503 for API calls) until `loading` is false.
-fn serve_loading_page(listener: std::net::TcpListener, loading: Arc<std::sync::atomic::AtomicBool>) {
+fn serve_loading_page(
+    listener: std::net::TcpListener,
+    loading: Arc<std::sync::atomic::AtomicBool>,
+    allowed_origins: Vec<String>,
+) {
     use std::io::Read;
     use std::sync::atomic::Ordering;
     if listener.set_nonblocking(true).is_err() {
@@ -1620,6 +1662,22 @@ fn serve_loading_page(listener: std::net::TcpListener, loading: Arc<std::sync::a
                 let mut buf = [0u8; 2048];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let head = String::from_utf8_lossy(&buf[..n]);
+                let host_hdr = head
+                    .lines()
+                    .skip(1)
+                    .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("host")).map(|(_, v)| v.trim()));
+                let local_ip = stream.local_addr().ok().map(|a| a.ip());
+                if let Some(h) = host_hdr {
+                    if !beebit::server::is_host_allowed(h, local_ip, &allowed_origins) {
+                        let body = "{\"error\":\"Host not allowed\"}";
+                        let resp = format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        continue;
+                    }
+                }
                 let is_page = head.starts_with("GET / ") || head.starts_with("GET /index.html ");
                 let (status, ctype, body) = if is_page {
                     ("200 OK", "text/html; charset=utf-8", LOADING_PAGE)
@@ -1638,6 +1696,16 @@ fn serve_loading_page(listener: std::net::TcpListener, loading: Arc<std::sync::a
     }
 }
 
+fn browser_connect_url(bound_addr: &str) -> String {
+    if let Some(port) = bound_addr.strip_prefix("0.0.0.0:") {
+        format!("http://127.0.0.1:{port}/")
+    } else if let Some(port) = bound_addr.strip_prefix("[::]:") {
+        format!("http://[::1]:{port}/")
+    } else {
+        format!("http://{bound_addr}/")
+    }
+}
+
 fn cmd_app(args: &[String]) {
     let opts = CliOpts::parse_allow_auto_model(args);
     // Bind and open the window first, then load the model: the window shows a loading page
@@ -1650,12 +1718,13 @@ fn cmd_app(args: &[String]) {
         .local_addr()
         .map(|a| a.to_string())
         .unwrap_or(preferred);
-    let url = format!("http://{bound_addr}/");
+    let url = browser_connect_url(&bound_addr);
 
     let loading = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let allowed_origins = opts.allowed_origins.clone();
     let loader = listener.try_clone().ok().map(|l| {
         let flag = Arc::clone(&loading);
-        std::thread::spawn(move || serve_loading_page(l, flag))
+        std::thread::spawn(move || serve_loading_page(l, flag, allowed_origins))
     });
     eprintln!("[BeeBit App] Opening desktop window -> {url}");
     let url_launch = url.clone();

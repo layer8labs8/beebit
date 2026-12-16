@@ -1258,6 +1258,92 @@ impl Qwen3Engine {
         self.forward_token_logits(tokens[last_idx], start_pos + last_idx, kv, scratch, pool, mode, logits);
     }
 
+    /// Evaluates per-token negative log-likelihoods for `chunk[score_from + 1 .. chunk.len()]`.
+    /// When layers are in CPU memory (`LayerBackend::InMemory` with `gpu_layers == 0`), runs
+    /// decode-exact batched layer forward (`batch_cap = 128`) so layer weights are read up to
+    /// 128x fewer times than single-token evaluation while preserving exact logits and KV state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_chunk_nlls(
+        &self,
+        chunk: &[u32],
+        bos_override: Option<u32>,
+        score_from: usize,
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+        mode: EngineMode,
+        logits: &mut Vec<f32>,
+        nlls: &mut Vec<f64>,
+    ) {
+        if chunk.len() < 2 {
+            return;
+        }
+        let eval_len = (chunk.len() - 1).min(self.cfg.max_seq_len);
+        if score_from >= eval_len {
+            return;
+        }
+        let mut inputs = chunk[..eval_len].to_vec();
+        if let Some(bos) = bos_override {
+            inputs[0] = bos;
+        }
+        let push_nll = |logits: &[f32], target: u32, nlls: &mut Vec<f64>| {
+            let tid = target as usize;
+            if tid >= logits.len() {
+                return;
+            }
+            let m = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let lse = m + logits.iter().map(|&z| (z as f64 - m).exp()).sum::<f64>().ln();
+            nlls.push(lse - logits[tid] as f64);
+        };
+
+        if let LayerBackend::InMemory(ref layers) = self.layers {
+            if self.gpu_layers == 0 {
+                let d = self.cfg.hidden_size;
+                let batch_cap = 128usize;
+                let mut offset = 0usize;
+                while offset < eval_len {
+                    let b = (eval_len - offset).min(batch_cap);
+                    if b >= 2 {
+                        self.forward_hidden_batch_into_scratch(
+                            layers,
+                            &inputs[offset..offset + b],
+                            offset,
+                            kv,
+                            scratch,
+                            pool,
+                            true,
+                        );
+                        let score_start = score_from.saturating_sub(offset);
+                        for bi in score_start..b {
+                            let pos = offset + bi;
+                            let off = bi * d;
+                            let hidden = unsafe { &scratch.batch.xs.as_slice()[off..off + d] };
+                            scratch.x.copy_from_slice(hidden);
+                            self.compute_logits_from_hidden(scratch, pool, logits);
+                            push_nll(logits, chunk[pos + 1], nlls);
+                        }
+                    } else {
+                        self.forward_hidden(inputs[offset], offset, kv, scratch, pool, mode);
+                        if offset >= score_from {
+                            self.compute_logits_from_hidden(scratch, pool, logits);
+                            push_nll(logits, chunk[offset + 1], nlls);
+                        }
+                    }
+                    offset += b;
+                }
+                return;
+            }
+        }
+
+        // Disk-streamed or GPU-offloaded path: batch unscored prefix, then per-token scored half.
+        self.prefill_tokens_logits(&inputs[..=score_from], 0, kv, scratch, pool, mode, logits);
+        push_nll(logits, chunk[score_from + 1], nlls);
+        for j in (score_from + 1)..eval_len {
+            self.forward_token_logits(inputs[j], j, kv, scratch, pool, mode, logits);
+            push_nll(logits, chunk[j + 1], nlls);
+        }
+    }
+
     /// Prefills `tokens` and selects the next token via `sampler`.
     /// When `sampler.params.is_greedy()` is true, takes the exact zero-overhead greedy fast path.
     /// When `head_strategy` is `LmHeadStrategy::SubspaceTopK` and `sampler.params.can_use_subspace_topk()`,

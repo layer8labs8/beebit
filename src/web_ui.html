@@ -506,9 +506,15 @@
     text-align: center;
   }
 
+  .mobile-only { display: none; }
+
   @media (max-width: 720px) {
     aside { display: none; }
+    .mobile-only { display: inline-flex; }
     .scroll-area, .composer-wrap { padding-left: 14px; padding-right: 14px; }
+    .topbar { padding: 0 12px; gap: 8px; }
+    #hw-whisper { display: none; }
+    select.ctrl-pill { max-width: 170px; }
   }
 </style>
 </head>
@@ -542,6 +548,7 @@
     <div class="topbar-title" id="chat-title">New chat</div>
     <div class="topbar-right">
       <span id="hw-whisper">offline</span>
+      <button class="icon-btn mobile-only" id="btn-new-mobile">+ New</button>
       <button class="icon-btn" id="btn-settings">params</button>
     </div>
   </div>
@@ -706,8 +713,8 @@ function renderMarkdown(text) {
         if (!trimmed) continue;
         if (/^#{1,3}\s+/.test(trimmed)) {
           html += '<h3>' + formatInline(trimmed.replace(/^#{1,3}\s+/, '')) + '</h3>';
-        } else if (/^[-*]\s+/m.test(trimmed)) {
-          const items = trimmed.split('\n').map(l => '<li>' + formatInline(l.replace(/^[-*]\s+/, '')) + '</li>').join('');
+        } else if (trimmed.split('\n').every(l => !l.trim() || /^[-*]\s+/.test(l))) {
+          const items = trimmed.split('\n').filter(l => l.trim()).map(l => '<li>' + formatInline(l.replace(/^[-*]\s+/, '')) + '</li>').join('');
           html += '<ul>' + items + '</ul>';
         } else {
           html += '<p>' + formatInline(trimmed).replace(/\n/g, '<br>') + '</p>';
@@ -762,7 +769,7 @@ function activeChat() {
   return state.chats.find(c => c.id === state.activeId) || state.chats[0];
 }
 function createChat(render = true) {
-  const c = { id: 'c_' + Date.now(), title: 'New chat', messages: [] };
+  const c = { id: 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6), title: 'New chat', messages: [] };
   state.chats.unshift(c);
   state.activeId = c.id;
   saveChats();
@@ -770,6 +777,7 @@ function createChat(render = true) {
 }
 function deleteChat(id, ev) {
   ev.stopPropagation();
+  if (state.streaming && state.activeId === id && state.abortCtrl) state.abortCtrl.abort();
   state.chats = state.chats.filter(c => c.id !== id);
   if (state.chats.length === 0) createChat(false);
   if (state.activeId === id) state.activeId = state.chats[0].id;
@@ -783,7 +791,12 @@ function renderSidebar() {
   for (const c of state.chats) {
     const div = document.createElement('div');
     div.className = 'chat-item' + (c.id === state.activeId ? ' active' : '');
-    div.onclick = () => { state.activeId = c.id; renderSidebar(); renderThread(); };
+    div.onclick = () => {
+      if (state.streaming && state.activeId !== c.id && state.abortCtrl) state.abortCtrl.abort();
+      state.activeId = c.id;
+      renderSidebar();
+      renderThread();
+    };
     const t = document.createElement('span');
     t.className = 'chat-item-title';
     t.textContent = c.title || 'New chat';
@@ -928,6 +941,9 @@ elModelSel.addEventListener('change', async () => {
       const st = await r.json();
       state.lastStats = null;
       updateStatusUI(st);
+    } else {
+      const err = await r.json().catch(() => ({}));
+      elFoot.textContent = (err.error && err.error.message) || `Model switch failed (${r.status})`;
     }
     await refreshServer();
   } catch (_) {
@@ -966,6 +982,9 @@ elGpuBtn.addEventListener('click', async () => {
     if (r.ok) {
       state.lastStats = null;
       updateStatusUI(await r.json());
+    } else {
+      const err = await r.json().catch(() => ({}));
+      elFoot.textContent = (err.error && err.error.message) || `GPU switch failed (${r.status})`;
     }
     await refreshServer();
   } catch (_) {
@@ -1193,7 +1212,9 @@ elBrowseBtn.addEventListener('click', async () => {
 });
 
 function syncTempBtn() {
-  const v = parseFloat(elInTemp.value || '0') || 0;
+  let v = parseFloat(elInTemp.value || '0');
+  if (!Number.isFinite(v)) v = 0;
+  v = Math.min(2, Math.max(0, v));
   elTempQuick.textContent = 't=' + v.toFixed(1);
 }
 elInTemp.addEventListener('input', syncTempBtn);
@@ -1209,6 +1230,8 @@ document.getElementById('btn-settings').addEventListener('click', (e) => {
   e.currentTarget.classList.toggle('open');
 });
 document.getElementById('btn-new').addEventListener('click', () => { if (!state.streaming) createChat(true); });
+const elNewMobile = document.getElementById('btn-new-mobile');
+if (elNewMobile) elNewMobile.addEventListener('click', () => { if (!state.streaming) createChat(true); });
 
 elInput.addEventListener('input', () => {
   elInput.style.height = 'auto';
@@ -1222,6 +1245,10 @@ elSend.addEventListener('click', sendOrStop);
 function setStreamingUI(on) {
   state.streaming = on;
   elDot.classList.toggle('busy', on);
+  elModelSel.disabled = on;
+  elModelsBtn.disabled = on;
+  elThermal.disabled = on;
+  if (elGpuBtn) elGpuBtn.disabled = on || !(state.status && state.status.gpu_available);
   elSend.classList.toggle('stop', on);
   elSend.title = on ? 'Stop generation' : 'Send (Enter)';
   elSend.innerHTML = on
@@ -1281,8 +1308,8 @@ async function sendOrStop() {
       body: JSON.stringify({
         model: elModelSel.value || (state.status && state.status.model) || 'beebit',
         stream: true,
-        temperature: parseFloat(elInTemp.value || '0') || 0,
-        max_tokens: parseInt(elInMax.value || '512', 10) || 512,
+        temperature: Math.min(2, Math.max(0, parseFloat(elInTemp.value || '0') || 0)),
+        max_tokens: Math.min(4096, Math.max(1, parseInt(elInMax.value || '512', 10) || 512)),
         messages: payloadMsgs,
       }),
     });
@@ -1330,7 +1357,15 @@ async function sendOrStop() {
       }
     }
   } catch (err) {
-    if (err.name !== 'AbortError') {
+    if (err.name === 'AbortError') {
+      if (!assistantMsg.content) {
+        const idx = chat.messages.indexOf(assistantMsg);
+        if (idx >= 0) chat.messages.splice(idx, 1);
+        if (activeChat().id === chat.id) renderThread();
+      } else {
+        metaWrap.textContent = (metaWrap.textContent ? metaWrap.textContent + ' · ' : '') + 'stopped';
+      }
+    } else {
       assistantMsg.content += (assistantMsg.content ? '\n\n' : '') + 'Error: ' + err.message;
       bodyWrap.innerHTML = renderMarkdown(assistantMsg.content);
     }

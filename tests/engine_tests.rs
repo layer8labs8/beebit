@@ -3427,16 +3427,17 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
     use beebit::radix_kv::RadixKvCache;
     use beebit::sampler::SamplingParams;
     use beebit::server::{
-        handle_connection, is_origin_allowed, resolve_endpoint_sampling, ApiEndpoint,
-        DynamicModelConfig, ServerSecurity, ServerState,
+        handle_connection, is_admin_access_allowed, is_host_allowed, is_origin_allowed,
+        resolve_endpoint_sampling, ApiEndpoint, DynamicModelConfig, ServerSecurity, ServerState,
     };
     use std::io::{Read, Write as IoWrite};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
     use std::sync::{Arc, Mutex};
 
-    // 1. Unit checks for Origin allowlist (including lookalike hostname traps!)
+    // 1. Unit checks for Origin, Host (DNS rebinding), and LAN admin access guards
     assert!(is_origin_allowed("http://localhost", &[]));
     assert!(is_origin_allowed("http://localhost:5173", &[]));
+    assert!(is_origin_allowed("http://beebit.localhost:11434", &[]));
     assert!(is_origin_allowed("http://127.0.0.1:11434", &[]));
     assert!(is_origin_allowed("http://[::1]:3000", &[]));
     assert!(!is_origin_allowed("https://evil.example", &[]));
@@ -3447,6 +3448,33 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
         "https://studio.internal",
         &["https://studio.internal".to_string()]
     ));
+
+    let lan_ip = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)));
+    assert!(is_host_allowed("localhost", None, &[]));
+    assert!(is_host_allowed("localhost:11434", None, &[]));
+    assert!(is_host_allowed("beebit.localhost:11434", None, &[]));
+    assert!(is_host_allowed("127.0.0.1:11434", None, &[]));
+    assert!(is_host_allowed("[::1]:11434", None, &[]));
+    assert!(is_host_allowed("192.168.1.50:11434", lan_ip, &[]));
+    assert!(is_host_allowed(
+        "studio.internal:8443",
+        None,
+        &["https://studio.internal:8443".to_string()]
+    ));
+    assert!(!is_host_allowed("", None, &[]));
+    assert!(!is_host_allowed("evil.example", lan_ip, &[]));
+    assert!(!is_host_allowed("evil.example:11434", lan_ip, &[]));
+    assert!(!is_host_allowed("localhost.evil.com:11434", lan_ip, &[]));
+    assert!(!is_host_allowed("127.0.0.1.evil.com", lan_ip, &[]));
+    assert!(!is_host_allowed("192.168.1.99:11434", lan_ip, &[]));
+    assert!(!is_host_allowed("localhost:0", None, &[]));
+    assert!(!is_host_allowed("localhost:99999", None, &[]));
+    assert!(!is_host_allowed("user@localhost:11434", None, &[]));
+
+    assert!(is_admin_access_allowed(true, false));
+    assert!(is_admin_access_allowed(true, true));
+    assert!(!is_admin_access_allowed(false, false));
+    assert!(is_admin_access_allowed(false, true));
 
     // 2. Ollama explicit temperature=0.0 without repeat_penalty -> true greedy turbo-dense path!
     let ol_greedy = resolve_endpoint_sampling(
@@ -3538,7 +3566,38 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
         resp
     };
 
-    // (a) Evil browser Origin -> 403 Forbidden on both /api/generate and /mcp!
+    // (a) DNS rebinding Host validation (even on GET with no Origin!) + evil browser Origin
+    let evil_host_get = "GET /api/tags HTTP/1.1\r\nHost: evil.attacker.com:11434\r\nConnection: close\r\n\r\n";
+    let r_evil_host = send_http(evil_host_get);
+    assert!(
+        r_evil_host.starts_with("HTTP/1.1 403"),
+        "Expected 403 on DNS-rebinding Host header, got: {r_evil_host}"
+    );
+    let lookalike_host = "GET /api/beebit/status HTTP/1.1\r\nHost: localhost.evil.com:11434\r\nConnection: close\r\n\r\n";
+    let r_lookalike = send_http(lookalike_host);
+    assert!(
+        r_lookalike.starts_with("HTTP/1.1 403"),
+        "Expected 403 on lookalike Host header, got: {r_lookalike}"
+    );
+    let missing_host = "GET /api/tags HTTP/1.1\r\nConnection: close\r\n\r\n";
+    let r_missing_host = send_http(missing_host);
+    assert!(
+        r_missing_host.starts_with("HTTP/1.1 400"),
+        "Expected 400 on missing HTTP/1.1 Host header, got: {r_missing_host}"
+    );
+    let dup_host = "GET /api/tags HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    let r_dup_host = send_http(dup_host);
+    assert!(
+        r_dup_host.starts_with("HTTP/1.1 400"),
+        "Expected 400 on duplicate Host header, got: {r_dup_host}"
+    );
+    let beebit_localhost = "GET /api/tags HTTP/1.1\r\nHost: beebit.localhost:11434\r\nConnection: close\r\n\r\n";
+    let r_beebit_lh = send_http(beebit_localhost);
+    assert!(
+        r_beebit_lh.starts_with("HTTP/1.1 200"),
+        "Expected 200 on beebit.localhost Host header, got: {r_beebit_lh}"
+    );
+
     let evil_gen = "POST /api/generate HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"model\":\"a\",\"prompt\":\"hi\"}";
     let r_evil = send_http(evil_gen);
     assert!(r_evil.starts_with("HTTP/1.1 403"), "Expected 403 on evil Origin, got: {r_evil}");
@@ -3843,4 +3902,35 @@ fn test_v090_models_dir_resolution_icon_and_web_ui_sanitizer() {
         "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_0.gguf"
     );
     assert_eq!(parsed[1].filename, "Qwen3-0.6B-Q8_0.gguf");
+
+    // 5. Verify batched `eval_chunk_nlls` matches per-token `forward_token_logits` NLLs!
+    let ppl_dir = std::env::temp_dir().join(format!("beebit_ppl_parity_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ppl_dir);
+    std::fs::create_dir_all(&ppl_dir).unwrap();
+    let ppl_model = ppl_dir.join("ppl-tiny.gguf");
+    write_synthetic_gguf(&ppl_model, "llama", 256, 256, 4, 2, 64, 256, false, 0.0, None);
+    let gguf = GgufFile::open(&ppl_model).unwrap();
+    let pool = SubCorePool::new(2);
+    let eng = Qwen3Engine::load(&gguf, &pool, EngineMode::Turbo, 32, None).unwrap();
+    let chunk: Vec<u32> = (0..16u32).map(|i| (i * 7 + 3) % 120).collect();
+    let (mut kv_a, mut sc_a) = (eng.new_kv_cache(), eng.new_scratch(&pool));
+    let (mut kv_b, mut sc_b) = (eng.new_kv_cache(), eng.new_scratch(&pool));
+    let (mut logits_a, mut logits_b) = (Vec::new(), Vec::new());
+    let mut nlls_seq = Vec::new();
+    for j in 0..(chunk.len() - 1) {
+        let tok = if j == 0 { 1 } else { chunk[j] };
+        eng.forward_token_logits(tok, j, &mut kv_a, &mut sc_a, &pool, EngineMode::Turbo, &mut logits_a);
+        if j >= 8 {
+            let m = logits_a.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let lse = m + logits_a.iter().map(|&z| (z as f64 - m).exp()).sum::<f64>().ln();
+            nlls_seq.push(lse - logits_a[chunk[j + 1] as usize] as f64);
+        }
+    }
+    let mut nlls_batch = Vec::new();
+    eng.eval_chunk_nlls(&chunk, Some(1), 8, &mut kv_b, &mut sc_b, &pool, EngineMode::Turbo, &mut logits_b, &mut nlls_batch);
+    assert_eq!(nlls_seq.len(), nlls_batch.len());
+    for (idx, (&a, &b)) in nlls_seq.iter().zip(nlls_batch.iter()).enumerate() {
+        assert!((a - b).abs() < 1e-4, "eval_chunk_nlls diverged at pos {idx}: seq={a} vs batch={b}");
+    }
+    let _ = std::fs::remove_dir_all(&ppl_dir);
 }

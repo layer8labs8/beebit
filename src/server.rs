@@ -24,7 +24,7 @@ use crate::threadpool::{SubCorePool, ThermalProfile};
 use crate::tokenizer::{BpeTokenizer, Utf8Stream};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -325,24 +325,118 @@ pub fn is_origin_allowed(origin: &str, extra_allowed: &[String]) -> bool {
     false
 }
 
-fn is_loopback_origin(origin: &str) -> bool {
-    let Some(rest) = origin.strip_prefix("http://") else {
+fn is_valid_port_str(port_str: &str) -> bool {
+    !port_str.is_empty()
+        && port_str.len() <= 5
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_loopback_hostname(host_lower: &str) -> bool {
+    if matches!(host_lower, "localhost" | "127.0.0.1" | "::1") {
+        return true;
+    }
+    if let Some(sub) = host_lower.strip_suffix(".localhost") {
+        return !sub.is_empty()
+            && !sub.starts_with('.')
+            && !sub.ends_with('.')
+            && !sub.contains("..")
+            && sub
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'));
+    }
+    false
+}
+
+/// Parses an HTTP `Host` header value (`host` or `host:port` or `[ipv6]:port`) into its
+/// lowercase hostname/IP (without brackets) if syntactically valid.
+fn parse_host_header(host_hdr: &str) -> Option<String> {
+    let trimmed = host_hdr.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return None;
+    }
+    let host_part = if let Some(rest) = trimmed.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']')?;
+        if inside.is_empty() {
+            return None;
+        }
+        if !after.is_empty() {
+            let port_str = after.strip_prefix(':')?;
+            if !is_valid_port_str(port_str) {
+                return None;
+            }
+        }
+        inside
+    } else if let Some((h, port_str)) = trimmed.split_once(':') {
+        if h.is_empty() || port_str.contains(':') || !is_valid_port_str(port_str) {
+            return None;
+        }
+        h
+    } else {
+        trimmed
+    };
+    Some(host_part.to_ascii_lowercase())
+}
+
+/// Validates the HTTP `Host` header to defeat DNS-rebinding attacks against local `GET`/`POST`
+/// endpoints (e.g. `evil.example` resolving to `127.0.0.1`).
+///
+/// Permits loopback hostnames (`localhost`, `*.localhost` such as `beebit.localhost`, `127.0.0.1`,
+/// `[::1]`), the socket's own bound IP literal (for direct LAN IP access under `--host 0.0.0.0`),
+/// and hostnames explicitly listed in `extra_allowed` (`--allow-origin` / `BEEBIT_ORIGINS`).
+pub fn is_host_allowed(
+    host_hdr: &str,
+    local_ip: Option<IpAddr>,
+    extra_allowed: &[String],
+) -> bool {
+    let Some(host_lower) = parse_host_header(host_hdr) else {
         return false;
     };
-    for host in ["localhost", "127.0.0.1", "[::1]"] {
-        if let Some(after) = rest.strip_prefix(host) {
-            if after.is_empty() {
+    if is_loopback_hostname(&host_lower) {
+        return true;
+    }
+    if let Some(ip) = local_ip {
+        if host_lower.parse::<IpAddr>().ok() == Some(ip) {
+            return true;
+        }
+    }
+    for entry in extra_allowed {
+        let e = entry.trim().trim_end_matches('/');
+        if e == "*" {
+            return true;
+        }
+        let authority = e
+            .strip_prefix("http://")
+            .or_else(|| e.strip_prefix("https://"))
+            .unwrap_or(e)
+            .split('/')
+            .next()
+            .unwrap_or("");
+        if let Some(allowed_host) = parse_host_header(authority) {
+            if allowed_host == host_lower {
                 return true;
-            }
-            if let Some(port_str) = after.strip_prefix(':') {
-                return !port_str.is_empty()
-                    && port_str.len() <= 5
-                    && port_str.bytes().all(|b| b.is_ascii_digit())
-                    && port_str.parse::<u16>().is_ok_and(|p| p > 0);
             }
         }
     }
     false
+}
+
+/// Returns true when a request is permitted to invoke mutating `/api/beebit/*` admin routes
+/// (`pull`, `hf`, `select`, `gpu`, `thermal`): requires either a loopback peer or a verified
+/// `--api-key` Bearer token (blocks unauthenticated LAN control when bound to `0.0.0.0`).
+pub fn is_admin_access_allowed(peer_is_loopback: bool, has_valid_api_key: bool) -> bool {
+    peer_is_loopback || has_valid_api_key
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let Some(rest) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    parse_host_header(rest).is_some_and(|h| is_loopback_hostname(&h))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -437,9 +531,11 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
     }
     let method = parts[0];
     let path = parts[1].split('?').next().unwrap_or("/");
+    let is_http_1_1 = parts.get(2).is_some_and(|v| v.eq_ignore_ascii_case("HTTP/1.1"));
 
     let mut content_length = 0usize;
     let mut header_count = 0usize;
+    let mut host_header: Option<String> = None;
     let mut origin_header: Option<String> = None;
     let mut auth_header: Option<String> = None;
     loop {
@@ -468,6 +564,16 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
                         );
                     }
                 }
+            } else if k.eq_ignore_ascii_case("host") {
+                if host_header.is_some() {
+                    return write_json_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "Duplicate Host header",
+                        None,
+                    );
+                }
+                host_header = Some(v.trim().to_string());
             } else if k.eq_ignore_ascii_case("origin") {
                 origin_header = Some(v.trim().to_string());
             } else if k.eq_ignore_ascii_case("authorization") {
@@ -476,11 +582,31 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
         }
     }
 
-    // F2: Enforce Origin allowlist (blocks cross-site browser / DNS-rebinding requests) & API key.
+    // Security: Enforce Host allowlist (blocks DNS rebinding on GET & POST), Origin allowlist, and API key.
     let (allowed_origins, required_api_key) = {
         let st = shared.lock().unwrap_or_else(|e| e.into_inner());
         (st.security.allowed_origins.clone(), st.security.api_key.clone())
     };
+    let local_ip = stream.local_addr().ok().map(|a| a.ip());
+    let peer_is_loopback = stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
+    if let Some(ref host_val) = host_header {
+        if !is_host_allowed(host_val, local_ip, &allowed_origins) {
+            return write_json_error(
+                &mut stream,
+                "403 Forbidden",
+                "Host header not allowed by BeeBit server policy",
+                None,
+            );
+        }
+    } else if is_http_1_1 {
+        return write_json_error(
+            &mut stream,
+            "400 Bad Request",
+            "Missing required Host header",
+            None,
+        );
+    }
+
     let cors_origin: Option<String> = if let Some(ref orig) = origin_header {
         if !is_origin_allowed(orig, &allowed_origins) {
             return write_json_error(
@@ -502,6 +628,7 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
 
     // Optional Bearer API key check (Web UI `/` and `HEAD /` remain accessible).
     let is_public_ui = matches!((method, path), ("GET", "/") | ("HEAD", "/") | ("GET", "/index.html"));
+    let mut has_valid_api_key = false;
     if let Some(ref expected_key) = required_api_key {
         if !is_public_ui {
             let provided = auth_header
@@ -516,7 +643,27 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
                     cors_ref,
                 );
             }
+            has_valid_api_key = true;
         }
+    }
+
+    // Restrict mutating/admin `/api/beebit/*` routes on LAN (`--host 0.0.0.0`) unless `--api-key` is verified.
+    let is_beebit_admin = matches!(
+        (method, path),
+        ("POST", "/api/beebit/thermal")
+            | ("POST", "/api/beebit/select")
+            | ("POST", "/api/beebit/gpu")
+            | ("POST", "/api/beebit/hf")
+            | ("POST", "/api/beebit/pull")
+            | ("GET", "/api/beebit/pull/status")
+    );
+    if is_beebit_admin && !is_admin_access_allowed(peer_is_loopback, has_valid_api_key) {
+        return write_json_error(
+            &mut stream,
+            "403 Forbidden",
+            "Admin endpoint restricted to loopback unless --api-key is configured",
+            cors_ref,
+        );
     }
 
     if content_length > MAX_HTTP_BODY_BYTES {

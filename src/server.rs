@@ -1,0 +1,2264 @@
+//! Pure-Rust Zero-Dependency Ollama & OpenAI Compatible HTTP/1.1 + SSE Server (`beebit serve`).
+//!
+//! Features:
+//! - Zero external crates (`std::net::TcpListener` only).
+//! - Embedded dark-mode **BeeBit Studio Web UI** at `GET /`.
+//! - OpenAI-compatible API: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` (SSE streaming + JSON).
+//! - Ollama-compatible API: `GET /api/tags`, `POST /api/chat`, `POST /api/generate`, `GET /api/beebit/status`.
+//! - Supports full sampling (`temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `seed`, `stop`),
+//!   persistent SSD+RAM Radix KV-Cache, and greedy speculative decoding (disabled automatically when `temperature > 0`).
+
+use crate::fast_head::LmHeadStrategy;
+use crate::gguf::GgufFile;
+use crate::gpu::{list_gpu_devices, GpuLayersMode};
+use crate::memory::process_rss_bytes;
+use crate::pull::{
+    default_models_dir, discover_local_models, list_hf_repo_ggufs, lookup_catalog,
+    pull_model_with_progress, sanitize_pull_filename, PullProgress, MODEL_CATALOG,
+};
+use crate::qwen3::{DecodeScratch, EngineMode, KvCache, ModelConfig, Qwen3Engine};
+use crate::radix_kv::RadixKvCache;
+use crate::sampler::{Sampler, SamplingParams};
+use crate::speculative::{step_lossless_speculative, DraftModelRunner, SpeculativeStats};
+use crate::threadpool::{SubCorePool, ThermalProfile};
+use crate::tokenizer::{BpeTokenizer, Utf8Stream};
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const WEB_UI_HTML: &str = include_str!("web_ui.html");
+const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Security configuration for `beebit serve` (F2: CORS Origin enforcement + optional API key).
+#[derive(Debug, Clone, Default)]
+pub struct ServerSecurity {
+    /// Additional allowed browser `Origin` entries (`--allow-origin` / `BEEBIT_ORIGINS`).
+    /// Standard loopback origins (`http://localhost[:port]`, `http://127.0.0.1[:port]`,
+    /// `http://[::1][:port]`) are always permitted.
+    pub allowed_origins: Vec<String>,
+    /// Optional API key required via `Authorization: Bearer <key>` on API/MCP routes.
+    pub api_key: Option<String>,
+}
+
+/// Configuration enabling Ollama-compatible dynamic model switching in `beebit serve`.
+#[derive(Debug, Clone)]
+pub struct DynamicModelConfig {
+    pub active_path: PathBuf,
+    pub models_dir: Option<PathBuf>,
+    pub ctx_len: usize,
+    pub ram_budget_mb: Option<usize>,
+    pub gpu_mode: GpuLayersMode,
+    pub gpu_device: Option<usize>,
+    pub kv_cache_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiEndpoint {
+    /// `/v1/chat/completions`, `/v1/completions` (default `temperature = 1.0`).
+    OpenAi,
+    /// `/api/chat`, `/api/generate` (default `temperature = 0.8`, `top_k = 40`, `top_p = 0.9`, `repeat_penalty = 1.1`).
+    Ollama,
+}
+
+pub struct ServerState {
+    pub engine: Qwen3Engine,
+    pub tokenizer: BpeTokenizer,
+    pub pool: SubCorePool,
+    pub kv: KvCache,
+    pub scratch: DecodeScratch,
+    pub radix_kv: RadixKvCache,
+    pub draft_runner: Option<DraftModelRunner>,
+    pub mode: EngineMode,
+    pub head_strategy: LmHeadStrategy,
+    pub mode_name: String,
+    pub model_name: String,
+    pub default_max_tokens: usize,
+    pub default_sampling: SamplingParams,
+    /// True when `--temp` was explicitly passed on the `beebit serve` CLI; otherwise each API
+    /// endpoint uses its ecosystem default (`OpenAI`: temp=1.0, `Ollama`: temp=0.8).
+    pub temp_explicit: bool,
+    pub use_speculative: bool,
+    /// Origin allow-list & optional Bearer API key (F2).
+    pub security: ServerSecurity,
+    /// Optional dynamic model switching across locally discovered GGUF models.
+    pub dynamic_models: Option<DynamicModelConfig>,
+    /// Optional per-token thermal pacing delay in milliseconds (`--thermal cool` / `--cool-ms`).
+    pub cool_ms: u64,
+}
+
+impl ServerState {
+    /// Lists all locally available models (active model first, plus deduplicated discovered GGUFs).
+    /// Returns `(display_name, file_size_bytes, full_path, is_active)`.
+    pub fn list_available_models(&self) -> Vec<(String, u64, PathBuf, bool)> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::<String>::new();
+
+        let active_path = self
+            .dynamic_models
+            .as_ref()
+            .map(|d| d.active_path.clone())
+            .unwrap_or_else(|| PathBuf::from(&self.model_name));
+        let active_size = std::fs::metadata(&active_path)
+            .map(|m| m.len())
+            .unwrap_or(self.engine.resident_layer_bytes as u64);
+        let active_key = canonical_path_key(&active_path);
+        seen.insert(active_key);
+        out.push((self.model_name.clone(), active_size, active_path.clone(), true));
+
+        let custom_dir = self
+            .dynamic_models
+            .as_ref()
+            .and_then(|d| d.models_dir.as_deref());
+        let mut search_dirs: Vec<Option<&Path>> = vec![custom_dir];
+        let parent_dir = active_path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(pd) = parent_dir {
+            if custom_dir != Some(pd) {
+                search_dirs.push(Some(pd));
+            }
+        }
+        for dir in search_dirs {
+            for (short_opt, size, path) in discover_local_models(dir) {
+                let key = canonical_path_key(&path);
+                if seen.insert(key) {
+                    let display = short_opt
+                        .map(|s| s.to_string())
+                        .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .unwrap_or_else(|| path.display().to_string());
+                    out.push((display, size, path, false));
+                }
+            }
+        }
+        out
+    }
+
+    /// Checks whether `spec` refers to the currently loaded model (by name, stem, or catalog alias).
+    pub fn matches_active_model(&self, spec: &str) -> bool {
+        let norm = normalize_model_tag(spec);
+        if norm.is_empty() {
+            return true;
+        }
+        if self.model_name.eq_ignore_ascii_case(norm) {
+            return true;
+        }
+        if let Some(stem) = Path::new(&self.model_name).file_stem().and_then(|s| s.to_str()) {
+            if stem.eq_ignore_ascii_case(norm) {
+                return true;
+            }
+        }
+        if let Some(entry) = lookup_catalog(norm) {
+            if self.model_name.eq_ignore_ascii_case(entry.filename)
+                || self.model_name.eq_ignore_ascii_case(entry.name)
+            {
+                return true;
+            }
+        }
+        if let Some(ref dcfg) = self.dynamic_models {
+            if let Some(fname) = dcfg.active_path.file_name().and_then(|s| s.to_str()) {
+                if fname.eq_ignore_ascii_case(norm) {
+                    return true;
+                }
+            }
+            if let Some(stem) = dcfg.active_path.file_stem().and_then(|s| s.to_str()) {
+                if stem.eq_ignore_ascii_case(norm) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Resolves a client-requested model identifier ONLY against discovered local GGUF models
+    /// (never allows arbitrary filesystem path traversal via HTTP).
+    pub fn find_local_model_path(&self, spec: &str) -> Option<PathBuf> {
+        let norm = normalize_model_tag(spec);
+        if norm.is_empty() {
+            return None;
+        }
+        let cat_filename = lookup_catalog(norm).map(|c| c.filename);
+        let available = self.list_available_models();
+        for (display, _, path, _) in &available {
+            if display.eq_ignore_ascii_case(norm) {
+                return Some(path.clone());
+            }
+            if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+                if fname.eq_ignore_ascii_case(norm)
+                    || cat_filename.is_some_and(|cf| fname.eq_ignore_ascii_case(cf))
+                {
+                    return Some(path.clone());
+                }
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                if stem.eq_ignore_ascii_case(norm) {
+                    return Some(path.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Loads any local `.gguf` file into this server state, optionally overriding `GpuLayersMode`.
+    pub fn load_model_from_path(
+        &mut self,
+        target_path: &Path,
+        gpu_override: Option<GpuLayersMode>,
+    ) -> Result<(), String> {
+        let dcfg = self.dynamic_models.clone().unwrap_or(DynamicModelConfig {
+            active_path: target_path.to_path_buf(),
+            models_dir: None,
+            ctx_len: self.engine.cfg.max_seq_len,
+            ram_budget_mb: None,
+            gpu_mode: GpuLayersMode::Auto,
+            gpu_device: None,
+            kv_cache_dir: None,
+        });
+        let gpu_mode = gpu_override.unwrap_or(dcfg.gpu_mode);
+
+        let t0 = Instant::now();
+        let gguf = GgufFile::open(target_path)
+            .map_err(|e| format!("Failed to open requested model '{}': {e}", target_path.display()))?;
+        let tokenizer = BpeTokenizer::from_gguf(&gguf)
+            .map_err(|e| format!("Failed to load tokenizer for '{}': {e}", target_path.display()))?;
+        let engine = Qwen3Engine::load_with_gpu(
+            &gguf,
+            &self.pool,
+            self.mode,
+            dcfg.ctx_len,
+            dcfg.ram_budget_mb,
+            gpu_mode,
+            dcfg.gpu_device,
+        )
+        .map_err(|e| format!("Failed to load requested model '{}': {e}", target_path.display()))?;
+
+        let new_name = target_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| target_path.display().to_string());
+        let radix_kv = RadixKvCache::new(&gguf.path, &engine.cfg, dcfg.kv_cache_dir.clone(), 256);
+        let kv = engine.new_kv_cache();
+        let scratch = engine.new_scratch(&self.pool);
+
+        eprintln!(
+            "[BeeBit Serve] Loaded model: {} ({}, backend={}, {:.1} MiB layer RAM) in {:.1} ms",
+            new_name,
+            engine.cfg.arch,
+            format_backend_short(&engine),
+            engine.resident_layer_bytes as f64 / (1024.0 * 1024.0),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+
+        self.engine = engine;
+        self.tokenizer = tokenizer;
+        self.kv = kv;
+        self.scratch = scratch;
+        self.radix_kv = radix_kv;
+        self.draft_runner = None;
+        self.model_name = new_name;
+        let mut updated = dcfg;
+        updated.active_path = target_path.to_path_buf();
+        updated.gpu_mode = gpu_mode;
+        self.dynamic_models = Some(updated);
+        Ok(())
+    }
+
+    /// Dynamically switches the active model when an Ollama/OpenAI client requests another
+    /// locally discovered `.gguf` model. Unknown placeholder names (e.g. `"gpt-4"`, `"default"`)
+    /// fall back to the active model for broad OpenAI client compatibility.
+    pub fn ensure_model_loaded(&mut self, requested: Option<&str>) -> Result<(), String> {
+        let Some(raw_spec) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        if self.matches_active_model(raw_spec) {
+            return Ok(());
+        }
+        let Some(dcfg) = self.dynamic_models.clone() else {
+            return Ok(());
+        };
+        let Some(target_path) = self.find_local_model_path(raw_spec) else {
+            return Ok(());
+        };
+        if canonical_path_key(&target_path) == canonical_path_key(&dcfg.active_path) {
+            return Ok(());
+        }
+        self.load_model_from_path(&target_path, None)
+    }
+}
+
+fn canonical_path_key(p: &Path) -> String {
+    let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canon.to_string_lossy().to_ascii_lowercase()
+}
+
+fn normalize_model_tag(spec: &str) -> &str {
+    let s = spec.trim();
+    if let Some(stripped) = s.strip_suffix(":latest") {
+        stripped.trim()
+    } else if let Some(stripped) = s.strip_suffix(":LATEST") {
+        stripped.trim()
+    } else {
+        s
+    }
+}
+
+/// Checks whether a browser `Origin` header is permitted by `ServerSecurity` (F2).
+///
+/// Permits `http://localhost[:port]`, `http://127.0.0.1[:port]`, `http://[::1][:port]`,
+/// and any exact match (or explicit `*`) in `extra_allowed`. Rejects lookalike hosts such
+/// as `http://localhost.evil.com` or `https://evil.example`.
+pub fn is_origin_allowed(origin: &str, extra_allowed: &[String]) -> bool {
+    let trimmed = origin.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_loopback_origin(trimmed) {
+        return true;
+    }
+    for entry in extra_allowed {
+        let e = entry.trim().trim_end_matches('/');
+        if e == "*" || (!e.is_empty() && e.eq_ignore_ascii_case(trimmed)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let Some(rest) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        if let Some(after) = rest.strip_prefix(host) {
+            if after.is_empty() {
+                return true;
+            }
+            if let Some(port_str) = after.strip_prefix(':') {
+                return !port_str.is_empty()
+                    && port_str.len() <= 5
+                    && port_str.bytes().all(|b| b.is_ascii_digit())
+                    && port_str.parse::<u16>().is_ok_and(|p| p > 0);
+            }
+        }
+    }
+    false
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn run_server(addr: &str, state: ServerState) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr)?;
+    run_server_with_listener(listener, addr, state)
+}
+
+pub fn run_server_with_listener(
+    listener: TcpListener,
+    addr: &str,
+    state: ServerState,
+) -> std::io::Result<()> {
+    let shared = Arc::new(Mutex::new(state));
+    {
+        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let host_part = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
+        if !matches!(host_part, "127.0.0.1" | "localhost" | "::1" | "[::1]") {
+            eprintln!(
+                "[BeeBit Security] WARNING: Binding to non-loopback address '{addr}'. {}",
+                if st.security.api_key.is_some() {
+                    "Bearer API key authentication is ENABLED."
+                } else {
+                    "Consider passing --api-key <secret> and restricting --allow-origin."
+                }
+            );
+        }
+        println!("==================================================================");
+        println!(" BeeBit Pure-Rust Server Ready (OpenAI + Ollama Compatible API)");
+        println!("  Web UI:     http://{addr}/");
+        println!("  OpenAI API: http://{addr}/v1/chat/completions  |  /v1/models");
+        println!("  Ollama API: http://{addr}/api/chat  |  /api/generate  |  /api/tags  |  /api/show  |  /api/ps");
+        println!("  MCP HTTP:   http://{addr}/mcp");
+        println!(
+            "  Model:      {} ({}, {:.1} MiB layer RAM, mode={}, ctx={}, thermal={})",
+            st.model_name,
+            st.engine.cfg.arch,
+            st.engine.resident_layer_bytes as f64 / (1024.0 * 1024.0),
+            st.mode_name,
+            st.engine.cfg.max_seq_len,
+            st.pool.thermal_profile().as_str()
+        );
+        println!(
+            "  Security:   Origin allowlist (loopback + {} extra) | API Key={}",
+            st.security.allowed_origins.len(),
+            if st.security.api_key.is_some() { "ON" } else { "OFF" }
+        );
+        println!(
+            "  Features:   Radix SSD KV-Cache ON | Dynamic Models={} | Sampling+TopK FastHead | Speculative={}",
+            if st.dynamic_models.is_some() { "ON" } else { "OFF" },
+            if st.draft_runner.is_some() {
+                "Dual-Model + Prompt-Lookup (greedy only)"
+            } else if st.use_speculative {
+                "Prompt-Lookup Suffix Matcher (greedy only)"
+            } else {
+                "Standard"
+            }
+        );
+        println!("==================================================================");
+    }
+
+    for stream in listener.incoming().flatten() {
+        let sh = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let _ = handle_connection(stream, sh);
+        });
+    }
+    Ok(())
+}
+
+/// Handles a single HTTP/1.1 connection on `stream` without panicking on malformed requests.
+pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line)? == 0 {
+        return Ok(());
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return write_json_error(&mut stream, "400 Bad Request", "Malformed HTTP request line", None);
+    }
+    let method = parts[0];
+    let path = parts[1].split('?').next().unwrap_or("/");
+
+    let mut content_length = 0usize;
+    let mut header_count = 0usize;
+    let mut origin_header: Option<String> = None;
+    let mut auth_header: Option<String> = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        header_count += 1;
+        if header_count > 128 {
+            return write_json_error(&mut stream, "400 Bad Request", "Too many HTTP headers", None);
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                match v.trim().parse::<usize>() {
+                    Ok(n) => content_length = n,
+                    Err(_) => {
+                        return write_json_error(
+                            &mut stream,
+                            "400 Bad Request",
+                            "Invalid Content-Length header",
+                            None,
+                        );
+                    }
+                }
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin_header = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(v.trim().to_string());
+            }
+        }
+    }
+
+    // F2: Enforce Origin allowlist (blocks cross-site browser / DNS-rebinding requests) & API key.
+    let (allowed_origins, required_api_key) = {
+        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        (st.security.allowed_origins.clone(), st.security.api_key.clone())
+    };
+    let cors_origin: Option<String> = if let Some(ref orig) = origin_header {
+        if !is_origin_allowed(orig, &allowed_origins) {
+            return write_json_error(
+                &mut stream,
+                "403 Forbidden",
+                "Origin not allowed by BeeBit server policy",
+                None,
+            );
+        }
+        Some(orig.clone())
+    } else {
+        None
+    };
+    let cors_ref = cors_origin.as_deref();
+
+    if method == "OPTIONS" {
+        return write_response(&mut stream, "204 No Content", "text/plain", "", cors_ref);
+    }
+
+    // Optional Bearer API key check (Web UI `/` and `HEAD /` remain accessible).
+    let is_public_ui = matches!((method, path), ("GET", "/") | ("HEAD", "/") | ("GET", "/index.html"));
+    if let Some(ref expected_key) = required_api_key {
+        if !is_public_ui {
+            let provided = auth_header
+                .as_deref()
+                .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
+                .unwrap_or("");
+            if !constant_time_eq(provided.as_bytes(), expected_key.as_bytes()) {
+                return write_json_error(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "Missing or invalid Bearer API key",
+                    cors_ref,
+                );
+            }
+        }
+    }
+
+    if content_length > MAX_HTTP_BODY_BYTES {
+        return write_json_error(
+            &mut stream,
+            "413 Payload Too Large",
+            "Request body exceeds 8 MiB limit",
+            cors_ref,
+        );
+    }
+
+    let mut body = vec![0u8; content_length];
+    if !body.is_empty() {
+        if reader.read_exact(&mut body).is_err() {
+            return write_json_error(&mut stream, "400 Bad Request", "Truncated request body", cors_ref);
+        }
+    }
+    let body_str = match std::str::from_utf8(&body) {
+        Ok(s) => s,
+        Err(_) => {
+            return write_json_error(
+                &mut stream,
+                "400 Bad Request",
+                "Request body is not valid UTF-8",
+                cors_ref,
+            );
+        }
+    };
+
+    match (method, path) {
+        ("HEAD", "/") => write_response(&mut stream, "200 OK", "text/plain", "", cors_ref),
+        ("GET", "/") | ("GET", "/index.html") => {
+            write_response(&mut stream, "200 OK", "text/html; charset=utf-8", WEB_UI_HTML, cors_ref)
+        }
+        ("GET", "/api/version") => {
+            let json = format!("{{\"version\":\"{}\"}}", env!("CARGO_PKG_VERSION"));
+            write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
+        }
+        ("GET", "/api/beebit/status") => {
+            let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let json = format_status_json(&st);
+            write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
+        }
+        ("POST", "/api/beebit/thermal") => {
+            if !validate_json_object(body_str) {
+                return write_json_error(&mut stream, "400 Bad Request", "Invalid JSON", cors_ref);
+            }
+            let Some(prof_str) = json_get_string(body_str, "profile") else {
+                return write_json_error(&mut stream, "400 Bad Request", "Missing 'profile'", cors_ref);
+            };
+            let Some(profile) = ThermalProfile::parse(&prof_str) else {
+                return write_json_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    "Invalid profile (expected performance|balanced|cool)",
+                    cors_ref,
+                );
+            };
+            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            st.pool.set_thermal_profile(profile);
+            st.cool_ms = json_get_u64(body_str, "cool_ms").unwrap_or_else(|| profile.default_cool_ms());
+            let json = format_status_json(&st);
+            write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
+        }
+        ("POST", "/api/beebit/select") => {
+            if !validate_json_object(body_str) {
+                return write_json_error(&mut stream, "400 Bad Request", "Invalid JSON", cors_ref);
+            }
+            let Some(req_model) = json_get_string(body_str, "model") else {
+                return write_json_error(&mut stream, "400 Bad Request", "Missing 'model'", cors_ref);
+            };
+            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.matches_active_model(&req_model) && st.find_local_model_path(&req_model).is_none() {
+                return write_json_error(
+                    &mut stream,
+                    "404 Not Found",
+                    &format!("Model '{}' not found locally", req_model),
+                    cors_ref,
+                );
+            }
+            if let Err(msg) = st.ensure_model_loaded(Some(&req_model)) {
+                return write_json_error(&mut stream, "500 Internal Server Error", &msg, cors_ref);
+            }
+            let json = format_status_json(&st);
+            write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
+        }
+        ("POST", "/api/beebit/gpu") => {
+            handle_beebit_gpu(&mut stream, body_str, shared, cors_ref)
+        }
+        ("POST", "/api/beebit/browse") => {
+            handle_beebit_browse(&mut stream, shared, cors_ref)
+        }
+        ("GET", "/api/beebit/catalog") => {
+            handle_beebit_catalog(&mut stream, shared, cors_ref)
+        }
+        ("POST", "/api/beebit/hf") => {
+            handle_beebit_hf_search(&mut stream, body_str, cors_ref)
+        }
+        ("POST", "/api/beebit/pull") => {
+            handle_beebit_pull_start(&mut stream, body_str, shared, cors_ref)
+        }
+        ("GET", "/api/beebit/pull/status") => {
+            let json = format_pull_status_json();
+            write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
+        }
+        ("GET", "/v1/models") => {
+            let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let now = unix_now();
+            let models = st.list_available_models();
+            let items: Vec<String> = models
+                .iter()
+                .map(|(name, _, _, _)| {
+                    format!(
+                        "{{\"id\":\"{}\",\"object\":\"model\",\"created\":{},\"owned_by\":\"beebit\"}}",
+                        json_escape(name),
+                        now
+                    )
+                })
+                .collect();
+            let json = format!("{{\"object\":\"list\",\"data\":[{}]}}", items.join(","));
+            write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
+        }
+        ("GET", "/api/tags") => {
+            let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let models = st.list_available_models();
+            let items: Vec<String> = models
+                .iter()
+                .map(|(name, size, _, is_active)| {
+                    let family = if *is_active {
+                        st.engine.cfg.arch.as_str()
+                    } else {
+                        "gguf"
+                    };
+                    format!(
+                        "{{\"name\":\"{}\",\"model\":\"{}\",\"size\":{},\"details\":{{\"format\":\"gguf\",\"family\":\"{}\"}}}}",
+                        json_escape(name),
+                        json_escape(name),
+                        size,
+                        json_escape(family)
+                    )
+                })
+                .collect();
+            let json = format!("{{\"models\":[{}]}}", items.join(","));
+            write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
+        }
+        ("GET", "/api/ps") => {
+            let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let json = format!(
+                "{{\"models\":[{{\"name\":\"{}\",\"model\":\"{}\",\"size\":{},\"size_vram\":{},\"details\":{{\"format\":\"gguf\",\"family\":\"{}\"}}}}]}}",
+                json_escape(&st.model_name),
+                json_escape(&st.model_name),
+                st.engine.resident_layer_bytes + st.engine.gpu_vram_bytes,
+                st.engine.gpu_vram_bytes,
+                json_escape(&st.engine.cfg.arch)
+            );
+            write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
+        }
+        ("POST", "/api/show") => handle_ollama_show(&mut stream, body_str, shared, cors_ref),
+        ("POST", "/v1/chat/completions") => {
+            handle_openai_chat(&mut stream, body_str, shared, cors_ref)
+        }
+        ("POST", "/v1/completions") => {
+            handle_openai_completion(&mut stream, body_str, shared, cors_ref)
+        }
+        ("POST", "/api/chat") => handle_ollama_chat(&mut stream, body_str, shared, cors_ref),
+        ("POST", "/api/generate") => handle_ollama_generate(&mut stream, body_str, shared, cors_ref),
+        ("POST", "/mcp") => {
+            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            match crate::mcp::handle_http_mcp_with_server_state(body_str, &mut st) {
+                Some(json) => write_response(&mut stream, "200 OK", "application/json", &json, cors_ref),
+                None => write_response(&mut stream, "202 Accepted", "application/json", "", cors_ref),
+            }
+        }
+        _ => write_json_error(&mut stream, "404 Not Found", "Endpoint not found", cors_ref),
+    }
+}
+
+fn handle_ollama_show(
+    stream: &mut TcpStream,
+    body: &str,
+    shared: Arc<Mutex<ServerState>>,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    if !validate_json_object(body) {
+        return write_json_error(stream, "400 Bad Request", "Invalid JSON request body", cors_origin);
+    }
+    let req_name = json_get_string(body, "name").or_else(|| json_get_string(body, "model"));
+    let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+    let (arch, ctx_len, n_layers, n_embd, vocab_size, label) = match req_name.as_deref() {
+        Some(spec) if !st.matches_active_model(spec) => {
+            if let Some(path) = st.find_local_model_path(spec) {
+                match GgufFile::open(&path).and_then(|g| {
+                    ModelConfig::from_gguf(&g, st.engine.cfg.max_seq_len).map(|c| (g, c))
+                }) {
+                    Ok((_, cfg)) => (
+                        cfg.arch,
+                        cfg.max_seq_len,
+                        cfg.num_layers,
+                        cfg.hidden_size,
+                        cfg.vocab_size,
+                        path.file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| spec.to_string()),
+                    ),
+                    Err(e) => {
+                        return write_json_error(
+                            stream,
+                            "500 Internal Server Error",
+                            &format!("Failed to inspect model: {e}"),
+                            cors_origin,
+                        );
+                    }
+                }
+            } else {
+                (
+                    st.engine.cfg.arch.clone(),
+                    st.engine.cfg.max_seq_len,
+                    st.engine.cfg.num_layers,
+                    st.engine.cfg.hidden_size,
+                    st.engine.cfg.vocab_size,
+                    st.model_name.clone(),
+                )
+            }
+        }
+        _ => (
+            st.engine.cfg.arch.clone(),
+            st.engine.cfg.max_seq_len,
+            st.engine.cfg.num_layers,
+            st.engine.cfg.hidden_size,
+            st.engine.cfg.vocab_size,
+            st.model_name.clone(),
+        ),
+    };
+    let json = format!(
+        "{{\"modelfile\":\"FROM {}\",\"parameters\":\"num_ctx {}\",\"details\":{{\"format\":\"gguf\",\"family\":\"{}\"}},\"model_info\":{{\"general.architecture\":\"{}\",\"{}.context_length\":{},\"{}.block_count\":{},\"{}.embedding_length\":{},\"beebit.vocab_size\":{}}}}}",
+        json_escape(&label),
+        ctx_len,
+        json_escape(&arch),
+        json_escape(&arch),
+        json_escape(&arch),
+        ctx_len,
+        json_escape(&arch),
+        n_layers,
+        json_escape(&arch),
+        n_embd,
+        vocab_size
+    );
+    write_response(stream, "200 OK", "application/json", &json, cors_origin)
+}
+
+pub(crate) fn format_backend_short(engine: &Qwen3Engine) -> String {
+    if let Some(ref gname) = engine.gpu_device_name {
+        format!("GPU {gname}")
+    } else if crate::simd::has_avx512_vnni() {
+        "CPU AVX-512".to_string()
+    } else if crate::simd::has_avx2_fma_f16c() {
+        "CPU AVX2".to_string()
+    } else if crate::simd::has_neon() {
+        "CPU NEON".to_string()
+    } else {
+        "CPU Scalar".to_string()
+    }
+}
+
+fn cached_gpu_summary() -> &'static Option<(String, u64)> {
+    static GPU_INFO: OnceLock<Option<(String, u64)>> = OnceLock::new();
+    GPU_INFO.get_or_init(|| {
+        let devs = list_gpu_devices();
+        devs.into_iter().next().map(|d| (d.name, d.vram_bytes))
+    })
+}
+
+fn format_status_json(st: &ServerState) -> String {
+    let layer_ram_mb = st.engine.resident_layer_bytes as f64 / (1024.0 * 1024.0);
+    let rss_bytes = process_rss_bytes();
+    let rss_mb = if rss_bytes > 0 {
+        rss_bytes as f64 / (1024.0 * 1024.0)
+    } else {
+        layer_ram_mb
+    };
+    let model_file_mb = st
+        .dynamic_models
+        .as_ref()
+        .and_then(|d| std::fs::metadata(&d.active_path).ok())
+        .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+        .unwrap_or(layer_ram_mb);
+    let backend = format_backend_short(&st.engine);
+    let gpu_detected = cached_gpu_summary();
+    let gpu_available = gpu_detected.is_some();
+    let gpu_detected_name = gpu_detected
+        .as_ref()
+        .map(|(n, _)| n.as_str())
+        .unwrap_or("");
+    let gpu_active = st.engine.gpu_layers > 0;
+    let gpu_vram_mb = st.engine.gpu_vram_bytes as f64 / (1024.0 * 1024.0);
+    format!(
+        "{{\"status\":\"ok\",\"version\":\"{}\",\"model\":\"{}\",\"arch\":\"{}\",\"mode\":\"{}\",\"thermal\":\"{}\",\"cool_ms\":{},\"backend\":\"{}\",\"layer_ram_mb\":{:.1},\"rss_mb\":{:.1},\"model_file_mb\":{:.1},\"ctx_len\":{},\"threads\":{},\"has_draft\":{},\"gpu_available\":{},\"gpu_active\":{},\"gpu_layers\":{},\"gpu_vram_mb\":{:.1},\"gpu_name\":\"{}\"}}",
+        env!("CARGO_PKG_VERSION"),
+        json_escape(&st.model_name),
+        json_escape(&st.engine.cfg.arch),
+        json_escape(&st.mode_name),
+        st.pool.thermal_profile().as_str(),
+        st.cool_ms,
+        json_escape(&backend),
+        layer_ram_mb,
+        rss_mb,
+        model_file_mb,
+        st.engine.cfg.max_seq_len,
+        st.pool.num_threads(),
+        st.draft_runner.is_some(),
+        gpu_available,
+        gpu_active,
+        st.engine.gpu_layers,
+        gpu_vram_mb,
+        json_escape(gpu_detected_name)
+    )
+}
+
+// ============================================================================
+// DESKTOP APP CONTROLS: LIVE GPU TOGGLE, NATIVE FILE PICKER, HF SEARCH & PULL
+// ============================================================================
+
+struct PullJobState {
+    active: bool,
+    spec: String,
+    filename: String,
+    saved_path: Option<PathBuf>,
+    error: Option<String>,
+    progress: Arc<PullProgress>,
+}
+
+fn pull_job_state() -> &'static Mutex<PullJobState> {
+    static JOB: OnceLock<Mutex<PullJobState>> = OnceLock::new();
+    JOB.get_or_init(|| {
+        Mutex::new(PullJobState {
+            active: false,
+            spec: String::new(),
+            filename: String::new(),
+            saved_path: None,
+            error: None,
+            progress: Arc::new(PullProgress::new(0)),
+        })
+    })
+}
+
+fn format_pull_status_json() -> String {
+    let g = pull_job_state().lock().unwrap_or_else(|e| e.into_inner());
+    let dl = g.progress.downloaded_bytes.load(Ordering::Relaxed);
+    let tot = g.progress.total_bytes.load(Ordering::Relaxed);
+    let pct = if tot > 0 {
+        ((dl as f64 / tot as f64) * 100.0).clamp(0.0, 100.0)
+    } else if !g.active && g.saved_path.is_some() {
+        100.0
+    } else {
+        0.0
+    };
+    let saved = g
+        .saved_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let err_json = match &g.error {
+        Some(e) => format!("\"{}\"", json_escape(e)),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"active\":{},\"phase\":\"{}\",\"spec\":\"{}\",\"filename\":\"{}\",\"downloaded_bytes\":{},\"total_bytes\":{},\"pct\":{:.1},\"saved\":\"{}\",\"error\":{}}}",
+        g.active,
+        json_escape(&g.progress.phase_str()),
+        json_escape(&g.spec),
+        json_escape(&g.filename),
+        dl,
+        tot,
+        pct,
+        json_escape(&saved),
+        err_json
+    )
+}
+
+fn handle_beebit_gpu(
+    stream: &mut TcpStream,
+    body: &str,
+    shared: Arc<Mutex<ServerState>>,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    if !validate_json_object(body) {
+        return write_json_error(stream, "400 Bad Request", "Invalid JSON", cors_origin);
+    }
+    let Some(mode_str) = json_get_string(body, "mode") else {
+        return write_json_error(stream, "400 Bad Request", "Missing 'mode' (cpu|gpu|auto)", cors_origin);
+    };
+    let gpu_mode = match mode_str.to_ascii_lowercase().as_str() {
+        "cpu" | "off" | "0" => GpuLayersMode::CpuOnly,
+        "gpu" | "all" | "on" => {
+            if cached_gpu_summary().is_none() {
+                return write_json_error(
+                    stream,
+                    "400 Bad Request",
+                    "No OpenCL GPU detected on this machine",
+                    cors_origin,
+                );
+            }
+            GpuLayersMode::All
+        }
+        "auto" => GpuLayersMode::Auto,
+        _ => {
+            return write_json_error(
+                stream,
+                "400 Bad Request",
+                "Invalid GPU mode (expected cpu|gpu|auto)",
+                cors_origin,
+            );
+        }
+    };
+    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+    let active_path = match st.dynamic_models.as_ref().map(|d| d.active_path.clone()) {
+        Some(p) if p.exists() => p,
+        _ => {
+            return write_json_error(
+                stream,
+                "400 Bad Request",
+                "Active model path is unavailable for backend reload",
+                cors_origin,
+            );
+        }
+    };
+    if let Err(msg) = st.load_model_from_path(&active_path, Some(gpu_mode)) {
+        return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
+    }
+    let json = format_status_json(&st);
+    write_response(stream, "200 OK", "application/json", &json, cors_origin)
+}
+
+fn handle_beebit_catalog(
+    stream: &mut TcpStream,
+    shared: Arc<Mutex<ServerState>>,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    let installed_lower: HashSet<String> = {
+        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        st.list_available_models()
+            .into_iter()
+            .filter_map(|(_, _, p, _)| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+            .collect()
+    };
+    let items: Vec<String> = MODEL_CATALOG
+        .iter()
+        .map(|e| {
+            let installed = installed_lower.contains(&e.filename.to_ascii_lowercase());
+            format!(
+                "{{\"name\":\"{}\",\"filename\":\"{}\",\"size_bytes\":{},\"size_mb\":{:.1},\"summary\":\"{}\",\"installed\":{}}}",
+                json_escape(e.name),
+                json_escape(e.filename),
+                e.size_bytes,
+                e.size_bytes as f64 / (1024.0 * 1024.0),
+                json_escape(e.summary),
+                installed
+            )
+        })
+        .collect();
+    let json = format!("{{\"models\":[{}]}}", items.join(","));
+    write_response(stream, "200 OK", "application/json", &json, cors_origin)
+}
+
+fn handle_beebit_hf_search(
+    stream: &mut TcpStream,
+    body: &str,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    if !validate_json_object(body) {
+        return write_json_error(stream, "400 Bad Request", "Invalid JSON", cors_origin);
+    }
+    let Some(repo_raw) = json_get_string(body, "repo") else {
+        return write_json_error(stream, "400 Bad Request", "Missing 'repo' (e.g. Qwen/Qwen3-0.6B-GGUF)", cors_origin);
+    };
+    match list_hf_repo_ggufs(&repo_raw) {
+        Ok((repo_id, files)) => {
+            let items: Vec<String> = files
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{{\"filename\":\"{}\",\"path\":\"{}\",\"size_bytes\":{},\"size_mb\":{:.1},\"url\":\"{}\"}}",
+                        json_escape(&f.filename),
+                        json_escape(&f.path),
+                        f.size_bytes,
+                        f.size_bytes as f64 / (1024.0 * 1024.0),
+                        json_escape(&f.url)
+                    )
+                })
+                .collect();
+            let json = format!(
+                "{{\"repo\":\"{}\",\"files\":[{}]}}",
+                json_escape(&repo_id),
+                items.join(",")
+            );
+            write_response(stream, "200 OK", "application/json", &json, cors_origin)
+        }
+        Err(e) => {
+            let status = if e.kind() == std::io::ErrorKind::InvalidInput {
+                "400 Bad Request"
+            } else if e.kind() == std::io::ErrorKind::NotFound {
+                "404 Not Found"
+            } else {
+                "502 Bad Gateway"
+            };
+            write_json_error(stream, status, &e.to_string(), cors_origin)
+        }
+    }
+}
+
+fn handle_beebit_pull_start(
+    stream: &mut TcpStream,
+    body: &str,
+    shared: Arc<Mutex<ServerState>>,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    if !validate_json_object(body) {
+        return write_json_error(stream, "400 Bad Request", "Invalid JSON", cors_origin);
+    }
+    let Some(raw_spec) = json_get_string(body, "spec") else {
+        return write_json_error(stream, "400 Bad Request", "Missing 'spec' (catalog name or https://...gguf URL)", cors_origin);
+    };
+    let spec = raw_spec.trim().to_string();
+    let (filename, size_hint) = if let Some(cat) = lookup_catalog(&spec) {
+        (cat.filename.to_string(), cat.size_bytes)
+    } else if spec.starts_with("https://") {
+        let no_q = spec.split('?').next().unwrap_or(&spec);
+        let no_f = no_q.split('#').next().unwrap_or(no_q);
+        let raw_name = no_f.rsplit('/').next().unwrap_or("");
+        match sanitize_pull_filename(raw_name) {
+            Ok(f) => (f, 0u64),
+            Err(e) => return write_json_error(stream, "400 Bad Request", &e.to_string(), cors_origin),
+        }
+    } else {
+        return write_json_error(
+            stream,
+            "400 Bad Request",
+            "Pass a built-in catalog short name or a direct https://...gguf URL (use /api/beebit/hf for HuggingFace repo IDs)",
+            cors_origin,
+        );
+    };
+
+    let dest_dir = {
+        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        st.dynamic_models
+            .as_ref()
+            .and_then(|d| d.models_dir.clone())
+            .unwrap_or_else(default_models_dir)
+    };
+
+    let progress = Arc::new(PullProgress::new(size_hint));
+    {
+        let mut job = pull_job_state().lock().unwrap_or_else(|e| e.into_inner());
+        if job.active {
+            return write_json_error(
+                stream,
+                "409 Conflict",
+                &format!("A model download is already in progress ({})", job.filename),
+                cors_origin,
+            );
+        }
+        job.active = true;
+        job.spec = spec.clone();
+        job.filename = filename;
+        job.saved_path = None;
+        job.error = None;
+        job.progress = Arc::clone(&progress);
+    }
+
+    std::thread::spawn(move || {
+        let res = pull_model_with_progress(&spec, &dest_dir, false, false, Some(&progress));
+        let mut job = pull_job_state().lock().unwrap_or_else(|e| e.into_inner());
+        job.active = false;
+        match res {
+            Ok(saved) => {
+                job.saved_path = Some(saved);
+                job.error = None;
+            }
+            Err(e) => {
+                job.error = Some(e.to_string());
+            }
+        }
+    });
+
+    let json = format_pull_status_json();
+    write_response(stream, "202 Accepted", "application/json", &json, cors_origin)
+}
+
+fn handle_beebit_browse(
+    stream: &mut TcpStream,
+    shared: Arc<Mutex<ServerState>>,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    let is_loopback = stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
+    if !is_loopback {
+        return write_json_error(
+            stream,
+            "403 Forbidden",
+            "Local file dialog is only allowed from loopback clients",
+            cors_origin,
+        );
+    }
+    match pick_local_gguf_file() {
+        Ok(None) => write_response(stream, "200 OK", "application/json", "{\"cancelled\":true}", cors_origin),
+        Ok(Some(path)) => {
+            if !path.is_file()
+                || !path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            {
+                return write_json_error(
+                    stream,
+                    "400 Bad Request",
+                    "Selected file must be an existing .gguf model",
+                    cors_origin,
+                );
+            }
+            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(msg) = st.load_model_from_path(&path, None) {
+                return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
+            }
+            let json = format_status_json(&st);
+            write_response(stream, "200 OK", "application/json", &json, cors_origin)
+        }
+        Err(e) => write_json_error(stream, "500 Internal Server Error", &e, cors_origin),
+    }
+}
+
+/// Opens the OS native modal file picker filtered to `*.gguf` with zero external crates.
+fn pick_local_gguf_file() -> Result<Option<PathBuf>, String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::{c_void, CString};
+        use std::ptr;
+
+        #[repr(C)]
+        struct OpenFileNameW {
+            l_struct_size: u32,
+            hwnd_owner: isize,
+            h_instance: isize,
+            lpstr_filter: *const u16,
+            lpstr_custom_filter: *mut u16,
+            n_max_cust_filter: u32,
+            n_filter_index: u32,
+            lpstr_file: *mut u16,
+            n_max_file: u32,
+            lpstr_file_title: *mut u16,
+            n_max_file_title: u32,
+            lpstr_initial_dir: *const u16,
+            lpstr_title: *const u16,
+            flags: u32,
+            n_file_offset: u16,
+            n_file_extension: u16,
+            lpstr_def_ext: *const u16,
+            l_cust_data: isize,
+            lpfn_hook: isize,
+            lp_template_name: *const u16,
+            pv_reserved: *mut c_void,
+            dw_reserved: u32,
+            flags_ex: u32,
+        }
+
+        extern "system" {
+            fn LoadLibraryA(name: *const i8) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const i8) -> *mut c_void;
+            fn FreeLibrary(module: *mut c_void) -> i32;
+        }
+        type FnGetOpenFileNameW = unsafe extern "system" fn(*mut OpenFileNameW) -> i32;
+
+        const OFN_EXPLORER: u32 = 0x0008_0000;
+        const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+        const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+        const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+        let filter: Vec<u16> = "GGUF Models (*.gguf)\0*.gguf\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let title: Vec<u16> = "Open Local GGUF Model\0".encode_utf16().collect();
+        let mut file_buf = vec![0u16; 4096];
+
+        unsafe {
+            let dll = CString::new("comdlg32.dll").unwrap();
+            let hmod = LoadLibraryA(dll.as_ptr());
+            if hmod.is_null() {
+                return Err("Failed to load comdlg32.dll".to_string());
+            }
+            let sym = CString::new("GetOpenFileNameW").unwrap();
+            let proc = GetProcAddress(hmod, sym.as_ptr());
+            if proc.is_null() {
+                FreeLibrary(hmod);
+                return Err("Missing GetOpenFileNameW in comdlg32.dll".to_string());
+            }
+            let get_open_file_name: FnGetOpenFileNameW = std::mem::transmute(proc);
+            let mut ofn = OpenFileNameW {
+                l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+                hwnd_owner: 0,
+                h_instance: 0,
+                lpstr_filter: filter.as_ptr(),
+                lpstr_custom_filter: ptr::null_mut(),
+                n_max_cust_filter: 0,
+                n_filter_index: 1,
+                lpstr_file: file_buf.as_mut_ptr(),
+                n_max_file: file_buf.len() as u32,
+                lpstr_file_title: ptr::null_mut(),
+                n_max_file_title: 0,
+                lpstr_initial_dir: ptr::null(),
+                lpstr_title: title.as_ptr(),
+                flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+                n_file_offset: 0,
+                n_file_extension: 0,
+                lpstr_def_ext: ptr::null(),
+                l_cust_data: 0,
+                lpfn_hook: 0,
+                lp_template_name: ptr::null(),
+                pv_reserved: ptr::null_mut(),
+                dw_reserved: 0,
+                flags_ex: 0,
+            };
+            let ok = get_open_file_name(&mut ofn);
+            FreeLibrary(hmod);
+            if ok == 0 {
+                return Ok(None);
+            }
+            let nul = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+            let s = String::from_utf16_lossy(&file_buf[..nul]);
+            if s.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(PathBuf::from(s)))
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose file of type {\"gguf\"} with prompt \"Open Local GGUF Model\")",
+            ])
+            .output()
+            .map_err(|e| format!("Failed to invoke osascript file picker: {e}"))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) })
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--title=Open Local GGUF Model",
+                "--file-filter=GGUF models (*.gguf) | *.gguf",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) });
+            }
+            return Ok(None);
+        }
+        if let Ok(out) = std::process::Command::new("kdialog")
+            .args(["--getopenfilename", ".", "*.gguf"])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) });
+            }
+            return Ok(None);
+        }
+        Err("No desktop file dialog found (install zenity or kdialog, or launch `beebit app /path/to/model.gguf`)".to_string())
+    }
+}
+
+pub(crate) struct GenResult {
+    pub text: String,
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub completion_tokens: usize,
+    pub ttft_ms: f64,
+    pub pp_tok_s: f64,
+    pub tok_s: f64,
+    pub rss_mb: f64,
+    pub spec_stats: SpeculativeStats,
+}
+
+pub(crate) fn prepare_prompt_ids(
+    st: &ServerState,
+    formatted_prompt: &str,
+    is_chat: bool,
+) -> Result<Vec<u32>, String> {
+    let mut prompt_ids = st.tokenizer.encode(formatted_prompt);
+    if !is_chat && st.tokenizer.add_bos_token {
+        if let Some(bos) = st.tokenizer.bos_token_id {
+            if prompt_ids.first().copied() != Some(bos) {
+                prompt_ids.insert(0, bos);
+            }
+        }
+    }
+    if prompt_ids.is_empty() {
+        prompt_ids.push(st.tokenizer.bos_token_id.unwrap_or(1));
+    }
+    if prompt_ids.len() >= st.engine.cfg.max_seq_len {
+        return Err(format!(
+            "Prompt length ({} tokens) exceeds context window ({} tokens)",
+            prompt_ids.len(),
+            st.engine.cfg.max_seq_len
+        ));
+    }
+    Ok(prompt_ids)
+}
+
+pub(crate) fn generate_streamed<F>(
+    st: &mut ServerState,
+    prompt_ids: &[u32],
+    max_tokens: usize,
+    sampling: SamplingParams,
+    mut on_piece: F,
+) -> std::io::Result<GenResult>
+where
+    F: FnMut(&str) -> std::io::Result<()>,
+{
+    let t_start = Instant::now();
+    let cache_stats = st.radix_kv.restore_prefix(prompt_ids, &mut st.kv);
+    let cached = cache_stats.matched_tokens;
+    if cached > 0 {
+        st.engine.sync_kv_prefix_to_gpu(&st.kv, cached);
+    }
+    let suffix = &prompt_ids[cached..];
+
+    let is_greedy = sampling.is_greedy();
+    let stop_seqs = sampling.stop.clone();
+    let mut sampler = Sampler::new(sampling);
+    let mut logits_buf = Vec::new();
+
+    // Non-greedy sampling evaluates full logits on CPU, so wake the pool when needed.
+    // `BurstGuard` guarantees `exit_burst()` runs even on early return or panic (F6).
+    let use_cpu_burst = !st.engine.is_full_gpu() || st.draft_runner.is_some() || !is_greedy;
+    let _burst = st.pool.burst_guard(use_cpu_burst);
+
+    let (mut next_tok, _) = if is_greedy {
+        st.engine.prefill_tokens_greedy(
+            suffix,
+            cached,
+            &mut st.kv,
+            &mut st.scratch,
+            &st.pool,
+            st.mode,
+            st.head_strategy,
+        )
+    } else {
+        st.engine.prefill_tokens_sampled(
+            suffix,
+            cached,
+            &mut st.kv,
+            &mut st.scratch,
+            &st.pool,
+            st.mode,
+            st.head_strategy,
+            &mut sampler,
+            prompt_ids,
+            &mut logits_buf,
+        )
+    };
+    let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+
+    // Persist newly computed prefix blocks to RAM + SSD `.beekv`!
+    st.engine
+        .sync_kv_range_from_gpu(&mut st.kv, cached, prompt_ids.len());
+    st.radix_kv.store_prefix(prompt_ids, cached, &st.kv);
+
+    // Speculative decode is greedy-exact (`temperature <= 0` and `repeat_penalty == 1.0`).
+    let can_spec = is_greedy && (st.use_speculative || st.draft_runner.is_some());
+    if can_spec {
+        if let Some(ref mut dr) = st.draft_runner {
+            dr.prefill_prompt(prompt_ids, &st.pool);
+        }
+    }
+
+    let mut utf8_stream = Utf8Stream::new();
+    let mut full_text = String::new();
+    let mut history = prompt_ids.to_vec();
+    let mut pos = prompt_ids.len();
+    let mut generated = 0usize;
+    let mut stopped_by_seq = false;
+
+    let new_prompt_tokens = prompt_ids.len().saturating_sub(cached).max(1);
+    let pp_tok_s = if ttft_ms > 0.0 {
+        new_prompt_tokens as f64 / (ttft_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let rss_bytes = process_rss_bytes();
+    let rss_mb = if rss_bytes > 0 {
+        rss_bytes as f64 / (1024.0 * 1024.0)
+    } else {
+        st.engine.resident_layer_bytes as f64 / (1024.0 * 1024.0)
+    };
+
+    if max_tokens > 0 && !st.tokenizer.is_stop_token(next_tok) {
+        let piece = utf8_stream.push_tokens(&st.tokenizer, &[next_tok]);
+        if !piece.is_empty() {
+            full_text.push_str(&piece);
+            if stop_seqs.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
+                return Ok(GenResult {
+                    text: trim_stop_seq(&full_text, &stop_seqs),
+                    prompt_tokens: prompt_ids.len(),
+                    cached_tokens: cached,
+                    completion_tokens: 0,
+                    ttft_ms,
+                    pp_tok_s,
+                    tok_s: 0.0,
+                    rss_mb,
+                    spec_stats: SpeculativeStats::default(),
+                });
+            }
+            on_piece(&piece)?;
+        }
+        history.push(next_tok);
+        generated += 1;
+    } else {
+        return Ok(GenResult {
+            text: full_text,
+            prompt_tokens: prompt_ids.len(),
+            cached_tokens: cached,
+            completion_tokens: 0,
+            ttft_ms,
+            pp_tok_s,
+            tok_s: 0.0,
+            rss_mb,
+            spec_stats: SpeculativeStats::default(),
+        });
+    }
+
+    let mut spec_stats = SpeculativeStats::default();
+    let t_tg = Instant::now();
+    let mut decode_runs = 0usize;
+    let ctx_len = st.engine.cfg.max_seq_len;
+    let cool_ms = st.cool_ms;
+
+    while generated < max_tokens && pos + 1 < ctx_len {
+        if can_spec && pos + 8 < ctx_len {
+            let emitted = step_lossless_speculative(
+                &st.engine,
+                &mut st.kv,
+                &mut st.scratch,
+                st.head_strategy,
+                st.draft_runner.as_mut(),
+                &history,
+                next_tok,
+                pos,
+                &st.pool,
+                &mut spec_stats,
+            );
+            let mut hit_stop = false;
+            for tok in emitted {
+                pos += 1;
+                generated += 1;
+                decode_runs += 1;
+                next_tok = tok;
+                if st.tokenizer.is_stop_token(tok) {
+                    hit_stop = true;
+                    break;
+                }
+                let piece = utf8_stream.push_tokens(&st.tokenizer, &[tok]);
+                if !piece.is_empty() {
+                    full_text.push_str(&piece);
+                    if stop_seqs.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
+                        full_text = trim_stop_seq(&full_text, &stop_seqs);
+                        stopped_by_seq = true;
+                        hit_stop = true;
+                        break;
+                    }
+                    on_piece(&piece)?;
+                }
+                history.push(tok);
+                if generated >= max_tokens || pos + 1 >= ctx_len {
+                    hit_stop = true;
+                    break;
+                }
+            }
+            if hit_stop {
+                break;
+            }
+        } else {
+            let (tok, _) = if is_greedy {
+                st.engine.forward_token_greedy(
+                    next_tok,
+                    pos,
+                    &mut st.kv,
+                    &mut st.scratch,
+                    &st.pool,
+                    st.mode,
+                    st.head_strategy,
+                )
+            } else {
+                st.engine.forward_token_sampled(
+                    next_tok,
+                    pos,
+                    &mut st.kv,
+                    &mut st.scratch,
+                    &st.pool,
+                    st.mode,
+                    st.head_strategy,
+                    &mut sampler,
+                    &history,
+                    &mut logits_buf,
+                )
+            };
+            next_tok = tok;
+            pos += 1;
+            generated += 1;
+            decode_runs += 1;
+            if st.tokenizer.is_stop_token(tok) {
+                break;
+            }
+            let piece = utf8_stream.push_tokens(&st.tokenizer, &[tok]);
+            if !piece.is_empty() {
+                full_text.push_str(&piece);
+                if stop_seqs.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
+                    full_text = trim_stop_seq(&full_text, &stop_seqs);
+                    stopped_by_seq = true;
+                    break;
+                }
+                on_piece(&piece)?;
+            }
+            history.push(tok);
+        }
+        if cool_ms > 0 {
+            std::thread::sleep(Duration::from_millis(cool_ms));
+        }
+    }
+
+    if !stopped_by_seq {
+        let tail = utf8_stream.flush();
+        if !tail.is_empty() {
+            full_text.push_str(&tail);
+            if stop_seqs.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
+                full_text = trim_stop_seq(&full_text, &stop_seqs);
+            } else {
+                on_piece(&tail)?;
+            }
+        }
+    }
+    drop(_burst);
+
+    let tg_secs = t_tg.elapsed().as_secs_f64();
+    let tok_s = if tg_secs > 0.0 {
+        decode_runs as f64 / tg_secs
+    } else {
+        0.0
+    };
+    let rss_end = process_rss_bytes();
+    let rss_mb_end = if rss_end > 0 {
+        rss_end as f64 / (1024.0 * 1024.0)
+    } else {
+        rss_mb
+    };
+
+    Ok(GenResult {
+        text: full_text,
+        prompt_tokens: prompt_ids.len(),
+        cached_tokens: cached,
+        completion_tokens: generated,
+        ttft_ms,
+        pp_tok_s,
+        tok_s,
+        rss_mb: rss_mb_end,
+        spec_stats,
+    })
+}
+
+fn trim_stop_seq(text: &str, stops: &[String]) -> String {
+    for s in stops {
+        if !s.is_empty() {
+            if let Some(stripped) = text.strip_suffix(s.as_str()) {
+                return stripped.to_string();
+            }
+        }
+    }
+    text.to_string()
+}
+
+/// Resolves request sampling parameters using predictable per-endpoint defaults when the client
+/// omits `temperature` (and `--temp` was not overridden on `beebit serve`):
+/// - OpenAI (`/v1/*`): `temperature = 1.0`, `top_k = 0`, `top_p = 1.0`, `repeat_penalty = 1.0`
+/// - Ollama (`/api/*`): `temperature = 0.8`, `top_k = 40`, `top_p = 0.9`, `repeat_penalty = 1.1`
+pub fn resolve_endpoint_sampling(
+    body: &str,
+    base: &SamplingParams,
+    endpoint: ApiEndpoint,
+    temp_explicit: bool,
+) -> SamplingParams {
+    let mut defaults = base.clone();
+    if !temp_explicit {
+        match endpoint {
+            ApiEndpoint::OpenAi => {
+                defaults.temperature = 1.0;
+                defaults.top_k = 0;
+                defaults.top_p = 1.0;
+                defaults.min_p = 0.0;
+                defaults.repeat_penalty = 1.0;
+            }
+            ApiEndpoint::Ollama => {
+                defaults.temperature = 0.8;
+                defaults.top_k = 40;
+                defaults.top_p = 0.9;
+                defaults.min_p = 0.0;
+                defaults.repeat_penalty = 1.1;
+            }
+        }
+    }
+    let mut p = parse_sampling_from_json(body, &defaults);
+    // When a client explicitly requests deterministic greedy (`temperature <= 0`) without
+    // specifying `repeat_penalty`, clear endpoint defaults (e.g. Ollama's `repeat_penalty = 1.1`)
+    // so `is_greedy()` triggers the fast `turbo-dense` LM-head path cleanly.
+    if let Some(req_temp) = json_get_f32(body, "temperature") {
+        if req_temp <= 0.0 && json_get_f32(body, "repeat_penalty").is_none() {
+            p.repeat_penalty = 1.0;
+        }
+    }
+    p
+}
+
+fn parse_sampling_from_json(body: &str, defaults: &SamplingParams) -> SamplingParams {
+    let mut p = defaults.clone();
+    if let Some(t) = json_get_f32(body, "temperature") {
+        p.temperature = t.max(0.0);
+    }
+    if let Some(k) = json_get_usize(body, "top_k") {
+        p.top_k = k;
+    }
+    if let Some(tp) = json_get_f32(body, "top_p") {
+        p.top_p = tp.clamp(0.0, 1.0);
+    }
+    if let Some(mp) = json_get_f32(body, "min_p") {
+        p.min_p = mp.clamp(0.0, 1.0);
+    }
+    if let Some(rp) = json_get_f32(body, "repeat_penalty") {
+        p.repeat_penalty = rp.max(0.1);
+    }
+    if let Some(rn) = json_get_usize(body, "repeat_last_n") {
+        p.repeat_last_n = rn;
+    }
+    if let Some(seed) = json_get_u64(body, "seed") {
+        p.seed = Some(seed);
+    }
+    let stops = json_get_string_or_array(body, "stop");
+    if !stops.is_empty() {
+        p.stop = stops;
+    }
+    p
+}
+
+fn handle_openai_chat(
+    stream: &mut TcpStream,
+    body: &str,
+    shared: Arc<Mutex<ServerState>>,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    if !validate_json_object(body) {
+        return write_json_error(stream, "400 Bad Request", "Invalid JSON request body", cors_origin);
+    }
+    let want_stream = json_get_bool(body, "stream").unwrap_or(false);
+    let max_tokens = json_get_usize(body, "max_tokens")
+        .or_else(|| json_get_usize(body, "max_completion_tokens"));
+    let req_model = json_get_string(body, "model");
+    let messages = parse_openai_messages(body);
+    let messages = if messages.is_empty() {
+        match json_get_string(body, "prompt") {
+            Some(p) if !p.is_empty() => vec![("user".to_string(), p)],
+            _ => {
+                return write_json_error(
+                    stream,
+                    "400 Bad Request",
+                    "Missing or empty 'messages' array",
+                    cors_origin,
+                );
+            }
+        }
+    } else {
+        messages
+    };
+
+    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(msg) = st.ensure_model_loaded(req_model.as_deref()) {
+        return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
+    }
+    let sampling =
+        resolve_endpoint_sampling(body, &st.default_sampling, ApiEndpoint::OpenAi, st.temp_explicit);
+    let max_t = max_tokens.unwrap_or(st.default_max_tokens);
+    let model_name = st.model_name.clone();
+    let formatted = st
+        .tokenizer
+        .format_chat_messages(&st.engine.cfg.arch, &messages);
+    let prompt_ids = match prepare_prompt_ids(&st, &formatted, true) {
+        Ok(ids) => ids,
+        Err(msg) => return write_json_error(stream, "400 Bad Request", &msg, cors_origin),
+    };
+    let now = unix_now();
+    let req_id = format!("chatcmpl-beebit-{now}");
+
+    if want_stream {
+        write_stream_headers(stream, "text/event-stream", true, cors_origin)?;
+        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |piece| {
+            let chunk = format!(
+                "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                json_escape(&model_name),
+                json_escape(piece)
+            );
+            stream.write_all(chunk.as_bytes())?;
+            stream.flush()
+        })?;
+        let final_chunk = format!(
+            "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"beebit_stats\":{{\"tok_s\":{:.2},\"pp_tok_s\":{:.2},\"ttft_ms\":{:.2},\"rss_mb\":{:.1},\"cached_tokens\":{},\"prompt_tokens\":{},\"completion_tokens\":{},\"tok_per_step\":{:.2}}}}}\n\ndata: [DONE]\n\n",
+            json_escape(&model_name),
+            res.tok_s,
+            res.pp_tok_s,
+            res.ttft_ms,
+            res.rss_mb,
+            res.cached_tokens,
+            res.prompt_tokens,
+            res.completion_tokens,
+            res.spec_stats.tokens_per_step()
+        );
+        stream.write_all(final_chunk.as_bytes())?;
+        stream.flush()
+    } else {
+        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
+        let json = format!(
+            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"beebit_stats\":{{\"tok_s\":{:.2},\"pp_tok_s\":{:.2},\"ttft_ms\":{:.2},\"rss_mb\":{:.1},\"cached_tokens\":{},\"tok_per_step\":{:.2}}}}}",
+            json_escape(&model_name),
+            json_escape(&res.text),
+            res.prompt_tokens,
+            res.completion_tokens,
+            res.prompt_tokens + res.completion_tokens,
+            res.tok_s,
+            res.pp_tok_s,
+            res.ttft_ms,
+            res.rss_mb,
+            res.cached_tokens,
+            res.spec_stats.tokens_per_step()
+        );
+        write_response(stream, "200 OK", "application/json", &json, cors_origin)
+    }
+}
+
+fn handle_openai_completion(
+    stream: &mut TcpStream,
+    body: &str,
+    shared: Arc<Mutex<ServerState>>,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    if !validate_json_object(body) {
+        return write_json_error(stream, "400 Bad Request", "Invalid JSON request body", cors_origin);
+    }
+    let Some(prompt) = json_get_string(body, "prompt") else {
+        return write_json_error(stream, "400 Bad Request", "Missing 'prompt' field", cors_origin);
+    };
+    let max_tokens = json_get_usize(body, "max_tokens");
+    let req_model = json_get_string(body, "model");
+    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(msg) = st.ensure_model_loaded(req_model.as_deref()) {
+        return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
+    }
+    let sampling =
+        resolve_endpoint_sampling(body, &st.default_sampling, ApiEndpoint::OpenAi, st.temp_explicit);
+    let max_t = max_tokens.unwrap_or(st.default_max_tokens);
+    let model_name = st.model_name.clone();
+    let prompt_ids = match prepare_prompt_ids(&st, &prompt, false) {
+        Ok(ids) => ids,
+        Err(msg) => return write_json_error(stream, "400 Bad Request", &msg, cors_origin),
+    };
+    let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
+    let json = format!(
+        "{{\"id\":\"cmpl-beebit\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"finish_reason\":\"stop\"}}],\"beebit_stats\":{{\"tok_s\":{:.2},\"ttft_ms\":{:.2},\"cached_tokens\":{}}}}}",
+        unix_now(),
+        json_escape(&model_name),
+        json_escape(&res.text),
+        res.tok_s,
+        res.ttft_ms,
+        res.cached_tokens
+    );
+    write_response(stream, "200 OK", "application/json", &json, cors_origin)
+}
+
+fn handle_ollama_chat(
+    stream: &mut TcpStream,
+    body: &str,
+    shared: Arc<Mutex<ServerState>>,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    if !validate_json_object(body) {
+        return write_json_error(stream, "400 Bad Request", "Invalid JSON request body", cors_origin);
+    }
+    let want_stream = json_get_bool(body, "stream").unwrap_or(true);
+    let req_model = json_get_string(body, "model");
+    let messages = parse_openai_messages(body);
+    if messages.is_empty() {
+        return write_json_error(
+            stream,
+            "400 Bad Request",
+            "Missing or empty 'messages' array",
+            cors_origin,
+        );
+    }
+    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(msg) = st.ensure_model_loaded(req_model.as_deref()) {
+        return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
+    }
+    let sampling =
+        resolve_endpoint_sampling(body, &st.default_sampling, ApiEndpoint::Ollama, st.temp_explicit);
+    let max_t = json_get_usize(body, "num_predict").unwrap_or(st.default_max_tokens);
+    let model_name = st.model_name.clone();
+    let formatted = st
+        .tokenizer
+        .format_chat_messages(&st.engine.cfg.arch, &messages);
+    let prompt_ids = match prepare_prompt_ids(&st, &formatted, true) {
+        Ok(ids) => ids,
+        Err(msg) => return write_json_error(stream, "400 Bad Request", &msg, cors_origin),
+    };
+
+    if want_stream {
+        write_stream_headers(stream, "application/x-ndjson", false, cors_origin)?;
+        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |piece| {
+            let line = format!(
+                "{{\"model\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"done\":false}}\n",
+                json_escape(&model_name),
+                json_escape(piece)
+            );
+            stream.write_all(line.as_bytes())?;
+            stream.flush()
+        })?;
+        let end = format!(
+            "{{\"model\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"\"}},\"done\":true,\"eval_count\":{},\"prompt_eval_count\":{},\"beebit_cached_tokens\":{},\"beebit_tok_s\":{:.2}}}\n",
+            json_escape(&model_name),
+            res.completion_tokens,
+            res.prompt_tokens,
+            res.cached_tokens,
+            res.tok_s
+        );
+        stream.write_all(end.as_bytes())?;
+        stream.flush()
+    } else {
+        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
+        let json = format!(
+            "{{\"model\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"done\":true,\"eval_count\":{},\"prompt_eval_count\":{},\"beebit_cached_tokens\":{},\"beebit_tok_s\":{:.2}}}",
+            json_escape(&model_name),
+            json_escape(&res.text),
+            res.completion_tokens,
+            res.prompt_tokens,
+            res.cached_tokens,
+            res.tok_s
+        );
+        write_response(stream, "200 OK", "application/json", &json, cors_origin)
+    }
+}
+
+fn handle_ollama_generate(
+    stream: &mut TcpStream,
+    body: &str,
+    shared: Arc<Mutex<ServerState>>,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    if !validate_json_object(body) {
+        return write_json_error(stream, "400 Bad Request", "Invalid JSON request body", cors_origin);
+    }
+    let Some(prompt) = json_get_string(body, "prompt") else {
+        return write_json_error(stream, "400 Bad Request", "Missing 'prompt' field", cors_origin);
+    };
+    let want_stream = json_get_bool(body, "stream").unwrap_or(false);
+    let raw_mode = json_get_bool(body, "raw").unwrap_or(false);
+    let req_model = json_get_string(body, "model");
+    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(msg) = st.ensure_model_loaded(req_model.as_deref()) {
+        return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
+    }
+    let sampling =
+        resolve_endpoint_sampling(body, &st.default_sampling, ApiEndpoint::Ollama, st.temp_explicit);
+    let max_t = json_get_usize(body, "num_predict").unwrap_or(st.default_max_tokens);
+    let model_name = st.model_name.clone();
+    let formatted = if raw_mode {
+        prompt
+    } else {
+        st.tokenizer
+            .format_chat_messages(&st.engine.cfg.arch, &[("user".to_string(), prompt)])
+    };
+    let prompt_ids = match prepare_prompt_ids(&st, &formatted, !raw_mode) {
+        Ok(ids) => ids,
+        Err(msg) => return write_json_error(stream, "400 Bad Request", &msg, cors_origin),
+    };
+
+    if want_stream {
+        write_stream_headers(stream, "application/x-ndjson", false, cors_origin)?;
+        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |piece| {
+            let line = format!(
+                "{{\"model\":\"{}\",\"response\":\"{}\",\"done\":false}}\n",
+                json_escape(&model_name),
+                json_escape(piece)
+            );
+            stream.write_all(line.as_bytes())?;
+            stream.flush()
+        })?;
+        let end = format!(
+            "{{\"model\":\"{}\",\"response\":\"\",\"done\":true,\"eval_count\":{},\"beebit_cached_tokens\":{},\"beebit_tok_s\":{:.2}}}\n",
+            json_escape(&model_name),
+            res.completion_tokens,
+            res.cached_tokens,
+            res.tok_s
+        );
+        stream.write_all(end.as_bytes())?;
+        stream.flush()
+    } else {
+        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
+        let json = format!(
+            "{{\"model\":\"{}\",\"response\":\"{}\",\"done\":true,\"eval_count\":{},\"beebit_cached_tokens\":{},\"beebit_tok_s\":{:.2}}}",
+            json_escape(&model_name),
+            json_escape(&res.text),
+            res.completion_tokens,
+            res.cached_tokens,
+            res.tok_s
+        );
+        write_response(stream, "200 OK", "application/json", &json, cors_origin)
+    }
+}
+
+fn write_json_error(
+    stream: &mut TcpStream,
+    status: &str,
+    msg: &str,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    let body = format!(
+        "{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\"}}}}",
+        json_escape(msg)
+    );
+    write_response(stream, status, "application/json", &body, cors_origin)
+}
+
+fn format_cors_headers(cors_origin: Option<&str>) -> String {
+    if let Some(orig) = cors_origin {
+        format!(
+            "Access-Control-Allow-Origin: {orig}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Mcp-Session-Id\r\nAccess-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n"
+        )
+    } else {
+        "Vary: Origin\r\n".to_string()
+    }
+}
+
+fn write_stream_headers(
+    stream: &mut TcpStream,
+    content_type: &str,
+    no_cache: bool,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    let cache = if no_cache { "Cache-Control: no-cache\r\n" } else { "" };
+    let cors = format_cors_headers(cors_origin);
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{cache}{cors}Connection: close\r\n\r\n"
+    );
+    stream.write_all(hdr.as_bytes())
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    let cors = format_cors_headers(cors_origin);
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{cors}Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(hdr.as_bytes())?;
+    stream.write_all(body.as_bytes())?;
+    stream.flush()
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Validates that `body` is a structurally well-formed JSON object (`{ ... }`) with balanced
+/// braces/brackets and properly terminated strings/escapes (zero external crates).
+fn validate_json_object(body: &str) -> bool {
+    let trimmed = body.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                if i + 1 >= bytes.len() {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            } else if b < 0x20 {
+                return false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' | b'[' => stack.push(b),
+                b'}' => {
+                    if stack.pop() != Some(b'{') {
+                        return false;
+                    }
+                    if stack.is_empty() && i + 1 < bytes.len() {
+                        return false;
+                    }
+                }
+                b']' => {
+                    if stack.pop() != Some(b'[') {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    !in_str && stack.is_empty()
+}
+
+pub(crate) fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn parse_json_str_at(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return Some((out, i + 1));
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            match bytes[i] {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' if i + 4 < bytes.len() => {
+                    if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 5]) {
+                        if let Ok(code) = u32::from_str_radix(hex, 16) {
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    i += 4;
+                }
+                other => out.push(other as char),
+            }
+            i += 1;
+        } else {
+            let s = std::str::from_utf8(&bytes[i..]).ok()?;
+            let ch = s.chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+fn find_json_value_start(body: &str, key: &str) -> Option<usize> {
+    let needle = format!("\"{key}\"");
+    let mut off = 0usize;
+    let bytes = body.as_bytes();
+    while let Some(pos) = body[off..].find(&needle) {
+        let mut i = off + pos + needle.len();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b':') {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            return Some(i);
+        }
+        off += pos + needle.len();
+    }
+    None
+}
+
+fn json_get_string(body: &str, key: &str) -> Option<String> {
+    let idx = find_json_value_start(body, key)?;
+    parse_json_str_at(body.as_bytes(), idx).map(|(s, _)| s)
+}
+
+fn json_get_bool(body: &str, key: &str) -> Option<bool> {
+    let idx = find_json_value_start(body, key)?;
+    let rest = &body[idx..];
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn json_get_usize(body: &str, key: &str) -> Option<usize> {
+    let idx = find_json_value_start(body, key)?;
+    let rest = &body[idx..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn json_get_u64(body: &str, key: &str) -> Option<u64> {
+    let idx = find_json_value_start(body, key)?;
+    let rest = &body[idx..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn json_get_f32(body: &str, key: &str) -> Option<f32> {
+    let idx = find_json_value_start(body, key)?;
+    let rest = &body[idx..];
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+        .collect();
+    token.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn json_get_string_or_array(body: &str, key: &str) -> Vec<String> {
+    let Some(idx) = find_json_value_start(body, key) else {
+        return Vec::new();
+    };
+    let bytes = body.as_bytes();
+    if bytes.get(idx) == Some(&b'"') {
+        return parse_json_str_at(bytes, idx)
+            .map(|(s, _)| vec![s])
+            .unwrap_or_default();
+    }
+    if bytes.get(idx) != Some(&b'[') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = idx + 1;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b']') {
+            break;
+        }
+        if let Some((s, next)) = parse_json_str_at(bytes, i) {
+            out.push(s);
+            i = next;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn parse_openai_messages(body: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(arr_start) = find_json_value_start(body, "messages") else {
+        return out;
+    };
+    let slice = &body[arr_start..];
+    let bytes = slice.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return out;
+    }
+    let mut i = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let obj_start = i;
+            let mut depth = 0i32;
+            let mut in_str = false;
+            while i < bytes.len() {
+                if in_str {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        in_str = false;
+                    }
+                } else if bytes[i] == b'"' {
+                    in_str = true;
+                } else if bytes[i] == b'{' {
+                    depth += 1;
+                } else if bytes[i] == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        let obj = &slice[obj_start..=i];
+                        let role = json_get_string(obj, "role")
+                            .unwrap_or_else(|| "user".to_string());
+                        let content = json_get_string(obj, "content").unwrap_or_default();
+                        out.push((role, content));
+                        break;
+                    }
+                }
+                i += 1;
+            }
+        } else if bytes[i] == b']' {
+            break;
+        }
+        i += 1;
+    }
+    out
+}

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "beebit": {
+      "command": "path/to/beebit.exe",
+      "args": ["mcp", "--models-dir", "path/to/models", "-t", "6"]
+    },
+    "beebit-http": {
+      "url": "http://127.0.0.1:11434/mcp"
+    }
+  }
+}

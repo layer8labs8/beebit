@@ -1,0 +1,1675 @@
+//! BeeBit (`beebit.exe`): Portable Pure-Rust CPU & OpenCL GPU AI Engine, Ollama/OpenAI Server & Web UI.
+//!
+//! Subcommands:
+//! - `beebit pull        <name|url> [--list] [--dir <path>] [--skip-verify]`
+//! - `beebit serve       [model] [-m <model.gguf>] [--gpu-layers auto|all|0|N] [--port 11434] [-t 6]`
+//! - `beebit run         [model] [-m <model.gguf>] [-p "<prompt>" | -f <file>] [--temp 0.0] [--top-k 40] [--top-p 0.95] [--seed N] [-n 128] [--chat]`
+//! - `beebit interactive [model] [-m <model.gguf>] [--temp 0.7] [-n 192] [-t 6]`
+//! - `beebit gui         [model] [-m <model.gguf>] [-n 96]  [-t 6] [--mode turbo-dense]`
+//! - `beebit bench       [model] [-m <model.gguf>] [-p 64] [-n 128] [-t 6] [-r 3] [--pg] [--mode ...]`
+//! - `beebit ppl         [model] [-m <model.gguf>] -f <text file> [-c 512] [--chunks N] [--mode ...]`
+//! - `beebit gpu`
+//! - `beebit info        [model] [-m <model.gguf>]`
+
+use beebit::fast_head::LmHeadStrategy;
+use beebit::gguf::GgufFile;
+use beebit::gpu::{list_gpu_devices, GpuLayersMode};
+use beebit::mcp::{run_mcp_stdio, McpConfig};
+use beebit::pull::{
+    default_models_dir, discover_local_models, list_hf_repo_ggufs, lookup_catalog, print_catalog,
+    pull_model_with_opts, resolve_model_spec,
+};
+use beebit::qwen3::{EngineMode, Qwen3Engine};
+use beebit::radix_kv::RadixKvCache;
+use beebit::sampler::{Sampler, SamplingParams};
+use beebit::server::{
+    run_server, run_server_with_listener, DynamicModelConfig, ServerSecurity, ServerState,
+};
+use beebit::speculative::{step_lossless_speculative, DraftModelRunner, SpeculativeStats};
+use beebit::threadpool::{recommended_threads, SubCorePool, ThermalProfile};
+use beebit::tokenizer::{BpeTokenizer, Utf8Stream};
+use beebit::tui::{run_tui, TuiConfig};
+use std::env;
+use std::fmt::Display;
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+fn die(msg: &str) -> ! {
+    eprintln!("Error: {msg}");
+    std::process::exit(1);
+}
+
+fn or_die<T, E: Display>(res: Result<T, E>, ctx: &str) -> T {
+    match res {
+        Ok(v) => v,
+        Err(e) => die(&format!("{ctx}: {e}")),
+    }
+}
+
+fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
+    *i += 1;
+    match args.get(*i) {
+        Some(v) => v.as_str(),
+        None => die(&format!("missing value for {flag}")),
+    }
+}
+
+fn parse_arg<T: FromStr>(args: &[String], i: &mut usize, flag: &str) -> T {
+    let raw = next_arg(args, i, flag);
+    match raw.parse::<T>() {
+        Ok(v) => v,
+        Err(_) => die(&format!("invalid value '{raw}' for {flag}")),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 || args[1] == "--help" || args[1] == "-h" {
+        print_usage();
+        return;
+    }
+    if args[1] == "--version" || args[1] == "-V" {
+        println!("beebit {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
+    let subcmd = args[1].as_str();
+    match subcmd {
+        "pull" | "download" => cmd_pull(&args[2..]),
+        "gpu" | "gpus" => cmd_gpu(),
+        "info" => cmd_info(&args[2..]),
+        "run" => cmd_run(&args[2..]),
+        "serve" | "server" => cmd_serve(&args[2..]),
+        "app" | "desktop" | "studio" => cmd_app(&args[2..]),
+        "tui" => cmd_tui(&args[2..]),
+        "mcp" => cmd_mcp(&args[2..]),
+        "interactive" | "chat" | "i" => cmd_interactive(&args[2..]),
+        "gui" => cmd_gui(&args[2..]),
+        "bench" => cmd_bench(&args[2..]),
+        "ppl" | "perplexity" => cmd_ppl(&args[2..]),
+        "tokenize" => cmd_tokenize(&args[2..]),
+        _ if subcmd.starts_with('-') => cmd_run(&args[1..]),
+        other => {
+            eprintln!("Unknown subcommand: {other}");
+            print_usage();
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_pull(args: &[String]) {
+    if args.is_empty() || args.iter().any(|a| a == "--list" || a == "-l" || a == "--help" || a == "-h") {
+        print_catalog();
+        return;
+    }
+    let mut spec = String::new();
+    let mut dest_dir = default_models_dir();
+    let mut skip_verify = false;
+    let mut insecure_http = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" | "-d" => {
+                dest_dir = PathBuf::from(next_arg(args, &mut i, "--dir"));
+            }
+            "--skip-verify" => {
+                skip_verify = true;
+            }
+            "--insecure" => {
+                insecure_http = true;
+            }
+            other if !other.starts_with('-') && spec.is_empty() => {
+                spec = other.to_string();
+            }
+            other => {
+                eprintln!("Warning: ignoring unrecognized pull flag '{other}'");
+            }
+        }
+        i += 1;
+    }
+    if spec.is_empty() {
+        print_catalog();
+        return;
+    }
+    // Support HuggingFace repo IDs like `beebit pull Qwen/Qwen3-0.6B-GGUF` (lists available GGUFs)
+    if !spec.starts_with("http://")
+        && !spec.starts_with("https://")
+        && spec.contains('/')
+        && lookup_catalog(&spec).is_none()
+    {
+        let (repo_id, files) = or_die(list_hf_repo_ggufs(&spec), "HuggingFace repo lookup failed");
+        println!("GGUF files in HuggingFace repo `{repo_id}`:");
+        for f in &files {
+            println!(
+                "  {:>7.1} MiB  {}\n             beebit pull {}",
+                f.size_bytes as f64 / (1024.0 * 1024.0),
+                f.filename,
+                f.url
+            );
+        }
+        return;
+    }
+    let saved = or_die(
+        pull_model_with_opts(&spec, &dest_dir, skip_verify, insecure_http),
+        "Pull failed",
+    );
+    println!("Ready: {}", saved.display());
+}
+
+fn default_kv_cache_dir() -> PathBuf {
+    if let Ok(env_dir) = env::var("BEEBIT_MODELS_DIR") {
+        if !env_dir.trim().is_empty() {
+            return PathBuf::from(env_dir).join(".beekv");
+        }
+    }
+    #[cfg(windows)]
+    {
+        if std::path::Path::new(r"D:\models").exists() {
+            return PathBuf::from(r"D:\models\.beekv");
+        }
+    }
+    PathBuf::from("models/.beekv")
+}
+
+fn cmd_gpu() {
+    let devs = list_gpu_devices();
+    println!("=== BeeBit Universal OpenCL GPU Discovery ===");
+    if devs.is_empty() {
+        println!("No OpenCL GPU devices detected (will use AVX2 CPU engine).");
+        return;
+    }
+    for d in &devs {
+        println!(
+            "  [{}] {} ({}) | VRAM: {:.0} MiB (safe budget: {:.0} MiB, max alloc: {:.0} MiB) | CUs: {} | MaxWG: {} | {}",
+            d.index,
+            d.name,
+            d.vendor,
+            d.vram_bytes as f64 / (1024.0 * 1024.0),
+            d.safe_vram_budget() as f64 / (1024.0 * 1024.0),
+            d.max_alloc_bytes as f64 / (1024.0 * 1024.0),
+            d.compute_units,
+            d.max_wg_size,
+            if d.is_unified_memory {
+                "Integrated/Shared RAM (manual: --gpu-layers all|N)"
+            } else if d.compute_units < 4 {
+                "Dedicated VRAM, low-CU (auto skips for CPU speed; use --gpu-layers all for 0 MiB CPU RAM)"
+            } else {
+                "Dedicated VRAM (auto-probed vs CPU)"
+            }
+        );
+    }
+}
+
+fn format_backend_label(engine: &Qwen3Engine) -> String {
+    if let Some(ref gname) = engine.gpu_device_name {
+        let head_tag = if engine.gpu_has_lm_head { "+Head" } else { "" };
+        format!(
+            "GPU={} ({}/{}L{}, {:.1} MiB VRAM, {:.1} MiB CPU RAM)",
+            gname,
+            engine.gpu_layers,
+            engine.cfg.num_layers,
+            head_tag,
+            engine.gpu_vram_bytes as f64 / (1024.0 * 1024.0),
+            engine.resident_layer_bytes as f64 / (1024.0 * 1024.0),
+        )
+    } else {
+        let cpu_tag = if beebit::simd::has_avx512_vnni() {
+            "CPU AVX-512 VNNI"
+        } else if beebit::simd::has_avx2_fma_f16c() {
+            "CPU AVX2"
+        } else if beebit::simd::has_neon() {
+            "CPU NEON"
+        } else {
+            "CPU Scalar"
+        };
+        format!(
+            "{cpu_tag} (layer_RAM={:.1} MiB)",
+            engine.resident_layer_bytes as f64 / (1024.0 * 1024.0)
+        )
+    }
+}
+
+struct CliOpts {
+    model_path: String,
+    models_dir: Option<PathBuf>,
+    draft_path: Option<String>,
+    draft_k: usize,
+    prompt: String,
+    prompt_file: Option<String>,
+    n_predict: usize,
+    n_prompt_bench: usize,
+    reps: usize,
+    threads: usize,
+    thermal: ThermalProfile,
+    cool_ms: u64,
+    mode_str: String,
+    topk_head: usize,
+    ram_budget_mb: Option<usize>,
+    ctx_len: usize,
+    chat: bool,
+    ignore_eos: bool,
+    combined_pg: bool,
+    kv_cache_dir: Option<PathBuf>,
+    host: String,
+    port: u16,
+    allowed_origins: Vec<String>,
+    api_key: Option<String>,
+    gpu_mode: GpuLayersMode,
+    gpu_device: Option<usize>,
+    sampling: SamplingParams,
+    temp_explicit: bool,
+}
+
+impl CliOpts {
+    fn parse(args: &[String]) -> Self {
+        Self::parse_inner(args, true)
+    }
+
+    fn parse_allow_auto_model(args: &[String]) -> Self {
+        Self::parse_inner(args, false)
+    }
+
+    fn parse_inner(args: &[String], require_model: bool) -> Self {
+        let initial_thermal = ThermalProfile::from_env();
+        let mut threads_explicit = false;
+        let mut cool_ms_explicit: Option<u64> = None;
+
+        let mut env_origins: Vec<String> = env::var("BEEBIT_ORIGINS")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let env_api_key = env::var("BEEBIT_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut opts = Self {
+            model_path: String::new(),
+            models_dir: None,
+            draft_path: None,
+            draft_k: 4,
+            prompt: "The capital of France is".to_string(),
+            prompt_file: None,
+            n_predict: 128,
+            n_prompt_bench: 64,
+            reps: 3,
+            threads: recommended_threads(initial_thermal),
+            thermal: initial_thermal,
+            cool_ms: initial_thermal.default_cool_ms(),
+            mode_str: "turbo-dense".to_string(),
+            topk_head: 512,
+            ram_budget_mb: None,
+            ctx_len: 2048,
+            chat: false,
+            ignore_eos: false,
+            combined_pg: false,
+            kv_cache_dir: None,
+            host: "127.0.0.1".to_string(),
+            port: 11434,
+            allowed_origins: std::mem::take(&mut env_origins),
+            api_key: env_api_key,
+            gpu_mode: GpuLayersMode::Auto,
+            gpu_device: None,
+            sampling: SamplingParams::greedy(),
+            temp_explicit: false,
+        };
+
+        let mut raw_model_spec: Option<String> = None;
+        let mut raw_draft_spec: Option<String> = None;
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "-m" | "--model" => {
+                    raw_model_spec = Some(next_arg(args, &mut i, "-m").to_string());
+                }
+                "--models-dir" | "-d" => {
+                    opts.models_dir = Some(PathBuf::from(next_arg(args, &mut i, "--models-dir")));
+                }
+                "--draft" | "-md" => {
+                    raw_draft_spec = Some(next_arg(args, &mut i, "--draft").to_string());
+                }
+                "--draft-k" => {
+                    opts.draft_k = parse_arg(args, &mut i, "--draft-k");
+                }
+                "-f" | "--file" => {
+                    opts.prompt_file = Some(next_arg(args, &mut i, "-f").to_string());
+                }
+                "-p" | "--prompt" => {
+                    let v = next_arg(args, &mut i, "-p");
+                    if let Ok(num) = v.parse::<usize>() {
+                        opts.n_prompt_bench = num;
+                    } else {
+                        opts.prompt = v.to_string();
+                    }
+                }
+                "--port" => {
+                    opts.port = parse_arg(args, &mut i, "--port");
+                }
+                "--host" => {
+                    opts.host = next_arg(args, &mut i, "--host").to_string();
+                }
+                "--allow-origin" => {
+                    let v = next_arg(args, &mut i, "--allow-origin");
+                    for part in v.split(',') {
+                        let p = part.trim();
+                        if !p.is_empty() {
+                            opts.allowed_origins.push(p.to_string());
+                        }
+                    }
+                }
+                "--api-key" => {
+                    let k = next_arg(args, &mut i, "--api-key").trim().to_string();
+                    opts.api_key = if k.is_empty() { None } else { Some(k) };
+                }
+                "--thermal" => {
+                    let v = next_arg(args, &mut i, "--thermal");
+                    match ThermalProfile::parse(v) {
+                        Some(tp) => opts.thermal = tp,
+                        None => die(&format!(
+                            "invalid value '{v}' for --thermal (expected performance|balanced|cool)"
+                        )),
+                    }
+                }
+                "--cool-ms" => {
+                    cool_ms_explicit = Some(parse_arg(args, &mut i, "--cool-ms"));
+                }
+                "--kv-cache" => {
+                    opts.kv_cache_dir = Some(default_kv_cache_dir());
+                }
+                "--kv-cache-dir" => {
+                    opts.kv_cache_dir = Some(PathBuf::from(next_arg(args, &mut i, "--kv-cache-dir")));
+                }
+                "--gpu-layers" | "-ngl" => {
+                    let v = next_arg(args, &mut i, "--gpu-layers");
+                    opts.gpu_mode = if v.eq_ignore_ascii_case("auto") {
+                        GpuLayersMode::Auto
+                    } else if v.eq_ignore_ascii_case("all")
+                        || v.eq_ignore_ascii_case("max")
+                        || v == "-1"
+                    {
+                        GpuLayersMode::All
+                    } else if v == "0" || v.eq_ignore_ascii_case("cpu") || v.eq_ignore_ascii_case("off") {
+                        GpuLayersMode::CpuOnly
+                    } else {
+                        match v.parse::<usize>() {
+                            Ok(n) => GpuLayersMode::Exact(n),
+                            Err(_) => die(&format!("invalid value '{v}' for --gpu-layers")),
+                        }
+                    };
+                }
+                "--gpu-device" => {
+                    opts.gpu_device = Some(parse_arg(args, &mut i, "--gpu-device"));
+                }
+                "--temp" | "--temperature" => {
+                    let t: f32 = parse_arg(args, &mut i, "--temp");
+                    opts.sampling.temperature = t.max(0.0);
+                    opts.temp_explicit = true;
+                }
+                "--top-k" => {
+                    opts.sampling.top_k = parse_arg(args, &mut i, "--top-k");
+                }
+                "--top-p" => {
+                    let tp: f32 = parse_arg(args, &mut i, "--top-p");
+                    opts.sampling.top_p = tp.clamp(0.0, 1.0);
+                }
+                "--min-p" => {
+                    let mp: f32 = parse_arg(args, &mut i, "--min-p");
+                    opts.sampling.min_p = mp.clamp(0.0, 1.0);
+                }
+                "--repeat-penalty" => {
+                    let rp: f32 = parse_arg(args, &mut i, "--repeat-penalty");
+                    opts.sampling.repeat_penalty = rp.max(0.1);
+                }
+                "--repeat-last-n" => {
+                    opts.sampling.repeat_last_n = parse_arg(args, &mut i, "--repeat-last-n");
+                }
+                "--seed" => {
+                    opts.sampling.seed = Some(parse_arg(args, &mut i, "--seed"));
+                }
+                "-n" | "--n-predict" => {
+                    opts.n_predict = parse_arg(args, &mut i, "-n");
+                }
+                "-r" | "--reps" => {
+                    opts.reps = parse_arg(args, &mut i, "-r");
+                }
+                "-t" | "--threads" => {
+                    let t: usize = parse_arg(args, &mut i, "-t");
+                    if t == 0 {
+                        die("-t / --threads must be >= 1");
+                    }
+                    opts.threads = t;
+                    threads_explicit = true;
+                }
+                "--mode" => {
+                    opts.mode_str = next_arg(args, &mut i, "--mode").to_string();
+                }
+                "--head-topk" => {
+                    opts.topk_head = parse_arg(args, &mut i, "--head-topk");
+                }
+                "--ram-budget-mb" => {
+                    opts.ram_budget_mb = Some(parse_arg(args, &mut i, "--ram-budget-mb"));
+                }
+                "-c" | "--ctx-size" => {
+                    let c: usize = parse_arg(args, &mut i, "-c");
+                    if c < 16 {
+                        die("-c / --ctx-size must be >= 16");
+                    }
+                    opts.ctx_len = c;
+                }
+                "--chat" => {
+                    opts.chat = true;
+                }
+                "--ignore-eos" => {
+                    opts.ignore_eos = true;
+                }
+                "--pg" => {
+                    opts.combined_pg = true;
+                }
+                other if !other.starts_with('-') && raw_model_spec.is_none() => {
+                    raw_model_spec = Some(other.to_string());
+                }
+                other => {
+                    eprintln!("Warning: ignoring unrecognized flag '{other}'");
+                }
+            }
+            i += 1;
+        }
+
+        if let Some(raw) = raw_model_spec {
+            opts.model_path = resolve_model_spec(&raw, opts.models_dir.as_deref());
+        }
+        if let Some(raw) = raw_draft_spec {
+            opts.draft_path = Some(resolve_model_spec(&raw, opts.models_dir.as_deref()));
+        }
+
+        if !threads_explicit {
+            opts.threads = recommended_threads(opts.thermal);
+        }
+        opts.cool_ms = cool_ms_explicit.unwrap_or_else(|| opts.thermal.default_cool_ms());
+
+        if opts.model_path.is_empty() && !require_model {
+            let mut found = discover_local_models(opts.models_dir.as_deref());
+            // Pick the smallest local GGUF first for instant startup (e.g. Qwen3-0.6B in ~3s
+            // instead of waiting 20s on a large alphabetically-first model).
+            found.sort_by_key(|&(_, size, _)| size);
+            if let Some((_, size, first_path)) = found.into_iter().next() {
+                let fname = first_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| first_path.display().to_string());
+                eprintln!(
+                    "[BeeBit] Loading {} ({:.0} MiB)...",
+                    fname,
+                    size as f64 / (1024.0 * 1024.0)
+                );
+                opts.model_path = first_path.to_string_lossy().into_owned();
+            }
+        }
+        if opts.model_path.is_empty() {
+            eprintln!("Error: missing -m <model.gguf> (and no local .gguf found in models directory)");
+            print_usage();
+            std::process::exit(1);
+        }
+        opts
+    }
+
+    fn engine_and_head_mode(&self) -> (EngineMode, LmHeadStrategy) {
+        match self.mode_str.as_str() {
+            "dense" => (EngineMode::Exact, LmHeadStrategy::FullDense),
+            "certified" => (EngineMode::Exact, LmHeadStrategy::CertifiedExact),
+            "exact" => (EngineMode::Exact, LmHeadStrategy::SubspaceTopK(1024)),
+            "turbo-dense" => (EngineMode::Turbo, LmHeadStrategy::SubspaceTopK(self.topk_head)),
+            "turbo-q4" => (
+                EngineMode::TurboQ4,
+                LmHeadStrategy::SubspaceTopK(self.topk_head),
+            ),
+            "speculative" => (
+                EngineMode::Speculative,
+                LmHeadStrategy::SubspaceTopK(self.topk_head),
+            ),
+            removed @ ("turbo" | "turbo-q3") => {
+                eprintln!(
+                    "Error: --mode {removed} was removed: on Qwen3-0.6B it raised perplexity by \
+                     39-133% for at most ~19% faster decoding. Use --mode turbo-dense."
+                );
+                std::process::exit(1);
+            }
+            other => {
+                eprintln!("Unknown --mode '{other}', defaulting to 'turbo-dense'");
+                (EngineMode::Turbo, LmHeadStrategy::SubspaceTopK(self.topk_head))
+            }
+        }
+    }
+}
+
+fn encode_prompt_for_model(tokenizer: &BpeTokenizer, text: &str, is_chat: bool) -> Vec<u32> {
+    let mut ids = tokenizer.encode(text);
+    if !is_chat && tokenizer.add_bos_token {
+        if let Some(bos) = tokenizer.bos_token_id {
+            if ids.first().copied() != Some(bos) {
+                ids.insert(0, bos);
+            }
+        }
+    }
+    if ids.is_empty() {
+        ids.push(tokenizer.bos_token_id.unwrap_or(1));
+    }
+    ids
+}
+
+fn cmd_info(args: &[String]) {
+    let opts = CliOpts::parse(args);
+    let gguf = or_die(GgufFile::open(&opts.model_path), "Failed to open GGUF");
+    println!("=== BeeBit GGUF Inspector ===");
+    println!("File:            {}", gguf.path.display());
+    println!("GGUF Version:    v{}", gguf.version);
+    println!("Alignment:       {} B", gguf.alignment);
+    println!("Tensor Count:    {}", gguf.tensors.len());
+    println!("Metadata Keys:   {}", gguf.metadata.len());
+
+    let mut by_type: std::collections::HashMap<String, (usize, usize)> =
+        std::collections::HashMap::new();
+    let mut total_bytes = 0usize;
+    for t in gguf.tensors.values() {
+        let entry = by_type.entry(format!("{:?}", t.ggml_type)).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += t.byte_len;
+        total_bytes += t.byte_len;
+    }
+    println!(
+        "Total Raw Size:  {:.2} MiB",
+        total_bytes as f64 / (1024.0 * 1024.0)
+    );
+    for (k, (cnt, bytes)) in &by_type {
+        println!(
+            "  - {:<8}: {:>4} tensors | {:>7.2} MiB ({:>5.1}%)",
+            k,
+            cnt,
+            *bytes as f64 / (1024.0 * 1024.0),
+            (*bytes as f64 / total_bytes as f64) * 100.0
+        );
+    }
+    if let Some(emb) = gguf.tensors.get("token_embd.weight") {
+        println!(
+            "token_embd:      dims={:?}, type={:?}, {:.2} MiB",
+            emb.dims,
+            emb.ggml_type,
+            emb.byte_len as f64 / (1024.0 * 1024.0)
+        );
+    }
+    if let Some(out) = gguf.tensors.get("output.weight") {
+        println!(
+            "output.weight:   dims={:?}, type={:?}, {:.2} MiB",
+            out.dims,
+            out.ggml_type,
+            out.byte_len as f64 / (1024.0 * 1024.0)
+        );
+    } else {
+        println!("output.weight:   <tied to token_embd.weight>");
+    }
+}
+
+fn cmd_run(args: &[String]) {
+    let opts = CliOpts::parse(args);
+    let (engine_mode, head_strategy) = opts.engine_and_head_mode();
+
+    let t_load_start = Instant::now();
+    let gguf = or_die(GgufFile::open(&opts.model_path), "Failed to open GGUF");
+    let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
+    let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
+    let engine = or_die(
+        Qwen3Engine::load_with_gpu(
+            &gguf,
+            &pool,
+            engine_mode,
+            opts.ctx_len,
+            opts.ram_budget_mb,
+            opts.gpu_mode,
+            opts.gpu_device,
+        ),
+        "Failed to build engine",
+    );
+    let load_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
+
+    let prompt_text = if let Some(ref pfile) = opts.prompt_file {
+        or_die(std::fs::read_to_string(pfile), "Failed to read prompt file")
+    } else {
+        opts.prompt.clone()
+    };
+    let formatted_prompt = if opts.chat {
+        tokenizer.format_chat_messages(&engine.cfg.arch, &[("user".to_string(), prompt_text.clone())])
+    } else {
+        prompt_text.clone()
+    };
+
+    let mut draft_runner = opts.draft_path.as_ref().map(|dp| {
+        let t_d = Instant::now();
+        let d_gguf = or_die(GgufFile::open(dp), "Failed to open draft GGUF");
+        let d_eng = or_die(
+            Qwen3Engine::load(&d_gguf, &pool, EngineMode::Turbo, opts.ctx_len, None),
+            "Failed to build draft engine",
+        );
+        eprintln!(
+            "[BeeBit] Loaded draft model {} ({:.1} MiB) in {:.1} ms (K={})",
+            d_eng.cfg.arch,
+            d_eng.resident_layer_bytes as f64 / (1024.0 * 1024.0),
+            t_d.elapsed().as_secs_f64() * 1000.0,
+            opts.draft_k
+        );
+        DraftModelRunner::new(
+            d_eng,
+            &pool,
+            EngineMode::Turbo,
+            LmHeadStrategy::SubspaceTopK(opts.topk_head),
+            opts.draft_k,
+        )
+    });
+
+    let mut radix_kv = opts.kv_cache_dir.as_ref().map(|dir| {
+        RadixKvCache::new(&gguf.path, &engine.cfg, Some(dir.clone()), 256)
+    });
+
+    let prompt_tokens = encode_prompt_for_model(&tokenizer, &formatted_prompt, opts.chat);
+    if prompt_tokens.len() >= opts.ctx_len {
+        die(&format!(
+            "Prompt length ({} tokens) exceeds context window (-c {}). Pass a larger -c.",
+            prompt_tokens.len(),
+            opts.ctx_len
+        ));
+    }
+    eprintln!(
+        "[BeeBit] Loaded {} ({} layers, d={}, hd={}, vocab={}) in {:.1} ms | threads={} | mode={} | {}{}",
+        engine.cfg.arch,
+        engine.cfg.num_layers,
+        engine.cfg.hidden_size,
+        engine.cfg.head_dim,
+        engine.cfg.vocab_size,
+        load_ms,
+        opts.threads,
+        opts.mode_str,
+        format_backend_label(&engine),
+        if engine.streamed_layer_bytes_per_token > 0 {
+            format!(
+                " (MINI-CHUNK STREAMING {:.1} MiB/tok from disk!)",
+                engine.streamed_layer_bytes_per_token as f64 / (1024.0 * 1024.0)
+            )
+        } else {
+            String::new()
+        }
+    );
+
+    let mut kv = engine.new_kv_cache();
+    let mut scratch = engine.new_scratch(&pool);
+
+    if !opts.chat {
+        print!("{}", prompt_text);
+        let _ = io::stdout().flush();
+    }
+
+    run_generation_turn(
+        &engine,
+        &tokenizer,
+        &pool,
+        &mut kv,
+        &mut scratch,
+        radix_kv.as_mut(),
+        draft_runner.as_mut(),
+        &prompt_tokens,
+        opts.n_predict,
+        opts.ctx_len,
+        !opts.ignore_eos,
+        engine_mode,
+        head_strategy,
+        &opts.sampling,
+        opts.cool_ms,
+    );
+}
+
+fn cmd_interactive(args: &[String]) {
+    let mut opts = CliOpts::parse(args);
+    opts.chat = true;
+    let (engine_mode, head_strategy) = opts.engine_and_head_mode();
+
+    let t_load_start = Instant::now();
+    let gguf = or_die(GgufFile::open(&opts.model_path), "Failed to open GGUF");
+    let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
+    let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
+    let engine = or_die(
+        Qwen3Engine::load_with_gpu(
+            &gguf,
+            &pool,
+            engine_mode,
+            opts.ctx_len,
+            opts.ram_budget_mb,
+            opts.gpu_mode,
+            opts.gpu_device,
+        ),
+        "Failed to build engine",
+    );
+    let load_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
+
+    let mut kv = engine.new_kv_cache();
+    let mut scratch = engine.new_scratch(&pool);
+
+    println!("==================================================================");
+    println!(
+        " BeeBit Pure-Rust Interactive Engine | arch={} | mode={} | threads={}",
+        engine.cfg.arch, opts.mode_str, opts.threads
+    );
+    println!(
+        " Loaded in {:.1} ms | {} | Type '/exit' to quit",
+        load_ms,
+        format_backend_label(&engine)
+    );
+    println!("==================================================================");
+
+    let stdin = io::stdin();
+    loop {
+        print!("\nYou> ");
+        let _ = io::stdout().flush();
+
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let user_msg = line.trim();
+        if user_msg.is_empty() {
+            continue;
+        }
+        if matches!(user_msg, "/exit" | "exit" | "quit" | "/quit") {
+            println!("Goodbye!");
+            break;
+        }
+
+        let formatted = tokenizer
+            .format_chat_messages(&engine.cfg.arch, &[("user".to_string(), user_msg.to_string())]);
+        let prompt_tokens = encode_prompt_for_model(&tokenizer, &formatted, true);
+        if prompt_tokens.len() >= opts.ctx_len {
+            eprintln!("Error: prompt exceeds context length ({})", opts.ctx_len);
+            continue;
+        }
+        print!("BeeBit> ");
+        let _ = io::stdout().flush();
+
+        run_generation_turn(
+            &engine,
+            &tokenizer,
+            &pool,
+            &mut kv,
+            &mut scratch,
+            None,
+            None,
+            &prompt_tokens,
+            opts.n_predict,
+            opts.ctx_len,
+            true,
+            engine_mode,
+            head_strategy,
+            &opts.sampling,
+            opts.cool_ms,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_generation_turn(
+    engine: &Qwen3Engine,
+    tokenizer: &BpeTokenizer,
+    pool: &SubCorePool,
+    kv: &mut beebit::qwen3::KvCache,
+    scratch: &mut beebit::qwen3::DecodeScratch,
+    mut radix_kv: Option<&mut RadixKvCache>,
+    mut draft_runner: Option<&mut DraftModelRunner>,
+    prompt_tokens: &[u32],
+    n_predict: usize,
+    ctx_len: usize,
+    stop_on_eos: bool,
+    engine_mode: EngineMode,
+    head_strategy: LmHeadStrategy,
+    sampling: &SamplingParams,
+    cool_ms: u64,
+) {
+    let t_pp = Instant::now();
+    let mut cached_tokens = 0usize;
+    let mut disk_hits = 0usize;
+    if let Some(ref mut rkv) = radix_kv {
+        let stats = rkv.restore_prefix(prompt_tokens, kv);
+        cached_tokens = stats.matched_tokens;
+        disk_hits = stats.disk_hits;
+        if cached_tokens > 0 {
+            engine.sync_kv_prefix_to_gpu(kv, cached_tokens);
+        }
+    }
+    let suffix = &prompt_tokens[cached_tokens..];
+
+    let is_greedy = sampling.is_greedy();
+    let mut sampler = Sampler::new(sampling.clone());
+    let mut logits_buf = Vec::new();
+
+    let use_cpu_burst = !engine.is_full_gpu() || draft_runner.is_some() || !is_greedy;
+    let _burst = pool.burst_guard(use_cpu_burst);
+    let (mut next_tok, _) = if is_greedy {
+        engine.prefill_tokens_greedy(
+            suffix,
+            cached_tokens,
+            kv,
+            scratch,
+            pool,
+            engine_mode,
+            head_strategy,
+        )
+    } else {
+        engine.prefill_tokens_sampled(
+            suffix,
+            cached_tokens,
+            kv,
+            scratch,
+            pool,
+            engine_mode,
+            head_strategy,
+            &mut sampler,
+            prompt_tokens,
+            &mut logits_buf,
+        )
+    };
+    let pp_secs = t_pp.elapsed().as_secs_f64();
+
+    if let Some(ref mut rkv) = radix_kv {
+        engine.sync_kv_range_from_gpu(kv, cached_tokens, prompt_tokens.len());
+        rkv.store_prefix(prompt_tokens, cached_tokens, kv);
+    }
+    let is_spec = is_greedy && (matches!(engine_mode, EngineMode::Speculative) || draft_runner.is_some());
+    if is_spec {
+        if let Some(ref mut dr) = draft_runner {
+            dr.prefill_prompt(prompt_tokens, pool);
+        }
+    }
+
+    let mut utf8_stream = Utf8Stream::new();
+    let mut history = prompt_tokens.to_vec();
+    let mut pos = prompt_tokens.len();
+    let mut generated = 0usize;
+
+    if n_predict > 0 && !(stop_on_eos && tokenizer.is_stop_token(next_tok)) {
+        let piece = utf8_stream.push_tokens(tokenizer, &[next_tok]);
+        if !piece.is_empty() {
+            print!("{piece}");
+            let _ = io::stdout().flush();
+        }
+        history.push(next_tok);
+        generated += 1;
+    } else {
+        println!();
+        return;
+    }
+
+    let mut spec_stats = SpeculativeStats::default();
+
+    let t_tg = Instant::now();
+    let mut decode_runs = 0usize;
+
+    while generated < n_predict && pos + 1 < ctx_len {
+        if is_spec && pos + 8 < ctx_len {
+            let accepted = step_lossless_speculative(
+                engine,
+                kv,
+                scratch,
+                head_strategy,
+                draft_runner.as_deref_mut(),
+                &history,
+                next_tok,
+                pos,
+                pool,
+                &mut spec_stats,
+            );
+            let mut hit_stop = false;
+            for &tok in &accepted {
+                if generated >= n_predict || pos + 1 >= ctx_len {
+                    break;
+                }
+                if stop_on_eos && tokenizer.is_stop_token(tok) {
+                    hit_stop = true;
+                    break;
+                }
+                let piece = utf8_stream.push_tokens(tokenizer, &[tok]);
+                if !piece.is_empty() {
+                    print!("{piece}");
+                    let _ = io::stdout().flush();
+                }
+                history.push(tok);
+                next_tok = tok;
+                pos += 1;
+                generated += 1;
+                decode_runs += 1;
+            }
+            if hit_stop {
+                break;
+            }
+        } else {
+            let (tok, _) = if is_greedy {
+                engine.forward_token_greedy(
+                    next_tok,
+                    pos,
+                    kv,
+                    scratch,
+                    pool,
+                    engine_mode,
+                    head_strategy,
+                )
+            } else {
+                engine.forward_token_sampled(
+                    next_tok,
+                    pos,
+                    kv,
+                    scratch,
+                    pool,
+                    engine_mode,
+                    head_strategy,
+                    &mut sampler,
+                    &history,
+                    &mut logits_buf,
+                )
+            };
+            next_tok = tok;
+            pos += 1;
+            generated += 1;
+            decode_runs += 1;
+            if stop_on_eos && tokenizer.is_stop_token(tok) {
+                break;
+            }
+            let piece = utf8_stream.push_tokens(tokenizer, &[tok]);
+            if !piece.is_empty() {
+                print!("{piece}");
+                let _ = io::stdout().flush();
+            }
+            history.push(tok);
+        }
+        if cool_ms > 0 {
+            std::thread::sleep(Duration::from_millis(cool_ms));
+        }
+    }
+    let tail = utf8_stream.flush();
+    if !tail.is_empty() {
+        print!("{tail}");
+        let _ = io::stdout().flush();
+    }
+    drop(_burst);
+    let tg_secs = t_tg.elapsed().as_secs_f64();
+
+    println!();
+    let cache_note = if cached_tokens > 0 {
+        format!(" | RadixKV HIT: {cached_tokens}/{} tok ({disk_hits} SSD blks)", prompt_tokens.len())
+    } else {
+        String::new()
+    };
+    let spec_note = if is_spec && spec_stats.verify_steps > 0 {
+        format!(
+            " | Speculative: {:.2} tok/step ({}/{} accepted, {:.1}%, {} lookup hits)",
+            spec_stats.tokens_per_step(),
+            spec_stats.draft_accepted,
+            spec_stats.draft_proposed,
+            spec_stats.acceptance_rate_pct(),
+            spec_stats.lookup_hits
+        )
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "[BeeBit Perf] TTFT/prefill: {} tok ({} new) in {:.2} ms ({:.2} eff tok/s) | decode: {} tok in {:.2} ms ({:.2} ms/tok, {:.2} tok/s){}{}",
+        prompt_tokens.len(),
+        suffix.len(),
+        pp_secs * 1000.0,
+        prompt_tokens.len() as f64 / pp_secs,
+        decode_runs,
+        tg_secs * 1000.0,
+        if decode_runs > 0 { (tg_secs * 1000.0) / decode_runs as f64 } else { 0.0 },
+        if tg_secs > 0.0 { decode_runs as f64 / tg_secs } else { 0.0 },
+        cache_note,
+        spec_note
+    );
+}
+
+fn cmd_bench(args: &[String]) {
+    let opts = CliOpts::parse(args);
+    let (engine_mode, head_strategy) = opts.engine_and_head_mode();
+
+    let t0 = Instant::now();
+    let gguf = or_die(GgufFile::open(&opts.model_path), "Failed to open GGUF");
+    let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
+    let engine = or_die(
+        Qwen3Engine::load_with_gpu(
+            &gguf,
+            &pool,
+            engine_mode,
+            (opts.n_prompt_bench + opts.n_predict + 64).max(512),
+            opts.ram_budget_mb,
+            opts.gpu_mode,
+            opts.gpu_device,
+        ),
+        "Failed to load engine",
+    );
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("[BeeBit Bench] Backend: {}", format_backend_label(&engine));
+
+    let mut kv = engine.new_kv_cache();
+    let mut scratch = engine.new_scratch(&pool);
+
+    let vmax = engine.cfg.vocab_size.min(30_000);
+    let pp_tokens: Vec<u32> = (0..opts.n_prompt_bench)
+        .map(|i| ((i * 131 + 17) % vmax) as u32)
+        .collect();
+
+    let use_cpu_burst = !engine.is_full_gpu();
+    if use_cpu_burst {
+        pool.enter_burst();
+    }
+    for i in 0..8 {
+        let _ = engine.forward_token_greedy(
+            pp_tokens[i % pp_tokens.len()],
+            i,
+            &mut kv,
+            &mut scratch,
+            &pool,
+            engine_mode,
+            head_strategy,
+        );
+    }
+
+    let mut pp_rates = Vec::with_capacity(opts.reps);
+    let mut tg_rates = Vec::with_capacity(opts.reps);
+    let start_tg_pos = if opts.combined_pg {
+        opts.n_prompt_bench
+    } else {
+        0
+    };
+
+    for _rep in 0..opts.reps {
+        let t_pp = Instant::now();
+        let _ = engine.prefill_tokens_greedy(
+            &pp_tokens,
+            0,
+            &mut kv,
+            &mut scratch,
+            &pool,
+            engine_mode,
+            head_strategy,
+        );
+        let dt_pp = t_pp.elapsed().as_secs_f64();
+        pp_rates.push(opts.n_prompt_bench as f64 / dt_pp);
+
+        let t_tg = Instant::now();
+        for step in 0..opts.n_predict {
+            let synth_tok = ((step * 257 + 42) % vmax) as u32;
+            let _ = engine.forward_token_greedy(
+                synth_tok,
+                start_tg_pos + step,
+                &mut kv,
+                &mut scratch,
+                &pool,
+                engine_mode,
+                head_strategy,
+            );
+        }
+        let dt_tg = t_tg.elapsed().as_secs_f64();
+        tg_rates.push(opts.n_predict as f64 / dt_tg);
+    }
+    if use_cpu_burst {
+        pool.exit_burst();
+    }
+
+    let (pp_mean, pp_std) = mean_std(&pp_rates);
+    let (tg_mean, tg_std) = mean_std(&tg_rates);
+    let tg_label = if opts.combined_pg {
+        format!("pg{}+{}", opts.n_prompt_bench, opts.n_predict)
+    } else {
+        format!("tg{}", opts.n_predict)
+    };
+
+    println!(
+        "| engine     | mode         | layer RAM  | threads | load (ms) | test      |              t/s |"
+    );
+    println!(
+        "| ---------- | ------------ | ---------: | ------: | --------: | --------: | ---------------: |"
+    );
+    println!(
+        "| beebit     | {:<12} | {:>6.1} MiB | {:>7} | {:>9.1} | pp{:<7} | {:>8.2} ± {:>5.2} |",
+        opts.mode_str,
+        engine.resident_layer_bytes as f64 / (1024.0 * 1024.0),
+        opts.threads,
+        load_ms,
+        opts.n_prompt_bench,
+        pp_mean,
+        pp_std
+    );
+    println!(
+        "| beebit     | {:<12} | {:>6.1} MiB | {:>7} | {:>9.1} | {:<9} | {:>8.2} ± {:>5.2} |",
+        opts.mode_str,
+        engine.resident_layer_bytes as f64 / (1024.0 * 1024.0),
+        opts.threads,
+        load_ms,
+        tg_label,
+        tg_mean,
+        tg_std
+    );
+}
+
+/// `beebit tokenize -m <model> (-f <file> | -p <text>)`: prints the token ids as
+/// `[id, id, ...]` (same format as llama.cpp's `llama-tokenize --ids`).
+fn cmd_tokenize(args: &[String]) {
+    let mut file = String::new();
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-f" || args[i] == "--file" {
+            file = next_arg(args, &mut i, "-f").to_string();
+        } else {
+            rest.push(args[i].clone());
+        }
+        i += 1;
+    }
+    let opts = CliOpts::parse(&rest);
+    let text = if file.is_empty() {
+        opts.prompt.clone()
+    } else {
+        or_die(std::fs::read_to_string(&file), "Failed to read -f file")
+    };
+    let gguf = or_die(GgufFile::open(&opts.model_path), "Failed to open GGUF");
+    let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
+    let ids = encode_prompt_for_model(&tokenizer, &text, false);
+    let list: Vec<String> = ids.iter().map(|t| t.to_string()).collect();
+    println!("[{}]", list.join(", "));
+    eprintln!("[BeeBit tokenize] {} tokens, pre-tokenizer {:?}", ids.len(), tokenizer.pre);
+}
+
+/// Perplexity over a text file, following llama.cpp's `llama-perplexity` method: the text is
+/// split into chunks of `-c` tokens (KV cache restarted per chunk) and the negative
+/// log-likelihood is averaged over the second half of every chunk. Tokens are run one at a
+/// time through the same path as generation, so `--mode` affects the result exactly as it
+/// affects generated text.
+fn cmd_ppl(args: &[String]) {
+    // Pull out ppl-only flags, pass the rest to the shared parser.
+    let mut file = String::new();
+    let mut max_chunks = usize::MAX;
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-f" | "--file" => {
+                file = next_arg(args, &mut i, "-f").to_string();
+            }
+            "--chunks" => {
+                max_chunks = parse_arg(args, &mut i, "--chunks");
+            }
+            _ => rest.push(args[i].clone()),
+        }
+        i += 1;
+    }
+    if file.is_empty() {
+        die("missing -f <text file>");
+    }
+    let mut opts = CliOpts::parse(&rest);
+    if !rest.iter().any(|a| a == "-c" || a == "--ctx-size") {
+        opts.ctx_len = 512;
+    }
+    let (engine_mode, _) = opts.engine_and_head_mode();
+    let n_ctx = opts.ctx_len;
+
+    let text = or_die(std::fs::read_to_string(&file), "Failed to read -f file");
+    let gguf = or_die(GgufFile::open(&opts.model_path), "Failed to open GGUF");
+    let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
+    let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
+    let engine = or_die(
+        Qwen3Engine::load_with_gpu(
+            &gguf,
+            &pool,
+            engine_mode,
+            n_ctx,
+            opts.ram_budget_mb,
+            opts.gpu_mode,
+            opts.gpu_device,
+        ),
+        "Failed to build engine",
+    );
+
+    let tokens = tokenizer.encode(&text);
+    let n_chunks = (tokens.len() / n_ctx).min(max_chunks);
+    if n_chunks == 0 {
+        die(&format!(
+            "text too short ({} tokens) for one chunk of {n_ctx} tokens",
+            tokens.len()
+        ));
+    }
+    let first = n_ctx / 2;
+    eprintln!(
+        "[BeeBit ppl] {} tokens, {} chunks x {} ctx, mode={}, scoring positions {}..{}",
+        tokens.len(),
+        n_chunks,
+        n_ctx,
+        opts.mode_str,
+        first,
+        n_ctx - 1
+    );
+
+    let mut kv = engine.new_kv_cache();
+    let mut scratch = engine.new_scratch(&pool);
+    let mut logits = Vec::new();
+    let mut nlls: Vec<f64> = Vec::new();
+    let t0 = Instant::now();
+    pool.enter_burst();
+    for c in 0..n_chunks {
+        let chunk = &tokens[c * n_ctx..(c + 1) * n_ctx];
+        let mut start = 0usize;
+        if tokenizer.add_bos_token {
+            if let Some(bos) = tokenizer.bos_token_id {
+                // Like llama.cpp: the chunk's first token is replaced by BOS.
+                engine.forward_token_logits(bos, 0, &mut kv, &mut scratch, &pool, engine_mode, &mut logits);
+                start = 1;
+            }
+        }
+        for j in start..n_ctx - 1 {
+            engine.forward_token_logits(chunk[j], j, &mut kv, &mut scratch, &pool, engine_mode, &mut logits);
+            if j >= first {
+                let m = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+                let lse = m + logits.iter().map(|&z| (z as f64 - m).exp()).sum::<f64>().ln();
+                nlls.push(lse - logits[chunk[j + 1] as usize] as f64);
+            }
+        }
+        let mean = nlls.iter().sum::<f64>() / nlls.len() as f64;
+        eprintln!("  chunk {}/{}: running PPL = {:.4}", c + 1, n_chunks, mean.exp());
+    }
+    pool.exit_burst();
+
+    let n = nlls.len() as f64;
+    let mean = nlls.iter().sum::<f64>() / n;
+    let var = nlls.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1.0);
+    let ppl = mean.exp();
+    println!(
+        "PPL = {:.4} +/- {:.4}  (mode={}, {} scored tokens, {:.1} s)",
+        ppl,
+        ppl * (var / n).sqrt(),
+        opts.mode_str,
+        nlls.len(),
+        t0.elapsed().as_secs_f64()
+    );
+}
+
+fn mean_std(xs: &[f64]) -> (f64, f64) {
+    let n = xs.len() as f64;
+    let mean = xs.iter().sum::<f64>() / n;
+    let var = xs.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / n;
+    (mean, var.sqrt())
+}
+
+fn cmd_gui(args: &[String]) {
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        die("GUI mode is only available on Windows; use `beebit serve` or `beebit run` on Linux/macOS.");
+    }
+    #[cfg(windows)]
+    {
+        let opts = CliOpts::parse(args);
+        let (engine_mode, head_strategy) = opts.engine_and_head_mode();
+        let t0 = Instant::now();
+        let gguf = or_die(GgufFile::open(&opts.model_path), "Failed to open GGUF");
+        let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
+        let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
+        let engine = or_die(
+            Qwen3Engine::load_with_gpu(
+                &gguf,
+                &pool,
+                engine_mode,
+                opts.ctx_len,
+                opts.ram_budget_mb,
+                opts.gpu_mode,
+                opts.gpu_device,
+            ),
+            "Failed to build engine",
+        );
+        let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let model_label = gguf
+            .path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| opts.model_path.clone());
+
+        beebit::gui::win32_gui::run_gui(
+            engine,
+            tokenizer,
+            pool,
+            engine_mode,
+            head_strategy,
+            &opts.mode_str,
+            &model_label,
+            load_ms,
+            opts.n_predict,
+        );
+    }
+}
+
+fn build_server_state(opts: CliOpts) -> (ServerState, String, u16) {
+    let (engine_mode, head_strategy) = opts.engine_and_head_mode();
+    let t0 = Instant::now();
+    let gguf = or_die(GgufFile::open(&opts.model_path), "Failed to open GGUF");
+    let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
+    let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
+    let engine = or_die(
+        Qwen3Engine::load_with_gpu(
+            &gguf,
+            &pool,
+            engine_mode,
+            opts.ctx_len,
+            opts.ram_budget_mb,
+            opts.gpu_mode,
+            opts.gpu_device,
+        ),
+        "Failed to load engine",
+    );
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let model_name = gguf
+        .path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| opts.model_path.clone());
+    eprintln!(
+        "[BeeBit] Loaded {model_name} in {load_ms:.1} ms | {}",
+        format_backend_label(&engine)
+    );
+
+    let draft_runner = opts.draft_path.as_ref().map(|dp| {
+        let d_gguf = or_die(GgufFile::open(dp), "Failed to open draft GGUF");
+        let d_eng = or_die(
+            Qwen3Engine::load(&d_gguf, &pool, EngineMode::Turbo, opts.ctx_len, None),
+            "Failed to load draft engine",
+        );
+        DraftModelRunner::new(
+            d_eng,
+            &pool,
+            EngineMode::Turbo,
+            LmHeadStrategy::SubspaceTopK(opts.topk_head),
+            opts.draft_k,
+        )
+    });
+
+    let cache_dir = opts
+        .kv_cache_dir
+        .clone()
+        .or_else(|| Some(default_kv_cache_dir()));
+    let radix_kv = RadixKvCache::new(&gguf.path, &engine.cfg, cache_dir.clone(), 256);
+    let kv = engine.new_kv_cache();
+    let scratch = engine.new_scratch(&pool);
+    let use_speculative = matches!(engine_mode, EngineMode::Speculative) || draft_runner.is_some();
+
+    let host = opts.host;
+    let port = opts.port;
+    let state = ServerState {
+        engine,
+        tokenizer,
+        pool,
+        kv,
+        scratch,
+        radix_kv,
+        draft_runner,
+        mode: engine_mode,
+        head_strategy,
+        mode_name: opts.mode_str,
+        model_name,
+        default_max_tokens: opts.n_predict,
+        default_sampling: opts.sampling,
+        temp_explicit: opts.temp_explicit,
+        use_speculative,
+        security: ServerSecurity {
+            allowed_origins: opts.allowed_origins,
+            api_key: opts.api_key,
+        },
+        dynamic_models: Some(DynamicModelConfig {
+            active_path: gguf.path.clone(),
+            models_dir: opts.models_dir,
+            ctx_len: opts.ctx_len,
+            ram_budget_mb: opts.ram_budget_mb,
+            gpu_mode: opts.gpu_mode,
+            gpu_device: opts.gpu_device,
+            kv_cache_dir: cache_dir,
+        }),
+        cool_ms: opts.cool_ms,
+    };
+    (state, host, port)
+}
+
+fn cmd_serve(args: &[String]) {
+    let opts = CliOpts::parse_allow_auto_model(args);
+    let (state, host, port) = build_server_state(opts);
+    let addr = format!("{host}:{port}");
+    or_die(run_server(&addr, state), "BeeBit server failed");
+}
+
+fn open_desktop_app_window(url: &str) {
+    #[cfg(windows)]
+    {
+        let app_arg = format!("--app={url}");
+        let mut candidates: Vec<PathBuf> = vec![
+            PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+            PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+            PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        ];
+        if let Ok(local) = env::var("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(&local).join(r"Google\Chrome\Application\chrome.exe"));
+            candidates.push(PathBuf::from(&local).join(r"Microsoft\Edge\Application\msedge.exe"));
+        }
+        for bin in candidates {
+            if bin.exists() {
+                if std::process::Command::new(&bin)
+                    .args([&app_arg, "--window-size=1140,760"])
+                    .spawn()
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+        }
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let app_arg = format!("--app={url}");
+        let candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ];
+        for bin in candidates {
+            if std::path::Path::new(bin).exists()
+                && std::process::Command::new(bin)
+                    .args([&app_arg, "--window-size=1140,760"])
+                    .spawn()
+                    .is_ok()
+            {
+                return;
+            }
+        }
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let app_arg = format!("--app={url}");
+        for bin in ["chromium", "chromium-browser", "google-chrome", "microsoft-edge"] {
+            if std::process::Command::new(bin).arg(&app_arg).spawn().is_ok() {
+                return;
+            }
+        }
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn cmd_app(args: &[String]) {
+    let opts = CliOpts::parse_allow_auto_model(args);
+    let (state, host, port) = build_server_state(opts);
+    let preferred = format!("{host}:{port}");
+    let listener = std::net::TcpListener::bind(&preferred)
+        .or_else(|_| std::net::TcpListener::bind(format!("{host}:0")));
+    let listener = or_die(listener, "Failed to bind BeeBit desktop app port");
+    let bound_addr = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or(preferred);
+    let url = format!("http://{bound_addr}/");
+    eprintln!("[BeeBit App] Opening desktop window -> {url}");
+    let url_launch = url.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        open_desktop_app_window(&url_launch);
+    });
+    or_die(
+        run_server_with_listener(listener, &bound_addr, state),
+        "BeeBit app server failed",
+    );
+}
+
+fn cmd_tui(args: &[String]) {
+    let opts = CliOpts::parse_allow_auto_model(args);
+    let (mode, head_strategy) = opts.engine_and_head_mode();
+    let cache_dir = opts
+        .kv_cache_dir
+        .clone()
+        .or_else(|| Some(default_kv_cache_dir()));
+    let cfg = TuiConfig {
+        model_path: opts.model_path,
+        models_dir: opts.models_dir,
+        threads: opts.threads,
+        thermal: opts.thermal,
+        cool_ms: opts.cool_ms,
+        ctx_len: opts.ctx_len,
+        ram_budget_mb: opts.ram_budget_mb,
+        gpu_mode: opts.gpu_mode,
+        gpu_device: opts.gpu_device,
+        mode,
+        head_strategy,
+        mode_name: opts.mode_str,
+        kv_cache_dir: cache_dir,
+        max_tokens: opts.n_predict.max(256),
+        sampling: opts.sampling,
+    };
+    or_die(run_tui(cfg), "BeeBit TUI failed");
+}
+
+fn cmd_mcp(args: &[String]) {
+    let mut cfg = McpConfig::default();
+    let mut topk_head = 512usize;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-m" | "--model" => {
+                cfg.default_model = Some(next_arg(args, &mut i, "-m").to_string());
+            }
+            "--models-dir" | "-d" => {
+                cfg.models_dir = Some(PathBuf::from(next_arg(args, &mut i, "--models-dir")));
+            }
+            "-t" | "--threads" => {
+                cfg.threads = parse_arg(args, &mut i, "-t");
+            }
+            "-c" | "--ctx-size" | "--ctx" => {
+                let c: usize = parse_arg(args, &mut i, "-c");
+                if c < 16 {
+                    die("-c / --ctx-size must be >= 16");
+                }
+                cfg.ctx_len = c;
+            }
+            "--ram-budget-mb" | "--ram-budget" => {
+                cfg.ram_budget_mb = Some(parse_arg(args, &mut i, "--ram-budget-mb"));
+            }
+            "--mode" => {
+                cfg.mode_name = next_arg(args, &mut i, "--mode").to_string();
+            }
+            "--head-topk" => {
+                topk_head = parse_arg(args, &mut i, "--head-topk");
+            }
+            "--gpu-layers" | "-ngl" => {
+                let v = next_arg(args, &mut i, "--gpu-layers");
+                cfg.gpu_mode = if v.eq_ignore_ascii_case("auto") {
+                    GpuLayersMode::Auto
+                } else if v.eq_ignore_ascii_case("all") || v.eq_ignore_ascii_case("max") || v == "-1" {
+                    GpuLayersMode::All
+                } else if v == "0" || v.eq_ignore_ascii_case("cpu") || v.eq_ignore_ascii_case("off") {
+                    GpuLayersMode::CpuOnly
+                } else {
+                    match v.parse::<usize>() {
+                        Ok(n) => GpuLayersMode::Exact(n),
+                        Err(_) => die(&format!("invalid value '{v}' for --gpu-layers")),
+                    }
+                };
+            }
+            "--gpu-device" => {
+                cfg.gpu_device = Some(parse_arg(args, &mut i, "--gpu-device"));
+            }
+            "--kv-cache-dir" => {
+                cfg.kv_cache_dir = Some(PathBuf::from(next_arg(args, &mut i, "--kv-cache-dir")));
+            }
+            "--preload" => {
+                cfg.preload = true;
+            }
+            other if !other.starts_with('-') && cfg.default_model.is_none() => {
+                cfg.default_model = Some(other.to_string());
+            }
+            other => {
+                eprintln!("Warning: ignoring unrecognized mcp flag '{other}'");
+            }
+        }
+        i += 1;
+    }
+    let (mode, head_strategy) = match cfg.mode_name.as_str() {
+        "dense" => (EngineMode::Exact, LmHeadStrategy::FullDense),
+        "certified" => (EngineMode::Exact, LmHeadStrategy::CertifiedExact),
+        "exact" => (EngineMode::Exact, LmHeadStrategy::SubspaceTopK(1024)),
+        "turbo-dense" => (EngineMode::Turbo, LmHeadStrategy::SubspaceTopK(topk_head)),
+        "turbo-q4" => (EngineMode::TurboQ4, LmHeadStrategy::SubspaceTopK(topk_head)),
+        "speculative" => (EngineMode::Speculative, LmHeadStrategy::SubspaceTopK(topk_head)),
+        other => {
+            eprintln!("Unknown --mode '{other}', defaulting to 'turbo-dense'");
+            cfg.mode_name = "turbo-dense".to_string();
+            (EngineMode::Turbo, LmHeadStrategy::SubspaceTopK(topk_head))
+        }
+    };
+    cfg.mode = mode;
+    cfg.head_strategy = head_strategy;
+    or_die(run_mcp_stdio(cfg), "BeeBit MCP stdio server failed");
+}
+
+fn print_usage() {
+    eprintln!(
+        "BeeBit v{} — Portable Pure-Rust CPU & OpenCL GPU GGUF Inference Engine\n\
+         Usage:\n\
+           beebit pull        <name|url> [--list] [--dir <path>] [--skip-verify] [--insecure]\n\
+           beebit run         <model> [-p \"prompt\" | -f <file>] [--mode turbo-dense|dense|turbo-q4|speculative] [--thermal performance|balanced|cool] [--cool-ms N] [--temp 0.0] [--top-k 40] [--top-p 0.95] [--min-p 0.05] [--repeat-penalty 1.0] [--seed N] [--kv-cache] [-n 128] [--chat]\n\
+           beebit app         [model] [--models-dir <dir>] [--thermal performance|balanced|cool]  (Desktop app window)\n\
+           beebit tui         [model] [--models-dir <dir>] [--thermal performance|balanced|cool]  (OpenCode-style TUI)\n\
+           beebit serve       [model] [--models-dir <dir>] [--allow-origin <url>] [--api-key <key>] [--thermal performance|balanced|cool] [--gpu-layers auto|all|0|N] [--port 11434] [-t 6]\n\
+           beebit mcp         [model] [--models-dir <dir>] [--preload] [-t 6]  (JSON-RPC 2.0 stdio)\n\
+           beebit interactive <model> [--gpu-layers auto|all|0|N] [--temp 0.7] [-n 192]\n\
+           beebit gui         <model> [--gpu-layers auto|all|0|N] [-n 96]\n\
+           beebit bench       <model> [--gpu-layers auto|all|0|N] [-p 512] [-n 128] [-t 6] [-r 3]\n\
+           beebit ppl         <model> -f <text file> [-c 512] [--chunks N]\n\
+           beebit gpu         (list OpenCL GPUs & VRAM budgets)\n\
+           beebit info        <model>\n\
+         Modes:\n\
+           turbo-dense (default): native Q4_0/Q4_1/Q5_0/Q4_K/Q5_K/Q6_K/Q8_0/I2_S tiles + fast LM-head top-K (same PPL as dense)\n\
+           dense:                 native tiles + full-vocabulary LM head\n\
+           turbo-q4 (opt-in):     requantizes Q6_K/Q8_0 layers to 4-bit (~1.5% higher PPL on Llama-3.2 Q4_K_M)\n\
+           speculative:           native tiles + greedy n-gram speculative verification\n\
+         Server defaults (when request omits temperature): /v1/* -> temp=1.0 (OpenAI), /api/* -> temp=0.8 (Ollama).\n\
+         Models accept either a catalog short name (e.g. `qwen3-0.6b`) or `-m <path.gguf>`.\n\
+         Search order: exact path, BEEBIT_MODELS_DIR, D:\\models, .\\models.",
+        env!("CARGO_PKG_VERSION")
+    );
+}

@@ -1,0 +1,128 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Check binary size (<= 2 MB)
+        shell: bash
+        run: |
+          if [ -f target/release/beebit.exe ]; then
+            BIN=target/release/beebit.exe
+          else
+            BIN=target/release/beebit
+          fi
+          SIZE=$(wc -c < "$BIN")
+          echo "Binary: $BIN ($SIZE bytes)"
+          if [ "$SIZE" -gt 2097152 ]; then
+            echo "ERROR: Binary size $SIZE exceeds 2 MiB (2097152 bytes) limit!"
+            exit 1
+          fi
+
+      - name: Verify embedded Windows .exe icon (MSVC .res)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public class IconCheck {
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+              public static extern uint PrivateExtractIcons(string lpszFile, int nIconIndex, int cxIcon, int cyIcon, IntPtr[] phicon, uint[] piconid, uint nIcons, uint flags);
+              [DllImport("user32.dll")]
+              public static extern bool DestroyIcon(IntPtr hIcon);
+          }
+          "@
+          $p = (Resolve-Path target\release\beebit.exe).Path
+          $h = New-Object IntPtr[] 1
+          $id = New-Object uint32[] 1
+          $n = [IconCheck]::PrivateExtractIcons($p, 0, 256, 256, $h, $id, 1, 0)
+          Write-Host "Extracted icon count=$n handle=$($h[0]) id=$($id[0])"
+          if ($n -lt 1 -or $h[0] -eq [IntPtr]::Zero) {
+            throw "Failed to extract embedded 256x256 icon from beebit.exe!"
+          }
+          [IconCheck]::DestroyIcon($h[0]) | Out-Null
+
+      - name: Run release test suite (SIMD)
+        run: cargo test --release -- --nocapture
+
+      - name: Build C API shared library (panic=unwind)
+        run: cargo build --profile release-dll -p beebit-ffi
+
+      - name: Compile C API test program (Linux)
+        if: runner.os == 'Linux'
+        run: cc examples/c/main.c -Iinclude -Ltarget/release-dll -lbeebit -Wl,-rpath,target/release-dll -o beebit_c_test
+
+      - name: Compile C API test program (macOS)
+        if: runner.os == 'macOS'
+        run: cc examples/c/main.c -Iinclude -Ltarget/release-dll -lbeebit -Wl,-rpath,@executable_path/target/release-dll -o beebit_c_test
+
+  scalar-fallback:
+    name: Scalar Fallback Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    env:
+      BEEBIT_SCALAR: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run release test suite with BEEBIT_SCALAR=1
+        run: cargo test --release -- --nocapture
+
+  linux-musl-and-arm64:
+    name: Linux Static musl & ARM64 Cross-Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build static Linux x64 binary (musl)
+        run: cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Verify static musl binary size (<= 2 MB) and linkage
+        run: |
+          BIN=target/x86_64-unknown-linux-musl/release/beebit
+          SIZE=$(wc -c < "$BIN")
+          echo "Static musl binary: $BIN ($SIZE bytes)"
+          file "$BIN"
+          file "$BIN" | grep -Eqi "statically linked|static-pie linked"
+          if [ "$SIZE" -gt 2097152 ]; then
+            echo "ERROR: Static musl binary size $SIZE exceeds 2 MiB limit!"
+            exit 1
+          fi
+
+      - name: Check workspace targets for aarch64-unknown-linux-gnu
+        run: cargo check --target aarch64-unknown-linux-gnu --all-targets
+
+      - name: Check beebit-ffi for aarch64-unknown-linux-gnu
+        run: cargo check --target aarch64-unknown-linux-gnu -p beebit-ffi

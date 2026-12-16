@@ -1,0 +1,34 @@
+[workspace]
+members = [".", "crates/beebit-ffi"]
+
+[package]
+name = "beebit"
+version = "0.9.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+readme = "README.md"
+repository = "https://github.com/layer8labs8/beebit"
+homepage = "https://github.com/layer8labs8/beebit"
+description = "Single-binary zero-dependency GGUF LLM inference engine in Rust (CPU AVX2/AVX-512 VNNI/ARM64 NEON/scalar + optional OpenCL GPU) with Desktop App, TUI, OpenAI/Ollama HTTP API, and MCP server"
+
+[[bin]]
+name = "beebit"
+path = "src/main.rs"
+
+[lib]
+name = "beebit"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release-dll]
+inherits = "release"
+panic = "unwind"
+
+[profile.bench]
+inherits = "release"

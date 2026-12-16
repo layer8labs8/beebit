@@ -1,0 +1,748 @@
+//! Pure-Rust GGUF v2/v3 zero-copy / streaming header & tensor reader.
+//! Supports metadata KV parsing, BPE vocabulary extraction, and exact block layouts
+//! for F32, F16, BF16, Q4_0, Q4_1, Q8_0, Q4_K, Q5_K, and Q6_K.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum GgmlType {
+    F32 = 0,
+    F16 = 1,
+    Q4_0 = 2,
+    Q4_1 = 3,
+    Q5_0 = 6,
+    Q5_1 = 7,
+    Q8_0 = 8,
+    Q2K = 10,
+    Q3K = 11,
+    Q4K = 12,
+    Q5K = 13,
+    Q6K = 14,
+    Q8K = 15,
+    BF16 = 30,
+    I2S = 36,
+}
+
+impl GgmlType {
+    pub fn from_u32(v: u32) -> io::Result<Self> {
+        match v {
+            0 => Ok(Self::F32),
+            1 => Ok(Self::F16),
+            2 => Ok(Self::Q4_0),
+            3 => Ok(Self::Q4_1),
+            6 => Ok(Self::Q5_0),
+            7 => Ok(Self::Q5_1),
+            8 => Ok(Self::Q8_0),
+            10 => Ok(Self::Q2K),
+            11 => Ok(Self::Q3K),
+            12 => Ok(Self::Q4K),
+            13 => Ok(Self::Q5K),
+            14 => Ok(Self::Q6K),
+            15 => Ok(Self::Q8K),
+            30 => Ok(Self::BF16),
+            36 => Ok(Self::I2S),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported GGML tensor type id: {other}"),
+            )),
+        }
+    }
+
+    /// (block_elements, block_bytes)
+    #[inline]
+    pub fn block_geometry(self) -> (usize, usize) {
+        match self {
+            Self::F32 => (1, 4),
+            Self::F16 | Self::BF16 => (1, 2),
+            Self::Q4_0 => (32, 18),
+            Self::Q4_1 => (32, 20),
+            Self::Q5_0 => (32, 22),
+            Self::Q5_1 => (32, 24),
+            Self::Q8_0 => (32, 34),
+            Self::Q2K => (256, 84),
+            Self::Q3K => (256, 110),
+            Self::Q4K => (256, 144),
+            Self::Q5K => (256, 176),
+            Self::Q6K => (256, 210),
+            Self::Q8K => (256, 292),
+            Self::I2S => (128, 32),
+        }
+    }
+
+    #[inline]
+    pub fn checked_byte_size(self, n_elements: usize) -> io::Result<usize> {
+        if self == Self::I2S {
+            if n_elements % 128 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("I2_S element count {n_elements} not divisible by 128"),
+                ));
+            }
+            return (n_elements / 4).checked_add(32).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "I2_S byte size overflow")
+            });
+        }
+        let (blk_elems, blk_bytes) = self.block_geometry();
+        if n_elements % blk_elems != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Element count {n_elements} not divisible by block size {blk_elems} for {self:?}"),
+            ));
+        }
+        (n_elements / blk_elems).checked_mul(blk_bytes).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "Tensor byte size overflow")
+        })
+    }
+
+    #[inline]
+    pub fn byte_size(self, n_elements: usize) -> usize {
+        self.checked_byte_size(n_elements)
+            .expect("Invalid element count for GGML tensor type")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum MetadataValue {
+    U8(u8),
+    I8(i8),
+    U16(u16),
+    I16(i16),
+    U32(u32),
+    I32(i32),
+    F32(f32),
+    Bool(bool),
+    String(String),
+    U64(u64),
+    I64(i64),
+    F64(f64),
+    ArrayString(Vec<String>),
+    ArrayF32(Vec<f32>),
+    ArrayI32(Vec<i32>),
+    ArrayU32(Vec<u32>),
+    ArrayOther(usize),
+}
+
+impl MetadataValue {
+    pub fn as_u32(&self) -> Option<u32> {
+        match *self {
+            Self::U32(v) => Some(v),
+            Self::I32(v) if v >= 0 => Some(v as u32),
+            Self::U64(v) => Some(v as u32),
+            Self::U16(v) => Some(v as u32),
+            Self::U8(v) => Some(v as u32),
+            _ => None,
+        }
+    }
+
+    pub fn as_usize(&self) -> Option<usize> {
+        match *self {
+            Self::U64(v) => Some(v as usize),
+            Self::U32(v) => Some(v as usize),
+            Self::I32(v) if v >= 0 => Some(v as usize),
+            Self::I64(v) if v >= 0 => Some(v as usize),
+            Self::U16(v) => Some(v as usize),
+            Self::U8(v) => Some(v as usize),
+            _ => None,
+        }
+    }
+
+    pub fn as_f32(&self) -> Option<f32> {
+        match *self {
+            Self::F32(v) => Some(v),
+            Self::F64(v) => Some(v as f32),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match *self {
+            Self::Bool(b) => Some(b),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TensorInfo {
+    pub name: String,
+    pub dims: Vec<u64>,
+    pub ggml_type: GgmlType,
+    /// Relative offset from `GgufFile::data_offset`
+    pub rel_offset: u64,
+    pub byte_len: usize,
+}
+
+impl TensorInfo {
+    pub fn n_elements(&self) -> usize {
+        self.dims.iter().copied().product::<u64>() as usize
+    }
+
+    /// Number of columns (innermost contiguous dimension `ne[0]`)
+    pub fn cols(&self) -> usize {
+        self.dims.first().copied().unwrap_or(1) as usize
+    }
+
+    /// Number of rows (product of outer dimensions `ne[1..]`)
+    pub fn rows(&self) -> usize {
+        if self.dims.len() <= 1 {
+            1
+        } else {
+            self.dims[1..].iter().copied().product::<u64>() as usize
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct GgufFile {
+    pub path: PathBuf,
+    pub version: u32,
+    pub alignment: usize,
+    pub data_offset: u64,
+    pub metadata: HashMap<String, MetadataValue>,
+    pub tensors: HashMap<String, TensorInfo>,
+}
+
+impl GgufFile {
+    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        const MAX_TENSORS: u64 = 262_144;
+        const MAX_KV: u64 = 262_144;
+        const MAX_DIMS: u32 = 8;
+
+        let path_buf = path.as_ref().to_path_buf();
+        let file = File::open(&path_buf)?;
+        let file_len = file.metadata()?.len();
+        let mut r = BufReader::with_capacity(256 * 1024, file);
+
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic)?;
+        if &magic != b"GGUF" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid GGUF magic: {:?}", magic),
+            ));
+        }
+
+        let version = read_u32(&mut r)?;
+        if !(2..=3).contains(&version) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported GGUF version: {version}"),
+            ));
+        }
+
+        let tensor_count_u64 = read_u64(&mut r)?;
+        let kv_count_u64 = read_u64(&mut r)?;
+        if tensor_count_u64 > MAX_TENSORS || kv_count_u64 > MAX_KV {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Corrupt GGUF header counts (tensors={tensor_count_u64}, kv={kv_count_u64})"
+                ),
+            ));
+        }
+        let tensor_count = tensor_count_u64 as usize;
+        let kv_count = kv_count_u64 as usize;
+
+        let mut metadata = HashMap::with_capacity(kv_count.min(4096));
+        for _ in 0..kv_count {
+            let key = read_string(&mut r)?;
+            let vtype = read_u32(&mut r)?;
+            let val = read_metadata_value(&mut r, vtype, 0)?;
+            metadata.insert(key, val);
+        }
+
+        let alignment = metadata
+            .get("general.alignment")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(32);
+        if alignment == 0 || !alignment.is_power_of_two() || alignment > (1 << 20) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid GGUF alignment: {alignment}"),
+            ));
+        }
+
+        let mut tensors = HashMap::with_capacity(tensor_count.min(4096));
+        for _ in 0..tensor_count {
+            let name = read_string(&mut r)?;
+            let n_dims_u32 = read_u32(&mut r)?;
+            if n_dims_u32 == 0 || n_dims_u32 > MAX_DIMS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid dimension count {n_dims_u32} for tensor '{name}'"),
+                ));
+            }
+            let n_dims = n_dims_u32 as usize;
+            let mut dims = Vec::with_capacity(n_dims);
+            let mut n_elems_u64 = 1u64;
+            for _ in 0..n_dims {
+                let d = read_u64(&mut r)?;
+                n_elems_u64 = n_elems_u64.checked_mul(d).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Dimension overflow for tensor '{name}'"),
+                    )
+                })?;
+                dims.push(d);
+            }
+            let n_elems = usize::try_from(n_elems_u64).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Tensor '{name}' element count exceeds address space"),
+                )
+            })?;
+            let ggml_type = GgmlType::from_u32(read_u32(&mut r)?)?;
+            let rel_offset = read_u64(&mut r)?;
+            let byte_len = ggml_type.checked_byte_size(n_elems)?;
+            tensors.insert(
+                name.clone(),
+                TensorInfo {
+                    name,
+                    dims,
+                    ggml_type,
+                    rel_offset,
+                    byte_len,
+                },
+            );
+        }
+
+        let header_end = r.stream_position()?;
+        let align_u64 = alignment as u64;
+        let data_offset = header_end
+            .checked_add(align_u64 - 1)
+            .map(|v| v & !(align_u64 - 1))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "GGUF data_offset overflow"))?;
+
+        // Validate every tensor's byte range lies strictly within the GGUF file on disk.
+        for info in tensors.values() {
+            let end = data_offset
+                .checked_add(info.rel_offset)
+                .and_then(|o| o.checked_add(info.byte_len as u64));
+            match end {
+                Some(e) if e <= file_len => {}
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Truncated or corrupt GGUF: tensor '{}' exceeds file size ({} bytes)",
+                            info.name, file_len
+                        ),
+                    ));
+                }
+            }
+        }
+
+        Ok(Self {
+            path: path_buf,
+            version,
+            alignment,
+            data_offset,
+            metadata,
+            tensors,
+        })
+    }
+
+    /// Reads raw bytes of a specific tensor from disk.
+    pub fn read_tensor_bytes(&self, reader: &mut File, name: &str) -> io::Result<Vec<u8>> {
+        let info = self.tensors.get(name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("Missing tensor: {name}"))
+        })?;
+        let off = self
+            .data_offset
+            .checked_add(info.rel_offset)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Tensor offset overflow"))?;
+        let mut buf = vec![0u8; info.byte_len];
+        reader.seek(SeekFrom::Start(off))?;
+        reader.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// Reads a 1D or small tensor directly into `Vec<f32>`.
+    pub fn read_tensor_f32(&self, reader: &mut File, name: &str) -> io::Result<Vec<f32>> {
+        let info = self.tensors.get(name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("Missing tensor: {name}"))
+        })?;
+        let raw = self.read_tensor_bytes(reader, name)?;
+        let mut out = vec![0.0f32; info.n_elements()];
+        try_dequantize_row_slice(&raw, info.ggml_type, &mut out)?;
+        Ok(out)
+    }
+}
+
+/// IEEE 754 half-precision `f16` bits to `f32` (exact bit conversion, handles subnormals).
+#[inline]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let mant = (bits & 0x03FF) as u32;
+
+    if exp == 0 {
+        if mant == 0 {
+            f32::from_bits(sign)
+        } else {
+            // Subnormal f16
+            let mut m = mant;
+            let mut e = 127u32 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            f32::from_bits(sign | (e << 23) | (m << 13))
+        }
+    } else if exp == 31 {
+        f32::from_bits(sign | 0x7F80_0000 | (mant << 13))
+    } else {
+        let e = exp + (127 - 15);
+        f32::from_bits(sign | (e << 23) | (mant << 13))
+    }
+}
+
+/// Converts `f32` to IEEE 754 `f16` bits (round-to-nearest-even).
+#[inline]
+pub fn f32_to_f16(val: f32) -> u16 {
+    let b = val.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xFF) as i32;
+    let mant = b & 0x007F_FFFF;
+
+    if exp == 255 {
+        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        sign | 0x7C00
+    } else if new_exp <= 0 {
+        if new_exp < -10 {
+            sign
+        } else {
+            let m = (mant | 0x0080_0000) >> (1 - new_exp + 13);
+            sign | (m as u16)
+        }
+    } else {
+        let round = (mant >> 12) & 1;
+        let mut res = sign | ((new_exp as u16) << 10) | ((mant >> 13) as u16);
+        res = res.wrapping_add(round as u16);
+        res
+    }
+}
+
+#[inline]
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// Exact reference dequantization of any supported GGML row/buffer into `f32` (fallible).
+pub fn try_dequantize_row_slice(raw: &[u8], dtype: GgmlType, out: &mut [f32]) -> io::Result<()> {
+    let n = out.len();
+    match dtype {
+        GgmlType::F32 => {
+            for (i, chunk) in raw.chunks_exact(4).take(n).enumerate() {
+                out[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+        }
+        GgmlType::F16 => {
+            for (i, chunk) in raw.chunks_exact(2).take(n).enumerate() {
+                out[i] = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+        }
+        GgmlType::BF16 => {
+            for (i, chunk) in raw.chunks_exact(2).take(n).enumerate() {
+                out[i] = bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+        }
+        GgmlType::Q4_0 => {
+            for (bi, blk) in raw.chunks_exact(18).enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qs = &blk[2..18];
+                let dst = &mut out[bi * 32..bi * 32 + 32];
+                for j in 0..16 {
+                    let b = qs[j];
+                    dst[j] = ((b & 0x0F) as i32 - 8) as f32 * d;
+                    dst[j + 16] = ((b >> 4) as i32 - 8) as f32 * d;
+                }
+            }
+        }
+        GgmlType::Q4_1 => {
+            for (bi, blk) in raw.chunks_exact(20).enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let m = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                let qs = &blk[4..20];
+                let dst = &mut out[bi * 32..bi * 32 + 32];
+                for j in 0..16 {
+                    let b = qs[j];
+                    dst[j] = ((b & 0x0F) as f32) * d + m;
+                    dst[j + 16] = ((b >> 4) as f32) * d + m;
+                }
+            }
+        }
+        GgmlType::Q5_0 => {
+            for (bi, blk) in raw.chunks_exact(22).enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+                let qs = &blk[6..22];
+                let dst = &mut out[bi * 32..bi * 32 + 32];
+                for j in 0..16 {
+                    let b = qs[j];
+                    let q0 = (b & 0x0F) | ((((qh >> j) & 1) as u8) << 4);
+                    let q1 = (b >> 4) | ((((qh >> (j + 16)) & 1) as u8) << 4);
+                    dst[j] = ((q0 as i32) - 16) as f32 * d;
+                    dst[j + 16] = ((q1 as i32) - 16) as f32 * d;
+                }
+            }
+        }
+        GgmlType::Q8_0 => {
+            for (bi, blk) in raw.chunks_exact(34).enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dst = &mut out[bi * 32..bi * 32 + 32];
+                for j in 0..32 {
+                    dst[j] = (blk[2 + j] as i8 as f32) * d;
+                }
+            }
+        }
+        GgmlType::Q4K => {
+            for (bi, blk) in raw.chunks_exact(144).enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                let (sc, mn) = unpack_q4k_scales(&blk[4..16]);
+                let qs = &blk[16..144];
+                let dst = &mut out[bi * 256..bi * 256 + 256];
+                for chunk in 0..4 {
+                    let d1 = d * (sc[2 * chunk] as f32);
+                    let m1 = dmin * (mn[2 * chunk] as f32);
+                    let d2 = d * (sc[2 * chunk + 1] as f32);
+                    let m2 = dmin * (mn[2 * chunk + 1] as f32);
+                    let q = &qs[chunk * 32..chunk * 32 + 32];
+                    for l in 0..32 {
+                        dst[chunk * 64 + l] = d1 * ((q[l] & 0x0F) as f32) - m1;
+                        dst[chunk * 64 + 32 + l] = d2 * ((q[l] >> 4) as f32) - m2;
+                    }
+                }
+            }
+        }
+        GgmlType::Q5K => {
+            for (bi, blk) in raw.chunks_exact(176).enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                let (sc, mn) = unpack_q4k_scales(&blk[4..16]);
+                let qh = &blk[16..48];
+                let qs = &blk[48..176];
+                let dst = &mut out[bi * 256..bi * 256 + 256];
+                for chunk in 0..4 {
+                    let d1 = d * (sc[2 * chunk] as f32);
+                    let m1 = dmin * (mn[2 * chunk] as f32);
+                    let d2 = d * (sc[2 * chunk + 1] as f32);
+                    let m2 = dmin * (mn[2 * chunk + 1] as f32);
+                    let u1 = 1u8 << (2 * chunk);
+                    let u2 = 2u8 << (2 * chunk);
+                    let q = &qs[chunk * 32..chunk * 32 + 32];
+                    for l in 0..32 {
+                        let h1 = if (qh[l] & u1) != 0 { 16 } else { 0 };
+                        let h2 = if (qh[l] & u2) != 0 { 16 } else { 0 };
+                        dst[chunk * 64 + l] = d1 * (((q[l] & 0x0F) + h1) as f32) - m1;
+                        dst[chunk * 64 + 32 + l] = d2 * (((q[l] >> 4) + h2) as f32) - m2;
+                    }
+                }
+            }
+        }
+        GgmlType::Q6K => {
+            for (bi, blk) in raw.chunks_exact(210).enumerate() {
+                let ql = &blk[0..128];
+                let qh = &blk[128..192];
+                let sc = &blk[192..208];
+                let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+                let dst = &mut out[bi * 256..bi * 256 + 256];
+                for n_half in 0..2 {
+                    let ql_p = &ql[n_half * 64..n_half * 64 + 64];
+                    let qh_p = &qh[n_half * 32..n_half * 32 + 32];
+                    let sc_p = &sc[n_half * 8..n_half * 8 + 8];
+                    let base = n_half * 128;
+                    for l in 0..32 {
+                        let is = l / 16;
+                        let q1 = ((ql_p[l] & 0x0F) | ((qh_p[l] & 0x03) << 4)) as i32 - 32;
+                        let q2 =
+                            ((ql_p[l + 32] & 0x0F) | (((qh_p[l] >> 2) & 0x03) << 4)) as i32 - 32;
+                        let q3 = ((ql_p[l] >> 4) | (((qh_p[l] >> 4) & 0x03) << 4)) as i32 - 32;
+                        let q4 =
+                            ((ql_p[l + 32] >> 4) | (((qh_p[l] >> 6) & 0x03) << 4)) as i32 - 32;
+                        dst[base + l] = d * (sc_p[is] as i8 as f32) * (q1 as f32);
+                        dst[base + l + 32] = d * (sc_p[is + 2] as i8 as f32) * (q2 as f32);
+                        dst[base + l + 64] = d * (sc_p[is + 4] as i8 as f32) * (q3 as f32);
+                        dst[base + l + 96] = d * (sc_p[is + 6] as i8 as f32) * (q4 as f32);
+                    }
+                }
+            }
+        }
+        GgmlType::I2S => {
+            let scale = crate::tmac::read_i2s_tensor_scale(raw, n);
+            crate::tmac::dequantize_i2s_slice(raw, scale, out);
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported GGML tensor quantization type for dequantization: {other:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Exact reference dequantization of any supported GGML row/buffer into `f32`.
+pub fn dequantize_row_slice(raw: &[u8], dtype: GgmlType, out: &mut [f32]) {
+    if let Err(err) = try_dequantize_row_slice(raw, dtype, out) {
+        eprintln!("[BeeBit] Warning: {err}");
+        out.fill(0.0);
+    }
+}
+
+#[inline]
+pub fn unpack_q4k_scales(scales: &[u8]) -> ([u8; 8], [u8; 8]) {
+    let mut sc = [0u8; 8];
+    let mut mn = [0u8; 8];
+    for j in 0..4 {
+        sc[j] = scales[j] & 63;
+        mn[j] = scales[j + 4] & 63;
+    }
+    for j in 4..8 {
+        sc[j] = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4);
+        mn[j] = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+    }
+    (sc, mn)
+}
+
+fn read_u8<R: Read>(r: &mut R) -> io::Result<u8> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b)?;
+    Ok(b[0])
+}
+
+fn read_u16<R: Read>(r: &mut R) -> io::Result<u16> {
+    let mut b = [0u8; 2];
+    r.read_exact(&mut b)?;
+    Ok(u16::from_le_bytes(b))
+}
+
+fn read_u32<R: Read>(r: &mut R) -> io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_u64<R: Read>(r: &mut R) -> io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn read_f32<R: Read>(r: &mut R) -> io::Result<f32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(f32::from_le_bytes(b))
+}
+
+fn read_f64<R: Read>(r: &mut R) -> io::Result<f64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(f64::from_le_bytes(b))
+}
+
+fn read_string<R: Read>(r: &mut R) -> io::Result<String> {
+    const MAX_STRING_BYTES: u64 = 64 * 1024 * 1024;
+    let len_u64 = read_u64(r)?;
+    if len_u64 > MAX_STRING_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("GGUF string length {len_u64} exceeds 64 MiB limit"),
+        ));
+    }
+    let len = len_u64 as usize;
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn read_metadata_value<R: Read>(r: &mut R, vtype: u32, depth: usize) -> io::Result<MetadataValue> {
+    const MAX_ARRAY_LEN: u64 = 16_000_000;
+    if depth > 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GGUF metadata nesting depth exceeded",
+        ));
+    }
+    match vtype {
+        0 => Ok(MetadataValue::U8(read_u8(r)?)),
+        1 => Ok(MetadataValue::I8(read_u8(r)? as i8)),
+        2 => Ok(MetadataValue::U16(read_u16(r)?)),
+        3 => Ok(MetadataValue::I16(read_u16(r)? as i16)),
+        4 => Ok(MetadataValue::U32(read_u32(r)?)),
+        5 => Ok(MetadataValue::I32(read_u32(r)? as i32)),
+        6 => Ok(MetadataValue::F32(read_f32(r)?)),
+        7 => Ok(MetadataValue::Bool(read_u8(r)? != 0)),
+        8 => Ok(MetadataValue::String(read_string(r)?)),
+        9 => {
+            let elem_type = read_u32(r)?;
+            let len_u64 = read_u64(r)?;
+            if len_u64 > MAX_ARRAY_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("GGUF array length {len_u64} exceeds safety limit"),
+                ));
+            }
+            let len = len_u64 as usize;
+            match elem_type {
+                8 => {
+                    let mut v = Vec::with_capacity(len.min(65_536));
+                    for _ in 0..len {
+                        v.push(read_string(r)?);
+                    }
+                    Ok(MetadataValue::ArrayString(v))
+                }
+                6 => {
+                    let mut v = Vec::with_capacity(len.min(65_536));
+                    for _ in 0..len {
+                        v.push(read_f32(r)?);
+                    }
+                    Ok(MetadataValue::ArrayF32(v))
+                }
+                5 => {
+                    let mut v = Vec::with_capacity(len.min(65_536));
+                    for _ in 0..len {
+                        v.push(read_u32(r)? as i32);
+                    }
+                    Ok(MetadataValue::ArrayI32(v))
+                }
+                4 => {
+                    let mut v = Vec::with_capacity(len.min(65_536));
+                    for _ in 0..len {
+                        v.push(read_u32(r)?);
+                    }
+                    Ok(MetadataValue::ArrayU32(v))
+                }
+                other => {
+                    for _ in 0..len {
+                        let _ = read_metadata_value(r, other, depth + 1)?;
+                    }
+                    Ok(MetadataValue::ArrayOther(len))
+                }
+            }
+        }
+        10 => Ok(MetadataValue::U64(read_u64(r)?)),
+        11 => Ok(MetadataValue::I64(read_u64(r)? as i64)),
+        12 => Ok(MetadataValue::F64(read_f64(r)?)),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Unknown GGUF metadata value type: {other}"),
+        )),
+    }
+}

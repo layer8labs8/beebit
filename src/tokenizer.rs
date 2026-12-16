@@ -1,0 +1,722 @@
+//! Pure-Rust GPT-2 / Qwen3 Byte-Level BPE Tokenizer loaded directly from GGUF metadata.
+
+use crate::gguf::{GgufFile, MetadataValue};
+use crate::unicode_tables::{LETTER_RANGES, NUMBER_RANGES};
+use std::collections::HashMap;
+use std::io;
+
+/// Pre-tokenizer flavour, chosen from GGUF `tokenizer.ggml.pre` (same names as llama.cpp).
+///
+/// Both use the regex
+/// `(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,K}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+/// with `K = 1` (Qwen2) or `K = 3` (Llama 3). Llama 3 also looks a whole pre-token up in the
+/// vocabulary before applying merges (llama.cpp `ignore_merges`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreTokenizer {
+    Qwen2,
+    Llama3,
+}
+
+impl PreTokenizer {
+    fn from_gguf_name(name: Option<&str>, arch: Option<&str>) -> Self {
+        match name {
+            Some("qwen2") | Some("deepseek-r1-qwen") => Self::Qwen2,
+            Some("llama3") | Some("llama-v3") | Some("llama-bpe") | Some("falcon3") => Self::Llama3,
+            other => {
+                let guess = if arch.is_some_and(|a| a.starts_with("qwen")) { Self::Qwen2 } else { Self::Llama3 };
+                eprintln!(
+                    "[BeeBit] warning: unknown tokenizer.ggml.pre {:?}, using {:?} pre-tokenizer",
+                    other, guess
+                );
+                guess
+            }
+        }
+    }
+
+    fn max_digits(self) -> usize {
+        match self {
+            Self::Qwen2 => 1,
+            Self::Llama3 => 3,
+        }
+    }
+
+    fn ignore_merges(self) -> bool {
+        matches!(self, Self::Llama3)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatTemplateFamily {
+    BitNet,
+    DeepSeekR1,
+    Qwen3,
+    ChatMl,
+    Llama3,
+    Gemma,
+    Phi3,
+    MistralInst,
+}
+
+pub struct BpeTokenizer {
+    pub pre: PreTokenizer,
+    pub id_to_token: Vec<String>,
+    pub token_to_id: HashMap<String, u32>,
+    pub merge_ranks: HashMap<(String, String), usize>,
+    pub special_tokens: Vec<(String, u32)>,
+    pub byte_to_char: [char; 256],
+    pub char_to_byte: HashMap<char, u8>,
+    pub bos_token_id: Option<u32>,
+    pub add_bos_token: bool,
+    pub eos_token_id: u32,
+    pub eot_token_id: u32,
+    pub stop_tokens: Vec<u32>,
+    pub chat_template: Option<String>,
+}
+
+impl BpeTokenizer {
+    pub fn from_gguf(gguf: &GgufFile) -> io::Result<Self> {
+        let id_to_token = match gguf.metadata.get("tokenizer.ggml.tokens") {
+            Some(MetadataValue::ArrayString(v)) => v.clone(),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Missing tokenizer.ggml.tokens in GGUF metadata",
+                ))
+            }
+        };
+
+        let mut token_to_id = HashMap::with_capacity(id_to_token.len());
+        for (i, tok) in id_to_token.iter().enumerate() {
+            token_to_id.entry(tok.clone()).or_insert(i as u32);
+        }
+
+        let mut merge_ranks = HashMap::new();
+        if let Some(MetadataValue::ArrayString(merges)) = gguf.metadata.get("tokenizer.ggml.merges")
+        {
+            merge_ranks.reserve(merges.len());
+            for (rank, line) in merges.iter().enumerate() {
+                if let Some((a, b)) = line.split_once(' ') {
+                    merge_ranks.insert((a.to_string(), b.to_string()), rank);
+                }
+            }
+        }
+
+        // Collect all added/control special tokens (<|im_start|>, <|im_end|>, <｜User｜>, <start_of_turn>, etc.)
+        let mut special_tokens = Vec::new();
+        for (id, s) in id_to_token.iter().enumerate() {
+            let is_qwen_special = id >= 151643 && s.starts_with('<') && s.ends_with('>');
+            let is_tagged_special = (s.starts_with("<|") && s.ends_with("|>"))
+                || (s.starts_with("<｜") && s.ends_with("｜>"));
+            if (is_qwen_special || is_tagged_special) && s.len() >= 3 {
+                special_tokens.push((s.clone(), id as u32));
+            }
+        }
+        if let Some(MetadataValue::ArrayI32(types)) =
+            gguf.metadata.get("tokenizer.ggml.token_type")
+        {
+            for (id, &t) in types.iter().enumerate() {
+                if (t == 3 || t == 4) && id < id_to_token.len() {
+                    let s = &id_to_token[id];
+                    if s.starts_with('<') && s.ends_with('>') && s.len() >= 3 {
+                        let pair = (s.clone(), id as u32);
+                        if !special_tokens.contains(&pair) {
+                            special_tokens.push(pair);
+                        }
+                    }
+                }
+            }
+        }
+        // Sort longest first so greedy matching never splits longer tags
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let bos_token_id = gguf
+            .metadata
+            .get("tokenizer.ggml.bos_token_id")
+            .and_then(|v| v.as_u32());
+        let add_bos_token_meta = gguf
+            .metadata
+            .get("tokenizer.ggml.add_bos_token")
+            .and_then(|v| v.as_bool());
+
+        let eos_token_id = gguf
+            .metadata
+            .get("tokenizer.ggml.eos_token_id")
+            .and_then(|v| v.as_u32())
+            .unwrap_or(151645);
+        let eot_token_id = token_to_id
+            .get("<|eot_id|>")
+            .or_else(|| token_to_id.get("<|im_end|>"))
+            .or_else(|| token_to_id.get("<end_of_turn>"))
+            .or_else(|| token_to_id.get("<｜end▁of▁sentence｜>"))
+            .or_else(|| token_to_id.get("<|end|>"))
+            .or_else(|| token_to_id.get("<|endoftext|>"))
+            .copied()
+            .unwrap_or(eos_token_id);
+
+        let mut stop_tokens = vec![eos_token_id, eot_token_id];
+        for cand in [
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<|eot_id|>",
+            "<|eom_id|>",
+            "<|end_of_text|>",
+            "<end_of_turn>",
+            "<｜end▁of▁sentence｜>",
+            "<|end|>",
+            "</s>",
+        ] {
+            if let Some(&id) = token_to_id.get(cand) {
+                if !stop_tokens.contains(&id) {
+                    stop_tokens.push(id);
+                }
+            }
+        }
+
+        let chat_template = gguf
+            .metadata
+            .get("tokenizer.chat_template")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        let (byte_to_char, char_to_byte) = build_gpt2_byte_maps();
+        let pre = PreTokenizer::from_gguf_name(
+            gguf.metadata.get("tokenizer.ggml.pre").and_then(|v| v.as_str()),
+            gguf.metadata.get("general.architecture").and_then(|v| v.as_str()),
+        );
+        // Like llama.cpp: explicit metadata wins, otherwise Llama 3 adds BOS by default.
+        let add_bos_token = add_bos_token_meta.unwrap_or(pre == PreTokenizer::Llama3);
+
+        Ok(Self {
+            pre,
+            id_to_token,
+            token_to_id,
+            merge_ranks,
+            special_tokens,
+            byte_to_char,
+            char_to_byte,
+            bos_token_id,
+            add_bos_token,
+            eos_token_id,
+            eot_token_id,
+            stop_tokens,
+            chat_template,
+        })
+    }
+
+    /// Detects the exact chat template family from GGUF `tokenizer.chat_template`, vocabulary tokens, and `arch`.
+    pub fn detect_chat_family(&self, arch: &str) -> ChatTemplateFamily {
+        if arch.starts_with("bitnet") {
+            return ChatTemplateFamily::BitNet;
+        }
+        if let Some(ref tpl) = self.chat_template {
+            if tpl.contains("<｜User｜>") || tpl.contains("<｜Assistant｜>") {
+                return ChatTemplateFamily::DeepSeekR1;
+            }
+            if tpl.contains("<|start_header_id|>") {
+                return ChatTemplateFamily::Llama3;
+            }
+            if tpl.contains("<start_of_turn>") {
+                return ChatTemplateFamily::Gemma;
+            }
+            if tpl.contains("<|user|>") && tpl.contains("<|end|>") {
+                return ChatTemplateFamily::Phi3;
+            }
+            if tpl.contains("<|im_start|>") {
+                if arch == "qwen3" || tpl.contains("<think>") {
+                    return ChatTemplateFamily::Qwen3;
+                }
+                return ChatTemplateFamily::ChatMl;
+            }
+            if tpl.contains("[INST]") {
+                return ChatTemplateFamily::MistralInst;
+            }
+        }
+        // Fallback by vocabulary & architecture when `tokenizer.chat_template` is absent
+        if self.token_to_id.contains_key("<｜User｜>") {
+            ChatTemplateFamily::DeepSeekR1
+        } else if arch == "qwen3" {
+            ChatTemplateFamily::Qwen3
+        } else if arch.starts_with("qwen") || self.token_to_id.contains_key("<|im_start|>") {
+            ChatTemplateFamily::ChatMl
+        } else if arch.starts_with("gemma") || self.token_to_id.contains_key("<start_of_turn>") {
+            ChatTemplateFamily::Gemma
+        } else if self.token_to_id.contains_key("<|start_header_id|>") {
+            ChatTemplateFamily::Llama3
+        } else if self.token_to_id.contains_key("<|user|>") && self.token_to_id.contains_key("<|end|>") {
+            ChatTemplateFamily::Phi3
+        } else if arch == "llama" {
+            ChatTemplateFamily::MistralInst
+        } else {
+            ChatTemplateFamily::ChatMl
+        }
+    }
+
+    /// Formats `(role, content)` chat turns into the model family's native prompt string.
+    pub fn format_chat_messages(&self, arch: &str, messages: &[(String, String)]) -> String {
+        let mut out = String::new();
+        match self.detect_chat_family(arch) {
+            ChatTemplateFamily::BitNet => {
+                out.push_str("<|begin_of_text|>");
+                for (role, content) in messages {
+                    let cap = if role.eq_ignore_ascii_case("system") {
+                        "System"
+                    } else if role.eq_ignore_ascii_case("assistant") {
+                        "Assistant"
+                    } else {
+                        "User"
+                    };
+                    out.push_str(&format!("{cap}: {}<|eot_id|>", content.trim()));
+                }
+                out.push_str("Assistant: ");
+            }
+            ChatTemplateFamily::DeepSeekR1 => {
+                out.push_str("<｜begin▁of▁sentence｜>");
+                for (role, content) in messages {
+                    if role.eq_ignore_ascii_case("system") {
+                        out.push_str(content);
+                    } else if role.eq_ignore_ascii_case("assistant") {
+                        out.push_str(&format!("<｜Assistant｜>{content}<｜end▁of▁sentence｜>"));
+                    } else {
+                        out.push_str(&format!("<｜User｜>{content}"));
+                    }
+                }
+                out.push_str("<｜Assistant｜>");
+            }
+            ChatTemplateFamily::Qwen3 => {
+                for (role, content) in messages {
+                    out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+                }
+                out.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+            }
+            ChatTemplateFamily::ChatMl => {
+                for (role, content) in messages {
+                    out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+                }
+                out.push_str("<|im_start|>assistant\n");
+            }
+            ChatTemplateFamily::Llama3 => {
+                out.push_str("<|begin_of_text|>");
+                for (role, content) in messages {
+                    out.push_str(&format!(
+                        "<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>"
+                    ));
+                }
+                out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+            }
+            ChatTemplateFamily::Gemma => {
+                out.push_str("<bos>");
+                let mut pending_sys: Option<&str> = None;
+                for (role, content) in messages {
+                    if role.eq_ignore_ascii_case("system") {
+                        pending_sys = Some(content.as_str());
+                    } else if role.eq_ignore_ascii_case("assistant") || role.eq_ignore_ascii_case("model") {
+                        out.push_str(&format!("<start_of_turn>model\n{content}<end_of_turn>\n"));
+                    } else {
+                        out.push_str("<start_of_turn>user\n");
+                        if let Some(sys) = pending_sys.take() {
+                            out.push_str(sys);
+                            out.push_str("\n\n");
+                        }
+                        out.push_str(content);
+                        out.push_str("<end_of_turn>\n");
+                    }
+                }
+                out.push_str("<start_of_turn>model\n");
+            }
+            ChatTemplateFamily::Phi3 => {
+                for (role, content) in messages {
+                    let tag = if role.eq_ignore_ascii_case("system") {
+                        "system"
+                    } else if role.eq_ignore_ascii_case("assistant") {
+                        "assistant"
+                    } else {
+                        "user"
+                    };
+                    out.push_str(&format!("<|{tag}|>\n{content}<|end|>\n"));
+                }
+                out.push_str("<|assistant|>\n");
+            }
+            ChatTemplateFamily::MistralInst => {
+                out.push_str("<s>");
+                let mut sys_prefix = String::new();
+                for (role, content) in messages {
+                    if role.eq_ignore_ascii_case("system") {
+                        sys_prefix = format!("{content}\n\n");
+                    } else if role.eq_ignore_ascii_case("assistant") {
+                        out.push_str(&format!(" {content}</s>"));
+                    } else {
+                        out.push_str(&format!("[INST] {sys_prefix}{content} [/INST]"));
+                        sys_prefix.clear();
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[inline]
+    pub fn is_stop_token(&self, id: u32) -> bool {
+        self.stop_tokens.contains(&id)
+    }
+
+    pub fn encode(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < text.len() {
+            let rest = &text[cursor..];
+            // Check special token at current position
+            let mut matched_special = false;
+            for (pat, id) in &self.special_tokens {
+                if rest.starts_with(pat) {
+                    out.push(*id);
+                    cursor += pat.len();
+                    matched_special = true;
+                    break;
+                }
+            }
+            if matched_special {
+                continue;
+            }
+
+            // Find next special token occurrence to bound ordinary text segment
+            let mut next_special_off = rest.len();
+            for (pat, _) in &self.special_tokens {
+                if let Some(pos) = rest.find(pat.as_str()) {
+                    if pos < next_special_off {
+                        next_special_off = pos;
+                    }
+                }
+            }
+
+            let segment = &rest[..next_special_off];
+            for piece in split_pretokens(segment, self.pre.max_digits()) {
+                self.encode_piece(piece, &mut out);
+            }
+            cursor += next_special_off;
+        }
+        out
+    }
+
+    fn encode_piece(&self, piece: &str, out: &mut Vec<u32>) {
+        if piece.is_empty() {
+            return;
+        }
+        let mut mapped = String::with_capacity(piece.len() * 2);
+        for &b in piece.as_bytes() {
+            mapped.push(self.byte_to_char[b as usize]);
+        }
+        // Whole-piece lookup only where the reference tokenizer does it (Llama 3); for Qwen2
+        // the merges are always applied, which can give a different split.
+        if self.pre.ignore_merges() {
+            if let Some(&id) = self.token_to_id.get(&mapped) {
+                out.push(id);
+                return;
+            }
+        }
+
+        let mut parts: Vec<String> = mapped.chars().map(|c| c.to_string()).collect();
+        while parts.len() > 1 {
+            let mut best_rank = usize::MAX;
+            let mut best_idx = usize::MAX;
+            for i in 0..parts.len() - 1 {
+                if let Some(&rank) = self
+                    .merge_ranks
+                    .get(&(parts[i].clone(), parts[i + 1].clone()))
+                {
+                    if rank < best_rank {
+                        best_rank = rank;
+                        best_idx = i;
+                    }
+                }
+            }
+            if best_idx == usize::MAX {
+                break;
+            }
+            let merged = format!("{}{}", parts[best_idx], parts[best_idx + 1]);
+            parts[best_idx] = merged;
+            parts.remove(best_idx + 1);
+        }
+
+        for p in parts {
+            if let Some(&id) = self.token_to_id.get(&p) {
+                out.push(id);
+            } else {
+                for ch in p.chars() {
+                    let s = ch.to_string();
+                    if let Some(&id) = self.token_to_id.get(&s) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn decode_bytes(&self, token_ids: &[u32]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(token_ids.len() * 4);
+        for &id in token_ids {
+            if let Some(tok) = self.id_to_token.get(id as usize) {
+                if tok.starts_with("<|") && tok.ends_with("|>") {
+                    bytes.extend_from_slice(tok.as_bytes());
+                } else {
+                    for ch in tok.chars() {
+                        if let Some(&b) = self.char_to_byte.get(&ch) {
+                            bytes.push(b);
+                        } else {
+                            let mut tmp = [0u8; 4];
+                            bytes.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        bytes
+    }
+
+    pub fn decode(&self, token_ids: &[u32]) -> String {
+        String::from_utf8_lossy(&self.decode_bytes(token_ids)).into_owned()
+    }
+}
+
+/// Incremental token-by-token UTF-8 decoder (F1).
+///
+/// BPE tokenizers frequently split multi-byte UTF-8 characters (emoji, CJK, accented letters)
+/// across multiple consecutive tokens. `Utf8Stream` buffers incomplete trailing UTF-8 byte
+/// sequences until the following token(s) complete them instead of emitting `U+FFFD` (``).
+#[derive(Default, Debug, Clone)]
+pub struct Utf8Stream {
+    pending: Vec<u8>,
+}
+
+impl Utf8Stream {
+    pub fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    /// Appends raw bytes decoded from one or more tokens and returns the valid UTF-8 prefix
+    /// ready to emit immediately (may be empty while waiting for continuation bytes).
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() && self.pending.is_empty() {
+            return String::new();
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.pending.clear();
+                    return out;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        if let Ok(prefix) = std::str::from_utf8(&self.pending[..valid]) {
+                            out.push_str(prefix);
+                        }
+                    }
+                    match e.error_len() {
+                        Some(bad) => {
+                            out.push('\u{FFFD}');
+                            self.pending.drain(..valid + bad);
+                        }
+                        None => {
+                            if valid > 0 {
+                                self.pending.drain(..valid);
+                            }
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Convenience helper: decodes `token_ids` to raw bytes and feeds them into the stream.
+    #[inline]
+    pub fn push_tokens(&mut self, tokenizer: &BpeTokenizer, token_ids: &[u32]) -> String {
+        let bytes = tokenizer.decode_bytes(token_ids);
+        self.push(&bytes)
+    }
+
+    /// Flushes any trailing incomplete bytes at the end of generation (replacing with `U+FFFD`).
+    pub fn flush(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let s = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        s
+    }
+}
+
+#[inline]
+fn in_ranges(table: &[(u32, u32)], cp: u32) -> bool {
+    table
+        .binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                std::cmp::Ordering::Greater
+            } else if cp > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// `\p{L}`
+#[inline]
+fn is_letter(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_alphabetic()
+    } else {
+        in_ranges(LETTER_RANGES, c as u32)
+    }
+}
+
+/// `\p{N}`
+#[inline]
+fn is_number(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_digit()
+    } else {
+        in_ranges(NUMBER_RANGES, c as u32)
+    }
+}
+
+/// Splits text into pre-tokens with the Qwen2 / Llama 3 regex (see [`PreTokenizer`]),
+/// `max_digits` = the `K` of `\p{N}{1,K}`. Port of llama.cpp's
+/// `unicode_regex_split_custom_llama3`, which implements that regex without a regex engine.
+fn split_pretokens<'a>(s: &'a str, max_digits: usize) -> Vec<&'a str> {
+    let cps: Vec<(usize, char)> = s.char_indices().collect();
+    let n = cps.len();
+    let byte = |i: usize| if i < n { cps[i].0 } else { s.len() };
+    let at = |i: usize| if i < n { Some(cps[i].1) } else { None };
+    let letter = |i: usize| at(i).is_some_and(is_letter);
+    let number = |i: usize| at(i).is_some_and(is_number);
+    let space = |i: usize| at(i).is_some_and(char::is_whitespace);
+    let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
+
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut pos = 0usize;
+    let add = |end: usize, start: &mut usize, out: &mut Vec<&'a str>| {
+        if end > *start {
+            out.push(&s[byte(*start)..byte(end)]);
+        }
+        *start = end;
+    };
+
+    while pos < n {
+        let c = cps[pos].1;
+
+        // (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])
+        if c == '\'' && pos + 1 < n {
+            let c1 = lower(cps[pos + 1].1);
+            if matches!(c1, 's' | 't' | 'm' | 'd') {
+                pos += 2;
+                add(pos, &mut start, &mut out);
+                continue;
+            }
+            if pos + 2 < n {
+                let c2 = lower(cps[pos + 2].1);
+                if (c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l') {
+                    pos += 3;
+                    add(pos, &mut start, &mut out);
+                    continue;
+                }
+            }
+        }
+
+        // [^\r\n\p{L}\p{N}]?\p{L}+
+        if !(c == '\r' || c == '\n' || is_number(c)) && (is_letter(c) || letter(pos + 1)) {
+            pos += 1;
+            while letter(pos) {
+                pos += 1;
+            }
+            add(pos, &mut start, &mut out);
+            continue;
+        }
+
+        // \p{N}{1,K}
+        if is_number(c) {
+            let mut ini = pos;
+            while number(pos) {
+                pos += 1;
+                if pos - ini >= max_digits {
+                    add(pos, &mut start, &mut out);
+                    ini = pos;
+                }
+            }
+            add(pos, &mut start, &mut out);
+            continue;
+        }
+
+        // ' ?[^\s\p{L}\p{N}]+[\r\n]*'
+        let is_other = |i: usize| i < n && !space(i) && !letter(i) && !number(i);
+        let p = if c == ' ' { pos + 1 } else { pos };
+        if is_other(p) {
+            pos = p;
+            while is_other(pos) {
+                pos += 1;
+            }
+            while matches!(at(pos), Some('\r') | Some('\n')) {
+                pos += 1;
+            }
+            add(pos, &mut start, &mut out);
+            continue;
+        }
+
+        let mut n_ws = 0usize;
+        let mut last_end_r_or_n = 0usize;
+        while space(pos + n_ws) {
+            if matches!(at(pos + n_ws), Some('\r') | Some('\n')) {
+                last_end_r_or_n = pos + n_ws + 1;
+            }
+            n_ws += 1;
+        }
+        // \s*[\r\n]+
+        if last_end_r_or_n > 0 {
+            pos = last_end_r_or_n;
+            add(pos, &mut start, &mut out);
+            continue;
+        }
+        // \s+(?!\S)
+        if n_ws > 1 && pos + n_ws < n {
+            pos += n_ws - 1;
+            add(pos, &mut start, &mut out);
+            continue;
+        }
+        // \s+
+        if n_ws > 0 {
+            pos += n_ws;
+            add(pos, &mut start, &mut out);
+            continue;
+        }
+        // no match: single code point
+        pos += 1;
+        add(pos, &mut start, &mut out);
+    }
+    out
+}
+fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
+    let mut byte_to_char = ['\0'; 256];
+    let mut char_to_byte = HashMap::with_capacity(256);
+    let mut extra = 0u32;
+
+    for b in 0u16..=255 {
+        let direct = (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
+        let ch = if direct {
+            char::from_u32(b as u32).unwrap()
+        } else {
+            let c = char::from_u32(256 + extra).unwrap();
+            extra += 1;
+            c
+        };
+        byte_to_char[b as usize] = ch;
+        char_to_byte.insert(ch, b as u8);
+    }
+    (byte_to_char, char_to_byte)
+}

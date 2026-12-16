@@ -1,0 +1,3475 @@
+//! Pure-Rust transformer inference engine (`Qwen3Engine`) supporting Qwen2/2.5/3,
+//! DeepSeek-R1-Distill, Llama-3, and BitNet b1.58 (`I2_S`) GGUF models.
+//!
+//! Architecture overview:
+//! 1. Fused `[W_Q; W_K; W_V]` projection, optional QKV bias / QK-RMSNorm, NeoX/Norm RoPE, F16 KV-cache.
+//! 2. Multi-head GQA attention with AVX2+F16C and portable scalar fallback.
+//! 3. Dense 4x256 tiled matmuls (`Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`, `I2_S`).
+//! 4. Double-buffered `MiniChunkRing` streaming (`--ram-budget-mb`) backed by `.beestream`.
+//! 5. Dynamic-energy `FastLmHead` candidate filter + greedy n-gram speculative batch verification.
+
+use crate::fast_head::{FastLmHead, LmHeadStrategy};
+use crate::gguf::GgufFile;
+use crate::gpu::{GpuEngine, GpuLayersMode};
+use crate::memory::{ChunkDescriptor, MiniChunkRing};
+use crate::simd::{
+    attn_multi8_f16, axpy_f16_to_f32, dot_f32_f16, f32_slice_to_f16, gemv_raw_q4_bytes,
+    quantize_f32_to_q8_0, quantize_f32_to_q8k, relu2_mul_inplace_f32, rmsnorm, rmsnorm_inplace,
+    rope_neox_inplace, rope_norm_inplace, silu, silu_mul_inplace_f32, transpose_q8k_subblocks,
+    Q8KBlock, Q8_0SuperBlock, RowMatrixQ8, Tile4x256Q4, TiledMatrix,
+};
+use crate::threadpool::SubCorePool;
+use crate::tmac::{ActI8, ColumnMajorI2S, RowMatrixI2S};
+use std::cell::UnsafeCell;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+const BEESTREAM_MAGIC: &[u8; 8] = b"BEESTRM2";
+const BEESTREAM_VERSION: u32 = 2;
+const BEESTREAM_HEADER_BYTES: usize = 64;
+
+thread_local! {
+    /// Per-thread score scratch for batched prefill attention (`8 * seq_len` floats).
+    static ATTN_SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Per-thread reusable GEMM output scratch (eliminates concurrent heap malloc/free during prefill & verify!).
+    static BATCH_OUT_TMP: std::cell::RefCell<Vec<[f32; 4]>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Per-thread reusable head buffers for batched QKV (`b` heads of up to 256 floats).
+    static BATCH_HEAD_BUFS: std::cell::RefCell<Vec<[f32; 256]>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Per-thread reusable norm/quant scratch for parallel batch activation prep.
+    static BATCH_NORM_TMP: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    static BATCH_Q8K_TMP: std::cell::RefCell<Vec<Q8KBlock>> = const { std::cell::RefCell::new(Vec::new()) };
+    static BATCH_Q8_0_TMP: std::cell::RefCell<Vec<Q8_0SuperBlock>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EngineMode {
+    /// Dense layers with native Q6_K/Q8_0/Q4_0/Q4_1/Q4_K tiles and full-vocab LM head.
+    Exact,
+    /// Native tiles (no lossy Q6_K->Q4 requantization) + fast LM-head candidate search.
+    Turbo,
+    /// Opt-in lossy Q4 requantization of Q6_K/Q8_0 layers (+1.5% PPL on Llama-3.2 Q4_K_M).
+    TurboQ4,
+    /// Native tiles + greedy n-gram speculative batch verification.
+    ///
+    /// (The former `TurboQ3` / FFN-sparsity modes were removed: on Qwen3-0.6B they raised
+    /// perplexity by 39-133% for at most ~19% decode speed.)
+    Speculative,
+}
+
+impl ModelConfig {
+    /// Extracts and validates transformer dimensions and hyperparameters from GGUF metadata
+    /// without reading tensor payloads into memory.
+    pub fn from_gguf(gguf: &GgufFile, max_seq_len: usize) -> io::Result<Self> {
+        let arch = gguf
+            .metadata
+            .get("general.architecture")
+            .and_then(|v| v.as_str())
+            .unwrap_or("qwen3")
+            .to_string();
+
+        let get_meta = |suffix: &str| {
+            let key = format!("{arch}.{suffix}");
+            gguf.metadata.get(&key).or_else(|| {
+                if arch.starts_with("bitnet") {
+                    gguf
+                        .metadata
+                        .get(&format!("bitnet.{suffix}"))
+                        .or_else(|| {
+                            let k = format!("bitnet-b1.58.{suffix}");
+                            gguf.metadata.get(&k)
+                        })
+                        .or_else(|| gguf.metadata.get(&format!("llama.{suffix}")))
+                } else {
+                    None
+                }
+            })
+        };
+        let get_usize = |suffix: &str| -> io::Result<usize> {
+            get_meta(suffix)
+                .and_then(|v| v.as_usize())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Missing key {arch}.{suffix}"),
+                    )
+                })
+        };
+
+        let hidden_size = get_usize("embedding_length")?;
+        let intermediate_size = get_usize("feed_forward_length")?;
+        let num_layers = get_usize("block_count")?;
+        let num_heads = get_usize("attention.head_count")?;
+        if hidden_size == 0
+            || intermediate_size == 0
+            || num_layers == 0
+            || num_heads == 0
+            || hidden_size % 32 != 0
+            || intermediate_size % 32 != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Invalid model dimensions (d={hidden_size}, m={intermediate_size}, layers={num_layers}, heads={num_heads}; d and m must be positive multiples of 32)"
+                ),
+            ));
+        }
+        let num_kv_heads = get_meta("attention.head_count_kv")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(num_heads);
+        if num_kv_heads == 0 || num_heads % num_kv_heads != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid GQA head configuration: num_heads={num_heads}, num_kv_heads={num_kv_heads}"),
+            ));
+        }
+        let head_dim = get_meta("attention.key_length")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(hidden_size / num_heads);
+        if head_dim == 0 || head_dim > 256 || head_dim % 4 != 0 || (num_heads * head_dim) % 32 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported head_dim={head_dim} (must be multiple of 4 in 4..=256 with q_dim multiple of 32)"),
+            ));
+        }
+        if max_seq_len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_seq_len must be > 0",
+            ));
+        }
+
+        let rms_eps = get_meta("attention.layer_norm_rms_epsilon")
+            .and_then(|v| v.as_f32())
+            .unwrap_or(if arch.starts_with("bitnet") { 1e-5 } else { 1e-6 });
+        let rope_theta = get_meta("rope.freq_base")
+            .and_then(|v| v.as_f32())
+            .unwrap_or(if arch.starts_with("bitnet") { 500_000.0 } else { 1_000_000.0 });
+        let is_relu2 = arch.starts_with("bitnet");
+
+        let emb_info = gguf.tensors.get("token_embd.weight").ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "Missing token_embd.weight")
+        })?;
+        let vocab_size = emb_info.rows();
+        if vocab_size == 0 || emb_info.cols() != hidden_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "token_embd.weight shape mismatch: got [{} x {}], expected [vocab x {}]",
+                    vocab_size,
+                    emb_info.cols(),
+                    hidden_size
+                ),
+            ));
+        }
+
+        Ok(ModelConfig {
+            arch,
+            hidden_size,
+            intermediate_size,
+            num_layers,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            q_dim: num_heads * head_dim,
+            kv_dim: num_kv_heads * head_dim,
+            vocab_size,
+            rms_eps,
+            rope_theta,
+            max_seq_len,
+            is_relu2,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelConfig {
+    pub arch: String,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_layers: usize,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub q_dim: usize,
+    pub kv_dim: usize,
+    pub vocab_size: usize,
+    pub rms_eps: f32,
+    pub rope_theta: f32,
+    pub max_seq_len: usize,
+    pub is_relu2: bool,
+}
+
+#[inline(always)]
+fn relu2(x: f32) -> f32 {
+    let r = x.max(0.0);
+    r * r
+}
+
+struct LayerNorms {
+    attn_norm: Vec<f32>,
+    q_norm: Option<Vec<f32>>,
+    k_norm: Option<Vec<f32>>,
+    q_bias: Option<Vec<f32>>,
+    k_bias: Option<Vec<f32>>,
+    v_bias: Option<Vec<f32>>,
+    attn_sub_norm: Option<Vec<f32>>,
+    ffn_norm: Vec<f32>,
+    ffn_sub_norm: Option<Vec<f32>>,
+}
+
+struct InMemoryLayer {
+    norms: LayerNorms,
+    wq: TiledMatrix,
+    wk: TiledMatrix,
+    wv: TiledMatrix,
+    wqkv_merged: Option<TiledMatrix>,
+    wo: TiledMatrix,
+    w_gate: TiledMatrix,
+    w_up: TiledMatrix,
+    w_gate_up_interleaved: Option<TiledMatrix>,
+    w_down: TiledMatrix,
+    /// Exact `ReLU^2` zero-skipping tables for native BitNet `I2_S` FFN (`gate <= 0.0` skips `w_up` & `w_down`).
+    relu2_exact_ffn: Option<(RowMatrixI2S, ColumnMajorI2S)>,
+}
+
+impl InMemoryLayer {
+    #[inline]
+    fn has_any_q8_0_weights(&self) -> bool {
+        self.wqkv_merged.as_ref().is_some_and(TiledMatrix::uses_q8_0_act)
+            || self.wq.uses_q8_0_act()
+            || self.wk.uses_q8_0_act()
+            || self.wv.uses_q8_0_act()
+            || self.wo.uses_q8_0_act()
+            || self.w_gate_up_interleaved.as_ref().is_some_and(TiledMatrix::uses_q8_0_act)
+            || self.w_gate.uses_q8_0_act()
+            || self.w_up.uses_q8_0_act()
+            || self.w_down.uses_q8_0_act()
+    }
+
+    #[inline]
+    fn use_q8_0_qkv(&self) -> bool {
+        if let Some(ref m) = self.wqkv_merged {
+            m.uses_q8_0_act()
+        } else {
+            (self.wq.uses_q8_0_act() || self.wk.uses_q8_0_act() || self.wv.uses_q8_0_act())
+                && self.wq.supports_q8_0_act()
+                && self.wk.supports_q8_0_act()
+                && self.wv.supports_q8_0_act()
+        }
+    }
+
+    #[inline]
+    fn use_q8_0_wo(&self) -> bool {
+        self.wo.uses_q8_0_act()
+            || (self.has_any_q8_0_weights() && self.wo.supports_q8_0_act())
+    }
+
+    #[inline]
+    fn use_q8_0_gu(&self) -> bool {
+        if let Some(ref gu) = self.w_gate_up_interleaved {
+            gu.uses_q8_0_act()
+                || (self.has_any_q8_0_weights() && gu.supports_q8_0_act())
+        } else {
+            self.w_gate.uses_q8_0_act()
+                || self.w_up.uses_q8_0_act()
+                || (self.has_any_q8_0_weights()
+                    && self.w_gate.supports_q8_0_act()
+                    && self.w_up.supports_q8_0_act())
+        }
+    }
+
+    #[inline]
+    fn use_q8_0_down(&self) -> bool {
+        self.w_down.uses_q8_0_act()
+            || (self.has_any_q8_0_weights() && self.w_down.supports_q8_0_act())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StreamLayerOffsets {
+    off_wqkv: usize,
+    off_wo: usize,
+    off_wgate: usize,
+    off_wup: usize,
+    off_wdown: usize,
+}
+
+enum LayerBackend {
+    InMemory(Vec<InMemoryLayer>),
+    MiniChunkStream {
+        ring: Arc<MiniChunkRing>,
+        norms: Vec<LayerNorms>,
+        layout: StreamLayerOffsets,
+    },
+}
+
+pub struct RopeTables {
+    pub half_dim: usize,
+    pub is_norm_rope: bool,
+    pub cos: Vec<f32>,
+    pub sin: Vec<f32>,
+}
+
+impl RopeTables {
+    pub fn new(
+        head_dim: usize,
+        max_seq_len: usize,
+        theta: f32,
+        is_norm_rope: bool,
+        freq_factors: Option<&[f32]>,
+    ) -> Self {
+        let half_dim = head_dim / 2;
+        let mut cos = vec![0.0f32; max_seq_len * half_dim];
+        let mut sin = vec![0.0f32; max_seq_len * half_dim];
+        let mut inv_freq = vec![0.0f32; half_dim];
+        for i in 0..half_dim {
+            let factor = freq_factors.and_then(|f| f.get(i).copied()).unwrap_or(1.0);
+            inv_freq[i] = 1.0 / (theta.powf((2 * i) as f32 / (head_dim as f32)) * factor);
+        }
+        for pos in 0..max_seq_len {
+            let p = pos as f32;
+            let row = pos * half_dim;
+            for i in 0..half_dim {
+                let angle = p * inv_freq[i];
+                cos[row + i] = angle.cos();
+                sin[row + i] = angle.sin();
+            }
+        }
+        Self {
+            half_dim,
+            is_norm_rope,
+            cos,
+            sin,
+        }
+    }
+
+    #[inline]
+    pub fn slice(&self, pos: usize) -> (&[f32], &[f32]) {
+        let off = pos * self.half_dim;
+        (&self.cos[off..off + self.half_dim], &self.sin[off..off + self.half_dim])
+    }
+
+    #[inline]
+    pub fn apply_inplace(&self, head: &mut [f32], pos: usize) {
+        let (cos, sin) = self.slice(pos);
+        if self.is_norm_rope {
+            rope_norm_inplace(head, cos, sin);
+        } else {
+            rope_neox_inplace(head, cos, sin);
+        }
+    }
+}
+
+pub struct KvCache {
+    pub num_layers: usize,
+    pub max_seq_len: usize,
+    pub kv_dim: usize,
+    pub k: Vec<u16>,
+    pub v: Vec<u16>,
+}
+
+impl KvCache {
+    pub fn new(cfg: &ModelConfig) -> Self {
+        let total = cfg.num_layers * cfg.max_seq_len * cfg.kv_dim;
+        Self {
+            num_layers: cfg.num_layers,
+            max_seq_len: cfg.max_seq_len,
+            kv_dim: cfg.kv_dim,
+            k: vec![0u16; total],
+            v: vec![0u16; total],
+        }
+    }
+
+    #[inline]
+    pub fn layer_pos_offset(&self, layer: usize, pos: usize) -> usize {
+        (layer * self.max_seq_len + pos) * self.kv_dim
+    }
+}
+
+struct SyncSliceF32(UnsafeCell<Vec<f32>>);
+unsafe impl Sync for SyncSliceF32 {}
+impl SyncSliceF32 {
+    #[inline]
+    fn get(&self) -> *mut Vec<f32> {
+        self.0.get()
+    }
+    #[inline]
+    unsafe fn as_mut_ptr(&self) -> *mut f32 {
+        (*self.0.get()).as_mut_ptr()
+    }
+    #[inline]
+    unsafe fn as_slice(&self) -> &[f32] {
+        (*self.0.get()).as_slice()
+    }
+}
+
+struct SyncSliceQ8K(UnsafeCell<Vec<Q8KBlock>>);
+unsafe impl Sync for SyncSliceQ8K {}
+impl SyncSliceQ8K {
+    #[inline]
+    unsafe fn as_mut_ptr(&self) -> *mut Q8KBlock {
+        (*self.0.get()).as_mut_ptr()
+    }
+    #[inline]
+    unsafe fn as_slice(&self) -> &[Q8KBlock] {
+        (*self.0.get()).as_slice()
+    }
+}
+
+struct SyncSliceQ8_0(UnsafeCell<Vec<Q8_0SuperBlock>>);
+unsafe impl Sync for SyncSliceQ8_0 {}
+impl SyncSliceQ8_0 {
+    #[inline]
+    unsafe fn as_mut_ptr(&self) -> *mut Q8_0SuperBlock {
+        (*self.0.get()).as_mut_ptr()
+    }
+    #[inline]
+    unsafe fn as_slice(&self) -> &[Q8_0SuperBlock] {
+        (*self.0.get()).as_slice()
+    }
+}
+
+struct SyncSliceActI8(UnsafeCell<Vec<ActI8>>);
+unsafe impl Sync for SyncSliceActI8 {}
+impl SyncSliceActI8 {
+    #[inline]
+    unsafe fn as_mut_ptr(&self) -> *mut ActI8 {
+        (*self.0.get()).as_mut_ptr()
+    }
+    #[inline]
+    unsafe fn as_slice(&self) -> &[ActI8] {
+        (*self.0.get()).as_slice()
+    }
+}
+
+/// Persistent zero-allocation scratch buffers reused across all prefill chunks and speculative verify steps!
+struct BatchScratch {
+    cap: usize,
+    xs: SyncSliceF32,
+    acts_d_flat: SyncSliceQ8K,
+    acts_d_t_flat: SyncSliceQ8K,
+    acts_q_flat: SyncSliceQ8K,
+    acts_q_t_flat: SyncSliceQ8K,
+    acts_m_flat: SyncSliceQ8K,
+    acts_m_t_flat: SyncSliceQ8K,
+    acts_d_q8_0_flat: SyncSliceQ8_0,
+    acts_q_q8_0_flat: SyncSliceQ8_0,
+    acts_m_q8_0_flat: SyncSliceQ8_0,
+    acts_d_i8: SyncSliceActI8,
+    acts_q_i8: SyncSliceActI8,
+    q_batch: SyncSliceF32,
+    attn_batch: SyncSliceF32,
+    proj_batch: SyncSliceF32,
+    ffn_batch: SyncSliceF32,
+}
+
+impl BatchScratch {
+    fn empty() -> Self {
+        Self {
+            cap: 0,
+            xs: SyncSliceF32(UnsafeCell::new(Vec::new())),
+            acts_d_flat: SyncSliceQ8K(UnsafeCell::new(Vec::new())),
+            acts_d_t_flat: SyncSliceQ8K(UnsafeCell::new(Vec::new())),
+            acts_q_flat: SyncSliceQ8K(UnsafeCell::new(Vec::new())),
+            acts_q_t_flat: SyncSliceQ8K(UnsafeCell::new(Vec::new())),
+            acts_m_flat: SyncSliceQ8K(UnsafeCell::new(Vec::new())),
+            acts_m_t_flat: SyncSliceQ8K(UnsafeCell::new(Vec::new())),
+            acts_d_q8_0_flat: SyncSliceQ8_0(UnsafeCell::new(Vec::new())),
+            acts_q_q8_0_flat: SyncSliceQ8_0(UnsafeCell::new(Vec::new())),
+            acts_m_q8_0_flat: SyncSliceQ8_0(UnsafeCell::new(Vec::new())),
+            acts_d_i8: SyncSliceActI8(UnsafeCell::new(Vec::new())),
+            acts_q_i8: SyncSliceActI8(UnsafeCell::new(Vec::new())),
+            q_batch: SyncSliceF32(UnsafeCell::new(Vec::new())),
+            attn_batch: SyncSliceF32(UnsafeCell::new(Vec::new())),
+            proj_batch: SyncSliceF32(UnsafeCell::new(Vec::new())),
+            ffn_batch: SyncSliceF32(UnsafeCell::new(Vec::new())),
+        }
+    }
+
+    fn ensure_capacity(&mut self, cfg: &ModelConfig, b: usize, need_w158a8: bool, need_q8_0: bool) {
+        let d = cfg.hidden_size;
+        let bpr_d = (d + 255) / 256;
+        let bpr_q = (cfg.q_dim + 255) / 256;
+        let bpr_m = (cfg.intermediate_size + 255) / 256;
+
+        if self.cap >= b {
+            if need_w158a8 && self.acts_d_i8.0.get_mut().len() < b {
+                self.acts_d_i8
+                    .0
+                    .get_mut()
+                    .resize_with(b, || ActI8::new(cfg.hidden_size));
+                self.acts_q_i8
+                    .0
+                    .get_mut()
+                    .resize_with(b, || ActI8::new(cfg.q_dim));
+            }
+            if need_q8_0 && self.acts_d_q8_0_flat.0.get_mut().len() < bpr_d * b {
+                self.acts_d_q8_0_flat
+                    .0
+                    .get_mut()
+                    .resize(bpr_d * self.cap, Q8_0SuperBlock::default());
+                self.acts_q_q8_0_flat
+                    .0
+                    .get_mut()
+                    .resize(bpr_q * self.cap, Q8_0SuperBlock::default());
+                self.acts_m_q8_0_flat
+                    .0
+                    .get_mut()
+                    .resize(bpr_m * self.cap, Q8_0SuperBlock::default());
+            }
+            return;
+        }
+
+        self.xs.0.get_mut().resize(b * d, 0.0);
+        if need_w158a8 {
+            self.acts_d_i8
+                .0
+                .get_mut()
+                .resize_with(b, || ActI8::new(d));
+            self.acts_q_i8
+                .0
+                .get_mut()
+                .resize_with(b, || ActI8::new(cfg.q_dim));
+        } else {
+            self.acts_d_flat
+                .0
+                .get_mut()
+                .resize(bpr_d * b, Q8KBlock::default());
+            self.acts_d_t_flat
+                .0
+                .get_mut()
+                .resize(bpr_d * b, Q8KBlock::default());
+            self.acts_q_flat
+                .0
+                .get_mut()
+                .resize(bpr_q * b, Q8KBlock::default());
+            self.acts_q_t_flat
+                .0
+                .get_mut()
+                .resize(bpr_q * b, Q8KBlock::default());
+            self.acts_m_flat
+                .0
+                .get_mut()
+                .resize(bpr_m * b, Q8KBlock::default());
+            self.acts_m_t_flat
+                .0
+                .get_mut()
+                .resize(bpr_m * b, Q8KBlock::default());
+            if need_q8_0 {
+                self.acts_d_q8_0_flat
+                    .0
+                    .get_mut()
+                    .resize(bpr_d * b, Q8_0SuperBlock::default());
+                self.acts_q_q8_0_flat
+                    .0
+                    .get_mut()
+                    .resize(bpr_q * b, Q8_0SuperBlock::default());
+                self.acts_m_q8_0_flat
+                    .0
+                    .get_mut()
+                    .resize(bpr_m * b, Q8_0SuperBlock::default());
+            }
+        }
+        let d_stride = if !cfg.is_relu2 && d % 1024 == 0 { d + 16 } else { d };
+        let m_stride = if !cfg.is_relu2 && cfg.intermediate_size % 1024 == 0 {
+            cfg.intermediate_size + 16
+        } else {
+            cfg.intermediate_size
+        };
+        self.q_batch.0.get_mut().resize(b * cfg.q_dim, 0.0);
+        self.attn_batch.0.get_mut().resize(b * cfg.q_dim, 0.0);
+        self.proj_batch.0.get_mut().resize(b * d_stride, 0.0);
+        self.ffn_batch.0.get_mut().resize(b * m_stride, 0.0);
+        self.cap = b;
+    }
+}
+
+struct SyncKv<'a>(UnsafeCell<&'a mut KvCache>);
+unsafe impl<'a> Sync for SyncKv<'a> {}
+impl<'a> SyncKv<'a> {
+    #[inline]
+    fn get(&self) -> *mut &'a mut KvCache {
+        self.0.get()
+    }
+}
+
+pub struct DecodeScratch {
+    x: Vec<f32>,
+    x_norm: Vec<f32>,
+    act_d: Vec<Q8KBlock>,
+    act_q: Vec<Q8KBlock>,
+    act_m: Vec<Q8KBlock>,
+    act_d_q8_0: Vec<Q8_0SuperBlock>,
+    act_q_q8_0: Vec<Q8_0SuperBlock>,
+    act_m_q8_0: Vec<Q8_0SuperBlock>,
+    act_d_i8: ActI8,
+    act_q_i8: ActI8,
+    q: SyncSliceF32,
+    attn_out: SyncSliceF32,
+    proj_tmp: SyncSliceF32,
+    ffn_hidden: SyncSliceF32,
+    thread_partials: SyncSliceF32,
+    active_ffn_idx: Vec<usize>,
+    active_ffn_val: Vec<f32>,
+    batch: BatchScratch,
+}
+
+impl DecodeScratch {
+    pub fn new(cfg: &ModelConfig, n_threads: usize) -> Self {
+        let partials_len = if cfg.is_relu2 {
+            n_threads.max(1) * cfg.hidden_size
+        } else {
+            0
+        };
+        let bpr_d = (cfg.hidden_size + 255) / 256;
+        let bpr_q = (cfg.q_dim + 255) / 256;
+        let bpr_m = (cfg.intermediate_size + 255) / 256;
+        Self {
+            x: vec![0.0f32; cfg.hidden_size],
+            x_norm: vec![0.0f32; cfg.hidden_size],
+            act_d: vec![Q8KBlock::default(); bpr_d],
+            act_q: vec![Q8KBlock::default(); bpr_q],
+            act_m: vec![Q8KBlock::default(); bpr_m],
+            act_d_q8_0: vec![Q8_0SuperBlock::default(); bpr_d],
+            act_q_q8_0: vec![Q8_0SuperBlock::default(); bpr_q],
+            act_m_q8_0: vec![Q8_0SuperBlock::default(); bpr_m],
+            act_d_i8: ActI8::new(cfg.hidden_size),
+            act_q_i8: ActI8::new(cfg.q_dim),
+            q: SyncSliceF32(UnsafeCell::new(vec![0.0f32; cfg.q_dim])),
+            attn_out: SyncSliceF32(UnsafeCell::new(vec![0.0f32; cfg.q_dim])),
+            proj_tmp: SyncSliceF32(UnsafeCell::new(vec![0.0f32; cfg.hidden_size])),
+            ffn_hidden: SyncSliceF32(UnsafeCell::new(vec![0.0f32; cfg.intermediate_size])),
+            thread_partials: SyncSliceF32(UnsafeCell::new(vec![0.0f32; partials_len])),
+            active_ffn_idx: Vec::with_capacity(cfg.intermediate_size),
+            active_ffn_val: Vec::with_capacity(cfg.intermediate_size),
+            batch: BatchScratch::empty(),
+        }
+    }
+}
+
+pub struct Qwen3Engine {
+    pub cfg: ModelConfig,
+    pub token_embd_q8: RowMatrixQ8,
+    pub lm_head_q8: Option<RowMatrixQ8>,
+    pub output_norm: Vec<f32>,
+    pub fast_head: FastLmHead,
+    pub rope: RopeTables,
+    layers: LayerBackend,
+    gpu: Option<Mutex<GpuEngine>>,
+    pub gpu_layers: usize,
+    pub gpu_has_lm_head: bool,
+    pub gpu_vram_bytes: usize,
+    pub gpu_device_name: Option<String>,
+    pub resident_layer_bytes: usize,
+    pub streamed_layer_bytes_per_token: usize,
+}
+
+impl Qwen3Engine {
+    /// Loads the model in pure CPU mode (backwards-compatible default for tests/CPU callers).
+    pub fn load(
+        gguf: &GgufFile,
+        pool: &SubCorePool,
+        mode: EngineMode,
+        max_seq_len: usize,
+        ram_budget_mb: Option<usize>,
+    ) -> io::Result<Self> {
+        Self::load_with_gpu(
+            gguf,
+            pool,
+            mode,
+            max_seq_len,
+            ram_budget_mb,
+            GpuLayersMode::CpuOnly,
+            None,
+        )
+    }
+
+    /// Loads the model with universal automatic GPU + CPU Hybrid offload (`--gpu-layers auto|0|N`).
+    /// Works on any OpenCL GPU from 2 GB MX230 to 24 GB RTX 4090, never duplicating GPU layers in CPU RAM!
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_gpu(
+        gguf: &GgufFile,
+        pool: &SubCorePool,
+        mode: EngineMode,
+        max_seq_len: usize,
+        ram_budget_mb: Option<usize>,
+        gpu_mode: GpuLayersMode,
+        gpu_device: Option<usize>,
+    ) -> io::Result<Self> {
+        let cfg = ModelConfig::from_gguf(gguf, max_seq_len)?;
+        let emb_info = gguf.tensors.get("token_embd.weight").ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "Missing token_embd.weight")
+        })?;
+        let vocab_size = cfg.vocab_size;
+        let hidden_size = cfg.hidden_size;
+        let num_layers = cfg.num_layers;
+        let head_dim = cfg.head_dim;
+        let rope_theta = cfg.rope_theta;
+
+        let mut file = File::open(&gguf.path)?;
+        let emb_raw = gguf.read_tensor_bytes(&mut file, "token_embd.weight")?;
+        let token_embd_q8 =
+            RowMatrixQ8::from_gguf_raw(&emb_raw, emb_info.ggml_type, vocab_size, hidden_size);
+        drop(emb_raw);
+
+        let lm_head_q8 = if let Some(out_info) = gguf.tensors.get("output.weight") {
+            let out_raw = gguf.read_tensor_bytes(&mut file, "output.weight")?;
+            Some(RowMatrixQ8::from_gguf_raw(
+                &out_raw,
+                out_info.ggml_type,
+                vocab_size,
+                hidden_size,
+            ))
+        } else {
+            None
+        };
+
+        let output_norm = gguf.read_tensor_f32(&mut file, "output_norm.weight")?;
+        if output_norm.len() != hidden_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "output_norm.weight length {} != hidden_size {}",
+                    output_norm.len(),
+                    hidden_size
+                ),
+            ));
+        }
+        let rope_freqs = if gguf.tensors.contains_key("rope_freqs.weight") {
+            Some(gguf.read_tensor_f32(&mut file, "rope_freqs.weight")?)
+        } else {
+            None
+        };
+        let is_norm_rope = cfg.arch == "llama";
+        let rope = RopeTables::new(
+            head_dim,
+            max_seq_len,
+            rope_theta,
+            is_norm_rope,
+            rope_freqs.as_deref(),
+        );
+
+        let prefer_q4 = matches!(mode, EngineMode::TurboQ4);
+
+        // Initialize universal OpenCL GPU backend if requested & available
+        let mut gpu_opt = match GpuEngine::try_init(&cfg, &rope, gpu_mode, gpu_device, pool) {
+            Ok(g) => g,
+            Err(err) => {
+                eprintln!("[BeeBit GPU] Warning: GPU init failed ({err}), falling back to CPU.");
+                None
+            }
+        };
+        let max_gpu_layers = match gpu_mode {
+            GpuLayersMode::CpuOnly => 0,
+            GpuLayersMode::Auto | GpuLayersMode::All => num_layers,
+            GpuLayersMode::Exact(n) => n.min(num_layers),
+        };
+
+        // Dynamically estimate full Q4 layer footprint for any model size; switch to MiniChunkStream if budget < layer_mb + 64!
+        let params_per_layer = cfg.hidden_size * (cfg.q_dim + 2 * cfg.kv_dim)
+            + cfg.q_dim * cfg.hidden_size
+            + 3 * cfg.hidden_size * cfg.intermediate_size;
+        let est_layer_mb = (num_layers * params_per_layer * 9) / (16 * 1024 * 1024);
+        let use_streaming = gpu_opt.is_none() && ram_budget_mb.is_some_and(|mb| mb < est_layer_mb + 64);
+
+        if use_streaming {
+            let head_ref = lm_head_q8.as_ref().unwrap_or(&token_embd_q8);
+            let fast_head = FastLmHead::build(head_ref, pool);
+            Self::load_streaming_backend(
+                gguf,
+                &mut file,
+                cfg,
+                token_embd_q8,
+                lm_head_q8,
+                output_norm,
+                fast_head,
+                rope,
+            )
+        } else {
+            let mut layers = Vec::with_capacity(num_layers);
+            let mut resident_layer_bytes = 0usize;
+            let mut gpu_full = gpu_opt.is_none() || max_gpu_layers == 0;
+
+            for l in 0..num_layers {
+                let norms = read_layer_norms(gguf, &mut file, l, &cfg)?;
+
+                let mut wq = load_tiled(gguf, &mut file, &format!("blk.{l}.attn_q.weight"), prefer_q4)?;
+                let mut wk = load_tiled(gguf, &mut file, &format!("blk.{l}.attn_k.weight"), prefer_q4)?;
+                let mut wv = load_tiled(gguf, &mut file, &format!("blk.{l}.attn_v.weight"), prefer_q4)?;
+                let wo = load_tiled(gguf, &mut file, &format!("blk.{l}.attn_output.weight"), prefer_q4)?;
+                let gate_name = format!("blk.{l}.ffn_gate.weight");
+                let up_name = format!("blk.{l}.ffn_up.weight");
+                let down_name = format!("blk.{l}.ffn_down.weight");
+
+                let mut w_gate = load_tiled(gguf, &mut file, &gate_name, prefer_q4)?;
+
+                // Try GPU offload first: if it fits in VRAM, upload directly and keep 0 bytes in CPU RAM!
+                if !gpu_full && l < max_gpu_layers {
+                    if let Some(ref mut g) = gpu_opt {
+                        let w_up_gpu = load_tiled(gguf, &mut file, &up_name, prefer_q4)?;
+                        let w_down_gpu = load_tiled(gguf, &mut file, &down_name, prefer_q4)?;
+                        match g.try_push_layer(
+                            &norms.attn_norm,
+                            norms.q_norm.as_deref(),
+                            norms.k_norm.as_deref(),
+                            norms.q_bias.as_deref(),
+                            norms.k_bias.as_deref(),
+                            norms.v_bias.as_deref(),
+                            norms.attn_sub_norm.as_deref(),
+                            &norms.ffn_norm,
+                            norms.ffn_sub_norm.as_deref(),
+                            &wq,
+                            &wk,
+                            &wv,
+                            &wo,
+                            &w_gate,
+                            &w_up_gpu,
+                            &w_down_gpu,
+                        ) {
+                            Ok(true) => {
+                                // Layer `l` resides entirely in GPU VRAM; drop CPU copies immediately.
+                                continue;
+                            }
+                            Ok(false) => {
+                                gpu_full = true;
+                            }
+                            Err(err) => {
+                                eprintln!("[BeeBit GPU] Layer {l} upload stopped ({err}), remaining layers on CPU.");
+                                gpu_full = true;
+                            }
+                        }
+                    }
+                }
+
+                // For CPU-resident native BitNet `ReLU^2` I2_S layers, build ONLY the exact
+                // zero-skipping `RowMatrixI2S` (w_up) and `ColumnMajorI2S` (w_down) tables.
+                let is_bitnet_i2s_ffn = cfg.is_relu2
+                    && gguf
+                        .tensors
+                        .get(&up_name)
+                        .is_some_and(|t| t.ggml_type == crate::gguf::GgmlType::I2S)
+                    && gguf
+                        .tensors
+                        .get(&down_name)
+                        .is_some_and(|t| t.ggml_type == crate::gguf::GgmlType::I2S);
+
+                let (mut w_up, w_down, relu2_exact_ffn) = if is_bitnet_i2s_ffn {
+                    let up_info = gguf.tensors.get(&up_name).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, format!("Missing {up_name}"))
+                    })?;
+                    let dn_info = gguf.tensors.get(&down_name).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, format!("Missing {down_name}"))
+                    })?;
+                    let up_raw = gguf.read_tensor_bytes(&mut file, &up_name)?;
+                    let dn_raw = gguf.read_tensor_bytes(&mut file, &down_name)?;
+                    let up_rows = RowMatrixI2S::from_raw(&up_raw, up_info.rows(), up_info.cols());
+                    let dn_cols = ColumnMajorI2S::from_row_major_i2s_parallel(
+                        &dn_raw,
+                        dn_info.rows(),
+                        dn_info.cols(),
+                        pool,
+                    );
+                    (
+                        TiledMatrix::empty(),
+                        TiledMatrix::empty(),
+                        Some((up_rows, dn_cols)),
+                    )
+                } else {
+                    (
+                        load_tiled(gguf, &mut file, &up_name, prefer_q4)?,
+                        load_tiled(gguf, &mut file, &down_name, prefer_q4)?,
+                        None,
+                    )
+                };
+
+                let same_qkv_kind = wq.same_tile_kind(&wk) && wq.same_tile_kind(&wv);
+                let wqkv_merged = if same_qkv_kind {
+                    let q_take = std::mem::replace(&mut wq, TiledMatrix::empty());
+                    let k_take = std::mem::replace(&mut wk, TiledMatrix::empty());
+                    let v_take = std::mem::replace(&mut wv, TiledMatrix::empty());
+                    Some(TiledMatrix::concat_rows_q4(&[q_take, k_take, v_take]))
+                } else {
+                    None
+                };
+
+                let w_gate_up_interleaved = if w_gate.same_tile_kind(&w_up) {
+                    let merged = TiledMatrix::interleave_strips_same(&w_gate, &w_up, 8);
+                    w_gate = TiledMatrix::empty();
+                    w_up = TiledMatrix::empty();
+                    Some(merged)
+                } else {
+                    None
+                };
+
+                if let Some(ref m) = wqkv_merged {
+                    resident_layer_bytes += m.byte_len();
+                } else {
+                    resident_layer_bytes += wq.byte_len() + wk.byte_len() + wv.byte_len();
+                }
+                if let Some(ref gu) = w_gate_up_interleaved {
+                    resident_layer_bytes += gu.byte_len();
+                } else {
+                    resident_layer_bytes += w_gate.byte_len() + w_up.byte_len();
+                }
+                resident_layer_bytes += wo.byte_len() + w_down.byte_len();
+                if let Some((ref up_r, ref dn_c)) = relu2_exact_ffn {
+                    resident_layer_bytes += up_r.data.len() + dn_c.data.len();
+                }
+
+                layers.push(InMemoryLayer {
+                    norms,
+                    wq,
+                    wk,
+                    wv,
+                    wqkv_merged,
+                    wo,
+                    w_gate,
+                    w_up,
+                    w_gate_up_interleaved,
+                    w_down,
+                    relu2_exact_ffn,
+                });
+            }
+
+            // If ALL layers fit on GPU, also try uploading LM-Head to GPU (skips CPU FastLmHead build + saves ~100 MiB RAM!)
+            let mut gpu_layers = 0usize;
+            let mut gpu_has_lm_head = false;
+            let mut gpu_vram_bytes = 0usize;
+            let mut gpu_device_name = None;
+
+            if let Some(ref mut g) = gpu_opt {
+                gpu_layers = g.num_layers();
+                if gpu_layers == num_layers {
+                    let head_ref = lm_head_q8.as_ref().unwrap_or(&token_embd_q8);
+                    if let Ok(true) = g.try_upload_lm_head(head_ref, &output_norm) {
+                        gpu_has_lm_head = true;
+                    }
+                }
+                gpu_vram_bytes = g.vram_used_bytes;
+                gpu_device_name = Some(g.device.name.clone());
+            }
+            if gpu_layers == 0 {
+                gpu_opt = None;
+                gpu_device_name = None;
+                gpu_vram_bytes = 0;
+            }
+
+            let fast_head = if gpu_has_lm_head {
+                FastLmHead::empty()
+            } else {
+                let head_ref = lm_head_q8.as_ref().unwrap_or(&token_embd_q8);
+                FastLmHead::build(head_ref, pool)
+            };
+
+            Ok(Self {
+                cfg,
+                token_embd_q8,
+                lm_head_q8,
+                output_norm,
+                fast_head,
+                rope,
+                layers: LayerBackend::InMemory(layers),
+                gpu: gpu_opt.map(Mutex::new),
+                gpu_layers,
+                gpu_has_lm_head,
+                gpu_vram_bytes,
+                gpu_device_name,
+                resident_layer_bytes,
+                streamed_layer_bytes_per_token: 0,
+            })
+        }
+    }
+
+    fn load_streaming_backend(
+        gguf: &GgufFile,
+        file: &mut File,
+        cfg: ModelConfig,
+        token_embd_q8: RowMatrixQ8,
+        lm_head_q8: Option<RowMatrixQ8>,
+        output_norm: Vec<f32>,
+        fast_head: FastLmHead,
+        rope: RopeTables,
+    ) -> io::Result<Self> {
+        let pack_path = gguf.path.with_extension("beestream");
+        let mut norms = Vec::with_capacity(cfg.num_layers);
+        let mut descriptors = Vec::with_capacity(cfg.num_layers);
+
+        let tile_sz = std::mem::size_of::<Tile4x256Q4>();
+        let qkv_rows = cfg.q_dim + 2 * cfg.kv_dim;
+        let bpr_d = (cfg.hidden_size + 255) / 256;
+        let bpr_q = (cfg.q_dim + 255) / 256;
+        let bpr_m = (cfg.intermediate_size + 255) / 256;
+        let len_wqkv = (qkv_rows / 4) * bpr_d * tile_sz;
+        let len_wo = (cfg.hidden_size / 4) * bpr_q * tile_sz;
+        let len_wgate = (cfg.intermediate_size / 4) * bpr_d * tile_sz;
+        let len_wup = len_wgate;
+        let len_wdown = (cfg.hidden_size / 4) * bpr_m * tile_sz;
+
+        let off_wqkv = 0;
+        let off_wo = off_wqkv + len_wqkv;
+        let off_wgate = off_wo + len_wo;
+        let off_wup = off_wgate + len_wgate;
+        let off_wdown = off_wup + len_wup;
+        let total_bytes = (off_wdown + len_wdown + 63) & !63;
+
+        let layout = StreamLayerOffsets {
+            off_wqkv,
+            off_wo,
+            off_wgate,
+            off_wup,
+            off_wdown,
+        };
+
+        let expected_header = build_beestream_header(gguf, file, &cfg, total_bytes)?;
+        let expected_file_size = (BEESTREAM_HEADER_BYTES + cfg.num_layers * total_bytes) as u64;
+        let reuse_existing = verify_beestream_cache(&pack_path, expected_file_size, &expected_header);
+
+        let mut writer = if !reuse_existing {
+            let mut bw = BufWriter::with_capacity(
+                4 * 1024 * 1024,
+                OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&pack_path)?,
+            );
+            bw.write_all(&expected_header)?;
+            Some(bw)
+        } else {
+            None
+        };
+
+        for l in 0..cfg.num_layers {
+            norms.push(read_layer_norms(gguf, file, l, &cfg)?);
+            let file_offset = (BEESTREAM_HEADER_BYTES + l * total_bytes) as u64;
+            descriptors.push(ChunkDescriptor {
+                chunk_id: l,
+                file_offset,
+                byte_len: total_bytes,
+            });
+
+            if let Some(ref mut w) = writer {
+                let wq = load_tiled_q4_stream(gguf, file, &format!("blk.{l}.attn_q.weight"))?;
+                let wk = load_tiled_q4_stream(gguf, file, &format!("blk.{l}.attn_k.weight"))?;
+                let wv = load_tiled_q4_stream(gguf, file, &format!("blk.{l}.attn_v.weight"))?;
+                let wqkv = TiledMatrix::concat_rows_q4(&[wq, wk, wv]);
+                let wo = load_tiled_q4_stream(gguf, file, &format!("blk.{l}.attn_output.weight"))?;
+                let wgate = load_tiled_q4_stream(gguf, file, &format!("blk.{l}.ffn_gate.weight"))?;
+                let wup = load_tiled_q4_stream(gguf, file, &format!("blk.{l}.ffn_up.weight"))?;
+                let wdown = load_tiled_q4_stream(gguf, file, &format!("blk.{l}.ffn_down.weight"))?;
+
+                for mat in [&wqkv, &wo, &wgate, &wup, &wdown] {
+                    if let TiledMatrix::Q4 { data, .. } = mat {
+                        w.write_all(data.as_slice())?;
+                    }
+                }
+                let written = off_wdown + len_wdown;
+                if total_bytes > written {
+                    let pad = vec![0u8; total_bytes - written];
+                    w.write_all(&pad)?;
+                }
+            }
+        }
+        if let Some(mut w) = writer {
+            w.flush()?;
+        }
+
+        let ring = MiniChunkRing::new(&pack_path, descriptors)?;
+        let resident_layer_bytes = ring.ring_ram_bytes();
+        let streamed_layer_bytes_per_token = ring.total_streamed_bytes_per_pass;
+
+        Ok(Self {
+            cfg,
+            token_embd_q8,
+            lm_head_q8,
+            output_norm,
+            fast_head,
+            rope,
+            layers: LayerBackend::MiniChunkStream {
+                ring,
+                norms,
+                layout,
+            },
+            gpu: None,
+            gpu_layers: 0,
+            gpu_has_lm_head: false,
+            gpu_vram_bytes: 0,
+            gpu_device_name: None,
+            resident_layer_bytes,
+            streamed_layer_bytes_per_token,
+        })
+    }
+
+    /// Returns `true` when all transformer layers and the LM head run on the GPU
+    /// (so CPU worker threads do not need spin-wait burst mode during generation).
+    #[inline]
+    pub fn is_full_gpu(&self) -> bool {
+        self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head
+    }
+
+    /// Uploads Radix-restored KV prefix `[0..matched_tokens]` to GPU VRAM (no-op on pure CPU).
+    pub fn sync_kv_prefix_to_gpu(&self, kv: &KvCache, matched_tokens: usize) {
+        if let Some(ref g) = self.gpu {
+            g.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .upload_kv_prefix(kv, matched_tokens);
+        }
+    }
+
+    /// Downloads newly computed GPU KV blocks `[start_pos..end_pos]` into `kv` for SSD `.beekv` persistence.
+    pub fn sync_kv_range_from_gpu(&self, kv: &mut KvCache, start_pos: usize, end_pos: usize) {
+        if let Some(ref g) = self.gpu {
+            g.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .download_kv_range(kv, start_pos, end_pos);
+        }
+    }
+
+    pub fn new_kv_cache(&self) -> KvCache {
+        KvCache::new(&self.cfg)
+    }
+
+    pub fn new_scratch(&self, pool: &SubCorePool) -> DecodeScratch {
+        DecodeScratch::new(&self.cfg, pool.num_threads())
+    }
+
+    /// Executes a single-token forward pass at sequence position `pos` and returns `(argmax_token, max_logit)`.
+    pub fn forward_token_greedy(
+        &self,
+        token_id: u32,
+        pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+        mode: EngineMode,
+        head_strategy: LmHeadStrategy,
+    ) -> (u32, f32) {
+        if pos >= self.cfg.max_seq_len {
+            return (0, 0.0);
+        }
+        // Full-GPU zero-PCIe fast path!
+        if self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head {
+            if let Some(ref g_mtx) = self.gpu {
+                let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                if self.lm_head_q8.is_none() {
+                    return g.forward_tied_gpu_argmax(&[token_id], pos, 0);
+                } else {
+                    self.token_embd_q8
+                        .dequantize_row(token_id as usize, &mut scratch.x);
+                    g.forward_layers_batch(&mut scratch.x, 1, pos, false);
+                    return g.gpu_argmax_at(0);
+                }
+            }
+        }
+
+        self.forward_hidden(token_id, pos, kv, scratch, pool, mode);
+
+        rmsnorm(
+            &scratch.x,
+            &self.output_norm,
+            self.cfg.rms_eps,
+            &mut scratch.x_norm,
+        );
+        quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
+
+        let head_q8 = self.lm_head_q8.as_ref().unwrap_or(&self.token_embd_q8);
+        self.fast_head.greedy_argmax(
+            &scratch.x_norm,
+            &scratch.act_d,
+            head_q8,
+            pool,
+            head_strategy,
+        )
+    }
+
+    /// Runs one token through all layers and writes the FULL-vocabulary logits into `logits`.
+    /// Used for perplexity evaluation and non-greedy sampling (`temperature > 0` / `repeat_penalty`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_token_logits(
+        &self,
+        token_id: u32,
+        pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+        mode: EngineMode,
+        logits: &mut Vec<f32>,
+    ) {
+        if pos >= self.cfg.max_seq_len {
+            logits.clear();
+            logits.resize(self.cfg.vocab_size, 0.0);
+            return;
+        }
+        self.forward_hidden(token_id, pos, kv, scratch, pool, mode);
+        self.compute_logits_from_hidden(scratch, pool, logits);
+    }
+
+    fn compute_logits_from_hidden(
+        &self,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+        logits: &mut Vec<f32>,
+    ) {
+        rmsnorm(&scratch.x, &self.output_norm, self.cfg.rms_eps, &mut scratch.x_norm);
+        quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
+
+        let head_q8 = self.lm_head_q8.as_ref().unwrap_or(&self.token_embd_q8);
+        let vocab = self.cfg.vocab_size;
+        logits.resize(vocab, 0.0);
+        let out = SyncSliceF32(UnsafeCell::new(std::mem::take(logits)));
+        let act = &scratch.act_d;
+        let chunk = 1024usize;
+        pool.parallel_for((vocab + chunk - 1) / chunk, |_tid, t| {
+            let s = t * chunk;
+            let e = (s + chunk).min(vocab);
+            let o = unsafe { &mut *out.get() };
+            for v in s..e {
+                o[v] = head_q8.dot_row_q8k(v, act);
+            }
+        });
+        *logits = out.0.into_inner();
+    }
+
+    /// Prefills `tokens` starting at `start_pos` and writes full-vocabulary logits for the final token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_tokens_logits(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+        mode: EngineMode,
+        logits: &mut Vec<f32>,
+    ) {
+        if tokens.is_empty() || start_pos >= self.cfg.max_seq_len {
+            logits.clear();
+            logits.resize(self.cfg.vocab_size, 0.0);
+            return;
+        }
+        let tokens = &tokens[..tokens.len().min(self.cfg.max_seq_len - start_pos)];
+        if tokens.len() > 1 {
+            self.prefill_hidden_only(&tokens[..tokens.len() - 1], start_pos, kv, scratch, pool, mode);
+        }
+        let last_idx = tokens.len() - 1;
+        self.forward_token_logits(tokens[last_idx], start_pos + last_idx, kv, scratch, pool, mode, logits);
+    }
+
+    /// Prefills `tokens` and selects the next token via `sampler`.
+    /// When `sampler.params.is_greedy()` is true, takes the exact zero-overhead greedy fast path.
+    /// When `head_strategy` is `LmHeadStrategy::SubspaceTopK` and `sampler.params.can_use_subspace_topk()`,
+    /// uses `FastLmHead::top_candidates_exact` to accelerate `top_k` sampling on CPU as well.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_tokens_sampled(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+        mode: EngineMode,
+        head_strategy: LmHeadStrategy,
+        sampler: &mut crate::sampler::Sampler,
+        history: &[u32],
+        logits_buf: &mut Vec<f32>,
+    ) -> (u32, f32) {
+        if sampler.params.is_greedy() {
+            return self.prefill_tokens_greedy(tokens, start_pos, kv, scratch, pool, mode, head_strategy);
+        }
+        if let LmHeadStrategy::SubspaceTopK(k_verify) = head_strategy {
+            if !self.is_full_gpu()
+                && self.fast_head.vocab_size > 0
+                && sampler.params.can_use_subspace_topk()
+                && !tokens.is_empty()
+                && start_pos < self.cfg.max_seq_len
+            {
+                let clipped = &tokens[..tokens.len().min(self.cfg.max_seq_len - start_pos)];
+                self.prefill_hidden_only(clipped, start_pos, kv, scratch, pool, mode);
+                return self.sample_from_hidden_subspace(scratch, pool, k_verify, sampler, history);
+            }
+        }
+        self.prefill_tokens_logits(tokens, start_pos, kv, scratch, pool, mode, logits_buf);
+        sampler.sample(logits_buf, history)
+    }
+
+    /// Runs one decode token and selects the next token via `sampler`.
+    /// When `sampler.params.is_greedy()` is true, takes the exact zero-overhead greedy fast path.
+    /// When `head_strategy` is `LmHeadStrategy::SubspaceTopK` and `sampler.params.can_use_subspace_topk()`,
+    /// uses `FastLmHead::top_candidates_exact` to accelerate `top_k` sampling on CPU as well.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_token_sampled(
+        &self,
+        token_id: u32,
+        pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+        mode: EngineMode,
+        head_strategy: LmHeadStrategy,
+        sampler: &mut crate::sampler::Sampler,
+        history: &[u32],
+        logits_buf: &mut Vec<f32>,
+    ) -> (u32, f32) {
+        if sampler.params.is_greedy() {
+            return self.forward_token_greedy(token_id, pos, kv, scratch, pool, mode, head_strategy);
+        }
+        if let LmHeadStrategy::SubspaceTopK(k_verify) = head_strategy {
+            if !self.is_full_gpu()
+                && self.fast_head.vocab_size > 0
+                && sampler.params.can_use_subspace_topk()
+                && pos < self.cfg.max_seq_len
+            {
+                self.forward_hidden(token_id, pos, kv, scratch, pool, mode);
+                return self.sample_from_hidden_subspace(scratch, pool, k_verify, sampler, history);
+            }
+        }
+        self.forward_token_logits(token_id, pos, kv, scratch, pool, mode, logits_buf);
+        sampler.sample(logits_buf, history)
+    }
+
+    fn sample_from_hidden_subspace(
+        &self,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+        k_verify: usize,
+        sampler: &mut crate::sampler::Sampler,
+        history: &[u32],
+    ) -> (u32, f32) {
+        rmsnorm(
+            &scratch.x,
+            &self.output_norm,
+            self.cfg.rms_eps,
+            &mut scratch.x_norm,
+        );
+        quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
+        let head_q8 = self.lm_head_q8.as_ref().unwrap_or(&self.token_embd_q8);
+        let margin = sampler.params.top_k.max(1) + sampler.params.repeat_last_n.min(256) + 256;
+        let n_verify = k_verify.max(margin).min(self.cfg.vocab_size);
+        let mut cands = self.fast_head.top_candidates_exact(
+            &scratch.x_norm,
+            &scratch.act_d,
+            head_q8,
+            pool,
+            n_verify,
+        );
+        sampler.sample_sparse(&mut cands, history)
+    }
+
+    /// Populates KV-cache for `tokens` starting at `start_pos` WITHOUT running the LM-head.
+    /// Used by `DraftModelRunner` to synchronize draft KV-cache with zero wasted vocab compute!
+    pub fn prefill_hidden_only(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+        mode: EngineMode,
+    ) {
+        if tokens.is_empty() || start_pos >= self.cfg.max_seq_len {
+            return;
+        }
+        let tokens = &tokens[..tokens.len().min(self.cfg.max_seq_len - start_pos)];
+        if self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head && self.lm_head_q8.is_none() {
+            if let Some(ref g_mtx) = self.gpu {
+                let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                let batch_cap = 64usize;
+                let mut offset = 0usize;
+                while offset < tokens.len() {
+                    let b = (tokens.len() - offset).min(batch_cap);
+                    g.forward_tied_gpu_hidden_only(&tokens[offset..offset + b], start_pos + offset);
+                    offset += b;
+                }
+                return;
+            }
+        }
+        if let LayerBackend::InMemory(ref layers) = self.layers {
+            if tokens.len() >= 2 {
+                let batch_cap = if self.gpu_layers > 0 { 64usize } else { 128usize };
+                let mut offset = 0usize;
+                while offset < tokens.len() {
+                    let b = (tokens.len() - offset).min(batch_cap);
+                    self.forward_hidden_batch_inmem(
+                        layers,
+                        &tokens[offset..offset + b],
+                        start_pos + offset,
+                        kv,
+                        scratch,
+                        pool,
+                    );
+                    offset += b;
+                }
+                return;
+            }
+        }
+        for (i, &tok) in tokens.iter().enumerate() {
+            self.forward_hidden(tok, start_pos + i, kv, scratch, pool, mode);
+        }
+    }
+
+    /// Executes prompt prefill over `tokens[0..n]` starting at `start_pos`, returning greedy next token.
+    /// Processes the prompt tokens through layers and evaluates `LM-Head` ONLY on the final prompt token!
+    pub fn prefill_tokens_greedy(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+        mode: EngineMode,
+        head_strategy: LmHeadStrategy,
+    ) -> (u32, f32) {
+        if tokens.is_empty() || start_pos >= self.cfg.max_seq_len {
+            return (0, 0.0);
+        }
+        let tokens = &tokens[..tokens.len().min(self.cfg.max_seq_len - start_pos)];
+
+        // Full-GPU zero-PCIe batched prefill path!
+        if self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head {
+            if let Some(ref g_mtx) = self.gpu {
+                let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                let batch_cap = 64usize;
+                let mut offset = 0usize;
+                if self.lm_head_q8.is_none() {
+                    while offset + batch_cap < tokens.len() {
+                        g.forward_tied_gpu_hidden_only(
+                            &tokens[offset..offset + batch_cap],
+                            start_pos + offset,
+                        );
+                        offset += batch_cap;
+                    }
+                    let rem = &tokens[offset..];
+                    return g.forward_tied_gpu_argmax(rem, start_pos + offset, rem.len() - 1);
+                } else {
+                    let d = self.cfg.hidden_size;
+                    scratch.batch.ensure_capacity(&self.cfg, batch_cap.min(tokens.len()), false, false);
+                    while offset < tokens.len() {
+                        let b = (tokens.len() - offset).min(batch_cap);
+                        let xs_mut = unsafe {
+                            std::slice::from_raw_parts_mut(scratch.batch.xs.as_mut_ptr(), b * d)
+                        };
+                        for (bi, &tok) in tokens[offset..offset + b].iter().enumerate() {
+                            self.token_embd_q8
+                                .dequantize_row(tok as usize, &mut xs_mut[bi * d..(bi + 1) * d]);
+                        }
+                        g.forward_layers_batch(xs_mut, b, start_pos + offset, false);
+                        if offset + b == tokens.len() {
+                            return g.gpu_argmax_at(b - 1);
+                        }
+                        offset += b;
+                    }
+                }
+            }
+        }
+
+        pool.enter_burst();
+
+        // For in-memory layers (pure CPU or GPU+CPU hybrid) and multiple tokens, run micro-batched sweeps!
+        if let LayerBackend::InMemory(ref layers) = self.layers {
+            if tokens.len() >= 2 {
+                let batch_cap = if self.gpu_layers > 0 { 64usize } else { 128usize };
+                let mut offset = 0usize;
+                while offset < tokens.len() {
+                    let b = (tokens.len() - offset).min(batch_cap);
+                    self.forward_hidden_batch_inmem(
+                        layers,
+                        &tokens[offset..offset + b],
+                        start_pos + offset,
+                        kv,
+                        scratch,
+                        pool,
+                    );
+                    offset += b;
+                }
+                rmsnorm(
+                    &scratch.x,
+                    &self.output_norm,
+                    self.cfg.rms_eps,
+                    &mut scratch.x_norm,
+                );
+                quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
+                let head_q8 = self.lm_head_q8.as_ref().unwrap_or(&self.token_embd_q8);
+                return self.fast_head.greedy_argmax(
+                    &scratch.x_norm,
+                    &scratch.act_d,
+                    head_q8,
+                    pool,
+                    head_strategy,
+                );
+            }
+        }
+
+        for (i, &tok) in tokens.iter().enumerate() {
+            self.forward_hidden(tok, start_pos + i, kv, scratch, pool, mode);
+        }
+        rmsnorm(
+            &scratch.x,
+            &self.output_norm,
+            self.cfg.rms_eps,
+            &mut scratch.x_norm,
+        );
+        quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
+        let head_q8 = self.lm_head_q8.as_ref().unwrap_or(&self.token_embd_q8);
+        self.fast_head.greedy_argmax(
+            &scratch.x_norm,
+            &scratch.act_d,
+            head_q8,
+            pool,
+            head_strategy,
+        )
+    }
+
+    /// Greedy-exact speculative verification step:
+    /// Feeds `[cur_token, draft_0, ..., draft_{k-1}]` in one weight sweep (`forward_hidden_batch_inmem`),
+    /// verifies greedy predictions at each position, and returns accepted tokens plus one bonus token.
+    pub fn speculative_verify_greedy(
+        &self,
+        cur_token: u32,
+        drafts: &[u32],
+        pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+        head_strategy: LmHeadStrategy,
+    ) -> Vec<u32> {
+        let LayerBackend::InMemory(ref layers) = self.layers else {
+            let (next, _) =
+                self.forward_token_greedy(cur_token, pos, kv, scratch, pool, EngineMode::Exact, head_strategy);
+            return vec![next];
+        };
+        if drafts.is_empty() {
+            let (next, _) = self.forward_token_greedy(
+                cur_token,
+                pos,
+                kv,
+                scratch,
+                pool,
+                EngineMode::Turbo,
+                head_strategy,
+            );
+            return vec![next];
+        }
+
+        let mut seq_stack = [0u32; 32];
+        let mut seq_vec;
+        let seq: &[u32] = if 1 + drafts.len() <= seq_stack.len() {
+            seq_stack[0] = cur_token;
+            seq_stack[1..1 + drafts.len()].copy_from_slice(drafts);
+            &seq_stack[..1 + drafts.len()]
+        } else {
+            seq_vec = Vec::with_capacity(1 + drafts.len());
+            seq_vec.push(cur_token);
+            seq_vec.extend_from_slice(drafts);
+            &seq_vec
+        };
+
+        // Full-GPU batched speculative verification (all `K+1` tokens in ONE GPU gemm4 sweep!)
+        if self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head {
+            if let Some(ref g_mtx) = self.gpu {
+                let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                if self.lm_head_q8.is_none() {
+                    return g.forward_tied_gpu_verify_batch(seq, pos, drafts);
+                } else {
+                    let b = seq.len();
+                    let d = self.cfg.hidden_size;
+                    scratch.batch.ensure_capacity(&self.cfg, b, false, false);
+                    let xs_mut = unsafe {
+                        std::slice::from_raw_parts_mut(scratch.batch.xs.as_mut_ptr(), b * d)
+                    };
+                    for (bi, &tok) in seq.iter().enumerate() {
+                        self.token_embd_q8
+                            .dequantize_row(tok as usize, &mut xs_mut[bi * d..(bi + 1) * d]);
+                    }
+                    g.forward_layers_batch(xs_mut, b, pos, false);
+                    let mut accepted = Vec::with_capacity(b);
+                    for idx in 0..b {
+                        let (pred, _) = g.gpu_argmax_at(idx);
+                        accepted.push(pred);
+                        if idx < drafts.len() && pred != drafts[idx] {
+                            break;
+                        }
+                    }
+                    return accepted;
+                }
+            }
+        }
+
+        self.forward_hidden_batch_into_scratch(layers, seq, pos, kv, scratch, pool, true);
+        let head_q8 = self.lm_head_q8.as_ref().unwrap_or(&self.token_embd_q8);
+        let d = self.cfg.hidden_size;
+
+        let mut accepted = Vec::with_capacity(seq.len());
+        for idx in 0..seq.len() {
+            let h_raw = unsafe { &scratch.batch.xs.as_slice()[idx * d..(idx + 1) * d] };
+            rmsnorm(h_raw, &self.output_norm, self.cfg.rms_eps, &mut scratch.x_norm);
+            quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
+            let (pred, _) = self.fast_head.greedy_argmax(
+                &scratch.x_norm,
+                &scratch.act_d,
+                head_q8,
+                pool,
+                head_strategy,
+            );
+            accepted.push(pred);
+            if idx < drafts.len() && pred != drafts[idx] {
+                break;
+            }
+        }
+        accepted
+    }
+
+    pub fn forward_hidden(
+        &self,
+        token_id: u32,
+        pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+        _mode: EngineMode,
+    ) {
+        if pos >= self.cfg.max_seq_len {
+            return;
+        }
+        // `_mode` is kept for API stability: the weight format is fixed at load time and every
+        // remaining mode runs the same dense per-token path.
+        self.token_embd_q8
+            .dequantize_row(token_id as usize, &mut scratch.x);
+
+        // GPU layers `0..self.gpu_layers` (followed seamlessly by CPU layers `self.gpu_layers..num_layers`!)
+        if let Some(ref g_mtx) = self.gpu {
+            g_mtx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .forward_layers_batch(&mut scratch.x, 1, pos, true);
+        }
+
+        match &self.layers {
+            LayerBackend::InMemory(layers) => {
+                for (l_local, layer) in layers.iter().enumerate() {
+                    self.run_layer_inmem(self.gpu_layers + l_local, layer, pos, kv, scratch, pool);
+                }
+            }
+            LayerBackend::MiniChunkStream {
+                ring,
+                norms,
+                layout,
+            } => {
+                for l in 0..self.cfg.num_layers {
+                    if let Err(err) = ring.with_chunk(l, |chunk_bytes| {
+                        self.run_layer_streamed(
+                            l,
+                            &norms[l],
+                            chunk_bytes,
+                            *layout,
+                            pos,
+                            kv,
+                            scratch,
+                            pool,
+                        );
+                    }) {
+                        eprintln!("[BeeBit] MiniChunkRing I/O error on layer {l}: {err}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_layer_inmem(
+        &self,
+        layer_idx: usize,
+        layer: &InMemoryLayer,
+        pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+    ) {
+        let cfg = &self.cfg;
+        let hd = cfg.head_dim;
+        let groups_per_head = hd / 4;
+
+        // 1. Attention RMSNorm + Activation Quantize (W1.58A8 per-vector for BitNet, Q8K for Qwen/Llama)
+        rmsnorm(
+            &scratch.x,
+            &layer.norms.attn_norm,
+            cfg.rms_eps,
+            &mut scratch.x_norm,
+        );
+        let use_w158a8 = cfg.is_relu2 && matches!(layer.wq, TiledMatrix::I2S { .. });
+        let use_q8_0_qkv = !use_w158a8 && layer.use_q8_0_qkv();
+        if use_w158a8 {
+            scratch.act_d_i8.quantize_from_f32(&scratch.x_norm);
+        } else if use_q8_0_qkv {
+            quantize_f32_to_q8_0(&scratch.x_norm, &mut scratch.act_d_q8_0);
+        } else {
+            quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
+        }
+
+        // 2. SINGLE-BARRIER CONTIGUOUS QKV + QK-RMSNorm + RoPE + F16 KV-Cache Write!
+        let gqa_mul = cfg.num_heads / cfg.num_kv_heads;
+        let inv_sqrt_hd = 1.0 / (hd as f32).sqrt();
+        let seq_len = pos + 1;
+        let layer_kv_base = layer_idx * cfg.max_seq_len * cfg.kv_dim;
+        let kv_base_off = layer_kv_base + pos * cfg.kv_dim;
+        let act_d = &scratch.act_d;
+        let act_d_q8_0 = &scratch.act_d_q8_0;
+        let act_d_i8 = &scratch.act_d_i8;
+        let attn_out_sync = &scratch.attn_out;
+        let kv_sync = SyncKv(UnsafeCell::new(kv));
+
+        let total_head_tasks = cfg.num_heads + 2 * cfg.num_kv_heads;
+        let q_sync = &scratch.q;
+
+        pool.parallel_for(total_head_tasks, |_tid, h_task| {
+            let mut head_buf = [0.0f32; 256];
+            if let Some(ref wqkv) = layer.wqkv_merged {
+                let rg_base = h_task * groups_per_head;
+                for g in 0..groups_per_head {
+                    let v4 = if use_q8_0_qkv {
+                        wqkv.gemv_row_group_q8_0(rg_base + g, act_d_q8_0)
+                    } else {
+                        wqkv.gemv_row_group(rg_base + g, act_d)
+                    };
+                    head_buf[g * 4..g * 4 + 4].copy_from_slice(&v4);
+                }
+            } else if h_task < cfg.num_heads {
+                let rg_base = h_task * groups_per_head;
+                for g in 0..groups_per_head {
+                    let v4 = if use_w158a8 {
+                        layer.wq.gemv_row_group_w158a8(rg_base + g, act_d_i8)
+                    } else if use_q8_0_qkv {
+                        layer.wq.gemv_row_group_q8_0(rg_base + g, act_d_q8_0)
+                    } else {
+                        layer.wq.gemv_row_group(rg_base + g, act_d)
+                    };
+                    head_buf[g * 4..g * 4 + 4].copy_from_slice(&v4);
+                }
+            } else if h_task < cfg.num_heads + cfg.num_kv_heads {
+                let hk = h_task - cfg.num_heads;
+                let rg_base = hk * groups_per_head;
+                for g in 0..groups_per_head {
+                    let v4 = if use_w158a8 {
+                        layer.wk.gemv_row_group_w158a8(rg_base + g, act_d_i8)
+                    } else if use_q8_0_qkv {
+                        layer.wk.gemv_row_group_q8_0(rg_base + g, act_d_q8_0)
+                    } else {
+                        layer.wk.gemv_row_group(rg_base + g, act_d)
+                    };
+                    head_buf[g * 4..g * 4 + 4].copy_from_slice(&v4);
+                }
+            } else {
+                let hv = h_task - cfg.num_heads - cfg.num_kv_heads;
+                let rg_base = hv * groups_per_head;
+                for g in 0..groups_per_head {
+                    let v4 = if use_w158a8 {
+                        layer.wv.gemv_row_group_w158a8(rg_base + g, act_d_i8)
+                    } else if use_q8_0_qkv {
+                        layer.wv.gemv_row_group_q8_0(rg_base + g, act_d_q8_0)
+                    } else {
+                        layer.wv.gemv_row_group(rg_base + g, act_d)
+                    };
+                    head_buf[g * 4..g * 4 + 4].copy_from_slice(&v4);
+                }
+            }
+
+            if h_task < cfg.num_heads {
+                if let Some(ref qb) = layer.norms.q_bias {
+                    let b_slice = &qb[h_task * hd..(h_task + 1) * hd];
+                    for j in 0..hd {
+                        head_buf[j] += b_slice[j];
+                    }
+                }
+                if let Some(ref qn) = layer.norms.q_norm {
+                    rmsnorm_inplace(&mut head_buf[..hd], qn, cfg.rms_eps);
+                }
+                self.rope.apply_inplace(&mut head_buf[..hd], pos);
+                unsafe {
+                    let q_dst = &mut (&mut *q_sync.get())[h_task * hd..(h_task + 1) * hd];
+                    q_dst.copy_from_slice(&head_buf[..hd]);
+                }
+            } else if h_task < cfg.num_heads + cfg.num_kv_heads {
+                let hk = h_task - cfg.num_heads;
+                if let Some(ref kb) = layer.norms.k_bias {
+                    let b_slice = &kb[hk * hd..(hk + 1) * hd];
+                    for j in 0..hd {
+                        head_buf[j] += b_slice[j];
+                    }
+                }
+                if let Some(ref kn) = layer.norms.k_norm {
+                    rmsnorm_inplace(&mut head_buf[..hd], kn, cfg.rms_eps);
+                }
+                self.rope.apply_inplace(&mut head_buf[..hd], pos);
+                unsafe {
+                    let kv_mut = &mut **kv_sync.get();
+                    let off = kv_base_off + hk * hd;
+                    f32_slice_to_f16(&head_buf[..hd], &mut kv_mut.k[off..off + hd]);
+                }
+            } else {
+                let hv = h_task - cfg.num_heads - cfg.num_kv_heads;
+                if let Some(ref vb) = layer.norms.v_bias {
+                    let b_slice = &vb[hv * hd..(hv + 1) * hd];
+                    for j in 0..hd {
+                        head_buf[j] += b_slice[j];
+                    }
+                }
+                unsafe {
+                    let kv_mut = &mut **kv_sync.get();
+                    let off = kv_base_off + hv * hd;
+                    f32_slice_to_f16(&head_buf[..hd], &mut kv_mut.v[off..off + hd]);
+                }
+            }
+        });
+
+        let kv_ref: &KvCache = unsafe { *kv_sync.get() };
+        pool.parallel_for(cfg.num_heads, |_tid, hq| {
+            let hkv = hq / gqa_mul;
+            let q_slice = unsafe { &(&*q_sync.get())[hq * hd..(hq + 1) * hd] };
+            let mut out_head = [0.0f32; 256];
+            attention_online_head(
+                q_slice,
+                kv_ref,
+                layer_kv_base + hkv * hd,
+                cfg.kv_dim,
+                seq_len,
+                inv_sqrt_hd,
+                &mut out_head[..hd],
+            );
+            unsafe {
+                let dst = &mut (&mut *attn_out_sync.get())[hq * hd..(hq + 1) * hd];
+                dst.copy_from_slice(&out_head[..hd]);
+            }
+        });
+
+        // 4. Optional BitNet `attn_sub_norm` + Output Projection `W_o * attn_out` + Residual Add onto `x`
+        if let Some(ref sub_n) = layer.norms.attn_sub_norm {
+            let attn_mut = unsafe { &mut *attn_out_sync.get() };
+            rmsnorm_inplace(attn_mut, sub_n, cfg.rms_eps);
+        }
+        let attn_slice = unsafe { &*attn_out_sync.get() };
+        let use_q8_0_wo = !use_w158a8 && layer.use_q8_0_wo();
+        if use_w158a8 {
+            scratch.act_q_i8.quantize_from_f32(attn_slice);
+        } else if use_q8_0_wo {
+            quantize_f32_to_q8_0(attn_slice, &mut scratch.act_q_q8_0);
+        } else {
+            quantize_f32_to_q8k(attn_slice, &mut scratch.act_q);
+        }
+        let act_q = &scratch.act_q;
+        let act_q_q8_0 = &scratch.act_q_q8_0;
+        let act_q_i8 = &scratch.act_q_i8;
+        let proj_sync = &scratch.proj_tmp;
+        let wo_groups = cfg.hidden_size / 4;
+        let wo_step = 16usize; // 64 rows per micro-task
+        let wo_tasks = (wo_groups + wo_step - 1) / wo_step;
+
+        pool.parallel_for(wo_tasks, |_tid, task_idx| {
+            let g_start = task_idx * wo_step;
+            let g_end = (g_start + wo_step).min(wo_groups);
+            for g in g_start..g_end {
+                let v4 = if use_w158a8 {
+                    layer.wo.gemv_row_group_w158a8(g, act_q_i8)
+                } else if use_q8_0_wo {
+                    layer.wo.gemv_row_group_q8_0(g, act_q_q8_0)
+                } else {
+                    layer.wo.gemv_row_group(g, act_q)
+                };
+                unsafe {
+                    (&mut *proj_sync.get())[g * 4..g * 4 + 4].copy_from_slice(&v4);
+                }
+            }
+        });
+        let proj_out = unsafe { &*proj_sync.get() };
+        for i in 0..cfg.hidden_size {
+            scratch.x[i] += proj_out[i];
+        }
+
+        // 5. FFN RMSNorm + Activation Quantize
+        rmsnorm(
+            &scratch.x,
+            &layer.norms.ffn_norm,
+            cfg.rms_eps,
+            &mut scratch.x_norm,
+        );
+
+        // 6. BitNet exact `ReLU^2` Zero-Skipping FFN vs Standard Dense SwiGLU FFN
+        if let Some((ref up_rows, ref down_cols)) = layer.relu2_exact_ffn {
+            scratch.act_d_i8.quantize_from_f32(&scratch.x_norm);
+            let act_d_i8 = &scratch.act_d_i8;
+            let gate_groups = cfg.intermediate_size / 4;
+            let g_step = 16usize;
+            let g_tasks = (gate_groups + g_step - 1) / g_step;
+            let ffn_sync = &scratch.ffn_hidden;
+
+            // Fused W_gate + exact active-only W_up (`gate <= 0.0` skips W_up with 0.00000% loss!)
+            pool.parallel_for(g_tasks, |_tid, t_idx| {
+                let gs = t_idx * g_step;
+                let ge = (gs + g_step).min(gate_groups);
+                for g in gs..ge {
+                    let vg = layer.w_gate.gemv_row_group_w158a8(g, act_d_i8);
+                    let mut out4 = [0.0f32; 4];
+                    for k in 0..4 {
+                        if vg[k] > 0.0 {
+                            let u = up_rows.dot_row_w158a8(g * 4 + k, act_d_i8);
+                            out4[k] = (vg[k] * vg[k]) * u;
+                        }
+                    }
+                    unsafe {
+                        (&mut *ffn_sync.get())[g * 4..g * 4 + 4].copy_from_slice(&out4);
+                    }
+                }
+            });
+
+            // Exact `ffn_sub_norm` + collect active non-zero indices (exact `h != 0.0`)
+            let ffn_slice = unsafe { &*ffn_sync.get() };
+            scratch.active_ffn_idx.clear();
+            scratch.active_ffn_val.clear();
+            let mut sum_sq = 0.0f32;
+            for (m, &val) in ffn_slice.iter().enumerate() {
+                if val != 0.0 {
+                    sum_sq += val * val;
+                    scratch.active_ffn_idx.push(m);
+                    scratch.active_ffn_val.push(val);
+                }
+            }
+            if !scratch.active_ffn_idx.is_empty() {
+                let inv_rms = 1.0 / (sum_sq / (cfg.intermediate_size as f32) + cfg.rms_eps).sqrt();
+                if let Some(ref sub_n) = layer.norms.ffn_sub_norm {
+                    for i in 0..scratch.active_ffn_idx.len() {
+                        let m = scratch.active_ffn_idx[i];
+                        scratch.active_ffn_val[i] *= inv_rms * sub_n[m];
+                    }
+                } else {
+                    for v in &mut scratch.active_ffn_val {
+                        *v *= inv_rms;
+                    }
+                }
+
+                let n_threads = pool.num_threads();
+                let partials_mut = unsafe { &mut *scratch.thread_partials.get() };
+                partials_mut.fill(0.0);
+                let partials_sync = &scratch.thread_partials;
+                let act_idx = &scratch.active_ffn_idx;
+                let act_val = &scratch.active_ffn_val;
+                let n_act = act_idx.len();
+                let chunk = 32usize;
+                let n_tasks = (n_act + chunk - 1) / chunk;
+
+                pool.parallel_for(n_tasks, |tid, t_idx| {
+                    let s = t_idx * chunk;
+                    let e = (s + chunk).min(n_act);
+                    let y_local = unsafe {
+                        &mut (&mut *partials_sync.get())
+                            [tid * cfg.hidden_size..(tid + 1) * cfg.hidden_size]
+                    };
+                    let mut i = s;
+                    while i + 4 <= e {
+                        down_cols.axpy4_columns(
+                            [act_idx[i], act_idx[i + 1], act_idx[i + 2], act_idx[i + 3]],
+                            [act_val[i], act_val[i + 1], act_val[i + 2], act_val[i + 3]],
+                            y_local,
+                        );
+                        i += 4;
+                    }
+                    while i < e {
+                        down_cols.axpy_column(act_idx[i], act_val[i], y_local);
+                        i += 1;
+                    }
+                });
+
+                let partials = unsafe { &*partials_sync.get() };
+                for t in 0..n_threads {
+                    let row = &partials[t * cfg.hidden_size..(t + 1) * cfg.hidden_size];
+                    for i in 0..cfg.hidden_size {
+                        scratch.x[i] += row[i];
+                    }
+                }
+            }
+        } else {
+            let use_q8_0_gu = layer.use_q8_0_gu();
+            if use_q8_0_gu {
+                quantize_f32_to_q8_0(&scratch.x_norm, &mut scratch.act_d_q8_0);
+            } else {
+                quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
+            }
+            let act_d = &scratch.act_d;
+            let act_d_q8_0 = &scratch.act_d_q8_0;
+
+            let gate_groups = cfg.intermediate_size / 4;
+            let g_step = 8usize;
+            let g_tasks = (gate_groups + g_step - 1) / g_step;
+            let ffn_sync = &scratch.ffn_hidden;
+
+            pool.parallel_for(g_tasks, |_tid, t_idx| {
+                let gs = t_idx * g_step;
+                let ge = (gs + g_step).min(gate_groups);
+                if let Some(ref gu_interleaved) = layer.w_gate_up_interleaved {
+                    let cnt = ge - gs;
+                    let base = t_idx * (2 * g_step);
+                    for local_g in 0..cnt {
+                        let (vg, vu) = if use_q8_0_gu {
+                            (
+                                gu_interleaved.gemv_row_group_q8_0(base + local_g, act_d_q8_0),
+                                gu_interleaved.gemv_row_group_q8_0(base + cnt + local_g, act_d_q8_0),
+                            )
+                        } else {
+                            (
+                                gu_interleaved.gemv_row_group(base + local_g, act_d),
+                                gu_interleaved.gemv_row_group(base + cnt + local_g, act_d),
+                            )
+                        };
+                        let g = gs + local_g;
+                        let act_fn = if cfg.is_relu2 { relu2 } else { silu };
+                        let out4 = [
+                            act_fn(vg[0]) * vu[0],
+                            act_fn(vg[1]) * vu[1],
+                            act_fn(vg[2]) * vu[2],
+                            act_fn(vg[3]) * vu[3],
+                        ];
+                        unsafe {
+                            (&mut *ffn_sync.get())[g * 4..g * 4 + 4].copy_from_slice(&out4);
+                        }
+                    }
+                } else {
+                    for g in gs..ge {
+                        let (vg, vu) = if use_q8_0_gu {
+                            (
+                                layer.w_gate.gemv_row_group_q8_0(g, act_d_q8_0),
+                                layer.w_up.gemv_row_group_q8_0(g, act_d_q8_0),
+                            )
+                        } else {
+                            (
+                                layer.w_gate.gemv_row_group(g, act_d),
+                                layer.w_up.gemv_row_group(g, act_d),
+                            )
+                        };
+                        let act_fn = if cfg.is_relu2 { relu2 } else { silu };
+                        let out4 = [
+                            act_fn(vg[0]) * vu[0],
+                            act_fn(vg[1]) * vu[1],
+                            act_fn(vg[2]) * vu[2],
+                            act_fn(vg[3]) * vu[3],
+                        ];
+                        unsafe {
+                            (&mut *ffn_sync.get())[g * 4..g * 4 + 4].copy_from_slice(&out4);
+                        }
+                    }
+                }
+            });
+
+            if let Some(ref sub_n) = layer.norms.ffn_sub_norm {
+                let ffn_mut = unsafe { &mut *ffn_sync.get() };
+                rmsnorm_inplace(ffn_mut, sub_n, cfg.rms_eps);
+            }
+            let ffn_slice = unsafe { &*ffn_sync.get() };
+            let use_q8_0_down = layer.use_q8_0_down();
+            if use_q8_0_down {
+                quantize_f32_to_q8_0(ffn_slice, &mut scratch.act_m_q8_0);
+            } else {
+                quantize_f32_to_q8k(ffn_slice, &mut scratch.act_m);
+            }
+            let act_m = &scratch.act_m;
+            let act_m_q8_0 = &scratch.act_m_q8_0;
+
+            let dn_groups = cfg.hidden_size / 4;
+            let dn_step = 16usize;
+            let dn_tasks = (dn_groups + dn_step - 1) / dn_step;
+
+            pool.parallel_for(dn_tasks, |_tid, t_idx| {
+                let gs = t_idx * dn_step;
+                let ge = (gs + dn_step).min(dn_groups);
+                for g in gs..ge {
+                    let v4 = if use_q8_0_down {
+                        layer.w_down.gemv_row_group_q8_0(g, act_m_q8_0)
+                    } else {
+                        layer.w_down.gemv_row_group(g, act_m)
+                    };
+                    unsafe {
+                        (&mut *proj_sync.get())[g * 4..g * 4 + 4].copy_from_slice(&v4);
+                    }
+                }
+            });
+            let dn_out = unsafe { &*proj_sync.get() };
+            for i in 0..cfg.hidden_size {
+                scratch.x[i] += dn_out[i];
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_layer_streamed(
+        &self,
+        layer_idx: usize,
+        norms: &LayerNorms,
+        chunk: &[u8],
+        layout: StreamLayerOffsets,
+        pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+    ) {
+        let cfg = &self.cfg;
+        let hd = cfg.head_dim;
+        let groups_per_head = hd / 4;
+        let bpr_d = (cfg.hidden_size + 255) / 256;
+        let bpr_q = (cfg.q_dim + 255) / 256;
+        let bpr_m = (cfg.intermediate_size + 255) / 256;
+
+        rmsnorm(&scratch.x, &norms.attn_norm, cfg.rms_eps, &mut scratch.x_norm);
+        quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
+
+        let wqkv_bytes = &chunk[layout.off_wqkv..layout.off_wo];
+        let wo_bytes = &chunk[layout.off_wo..layout.off_wgate];
+        let wgate_bytes = &chunk[layout.off_wgate..layout.off_wup];
+        let wup_bytes = &chunk[layout.off_wup..layout.off_wdown];
+        let wdown_bytes = &chunk[layout.off_wdown..];
+
+        let total_head_tasks = cfg.num_heads + 2 * cfg.num_kv_heads;
+        let act_d = &scratch.act_d;
+        let q_sync = &scratch.q;
+        let kv_sync = SyncKv(UnsafeCell::new(kv));
+        let kv_base_off = layer_idx * cfg.max_seq_len * cfg.kv_dim + pos * cfg.kv_dim;
+
+        pool.parallel_for(total_head_tasks, |_tid, h_task| {
+            let mut head_buf = [0.0f32; 256];
+            let rg_base = h_task * groups_per_head;
+            for g in 0..groups_per_head {
+                let v4 = gemv_raw_q4_bytes(wqkv_bytes, bpr_d, rg_base + g, act_d);
+                head_buf[g * 4..g * 4 + 4].copy_from_slice(&v4);
+            }
+            if h_task < cfg.num_heads {
+                if let Some(ref qb) = norms.q_bias {
+                    let b_slice = &qb[h_task * hd..(h_task + 1) * hd];
+                    for j in 0..hd {
+                        head_buf[j] += b_slice[j];
+                    }
+                }
+                if let Some(ref qn) = norms.q_norm {
+                    rmsnorm_inplace(&mut head_buf[..hd], qn, cfg.rms_eps);
+                }
+                self.rope.apply_inplace(&mut head_buf[..hd], pos);
+                unsafe {
+                    (&mut *q_sync.get())[h_task * hd..(h_task + 1) * hd]
+                        .copy_from_slice(&head_buf[..hd]);
+                }
+            } else if h_task < cfg.num_heads + cfg.num_kv_heads {
+                let hk = h_task - cfg.num_heads;
+                if let Some(ref kb) = norms.k_bias {
+                    let b_slice = &kb[hk * hd..(hk + 1) * hd];
+                    for j in 0..hd {
+                        head_buf[j] += b_slice[j];
+                    }
+                }
+                if let Some(ref kn) = norms.k_norm {
+                    rmsnorm_inplace(&mut head_buf[..hd], kn, cfg.rms_eps);
+                }
+                self.rope.apply_inplace(&mut head_buf[..hd], pos);
+                unsafe {
+                    let kv_mut = &mut **kv_sync.get();
+                    let off = kv_base_off + hk * hd;
+                    f32_slice_to_f16(&head_buf[..hd], &mut kv_mut.k[off..off + hd]);
+                }
+            } else {
+                let hv = h_task - cfg.num_heads - cfg.num_kv_heads;
+                if let Some(ref vb) = norms.v_bias {
+                    let b_slice = &vb[hv * hd..(hv + 1) * hd];
+                    for j in 0..hd {
+                        head_buf[j] += b_slice[j];
+                    }
+                }
+                unsafe {
+                    let kv_mut = &mut **kv_sync.get();
+                    let off = kv_base_off + hv * hd;
+                    f32_slice_to_f16(&head_buf[..hd], &mut kv_mut.v[off..off + hd]);
+                }
+            }
+        });
+
+        let kv_ref: &KvCache = unsafe { *kv_sync.get() };
+        let gqa_mul = cfg.num_heads / cfg.num_kv_heads;
+        let inv_sqrt_hd = 1.0 / (hd as f32).sqrt();
+        let seq_len = pos + 1;
+        let layer_kv_base = layer_idx * cfg.max_seq_len * cfg.kv_dim;
+        let attn_out_sync = &scratch.attn_out;
+
+        pool.parallel_for(cfg.num_heads, |_tid, hq| {
+            let hkv = hq / gqa_mul;
+            let q_slice = unsafe { &(&*q_sync.get())[hq * hd..(hq + 1) * hd] };
+            let mut out_head = [0.0f32; 256];
+            let mut max_score = f32::NEG_INFINITY;
+            let mut sum_exp = 0.0f32;
+            for t in 0..seq_len {
+                let kv_off = layer_kv_base + t * cfg.kv_dim + hkv * hd;
+                let score = dot_f32_f16(q_slice, &kv_ref.k[kv_off..kv_off + hd]) * inv_sqrt_hd;
+                let v_f16 = &kv_ref.v[kv_off..kv_off + hd];
+                if score > max_score {
+                    let rescale = (max_score - score).exp();
+                    if sum_exp > 0.0 {
+                        for val in &mut out_head[..hd] {
+                            *val *= rescale;
+                        }
+                    }
+                    sum_exp = sum_exp * rescale + 1.0;
+                    max_score = score;
+                    axpy_f16_to_f32(1.0, v_f16, &mut out_head[..hd]);
+                } else {
+                    let w = (score - max_score).exp();
+                    sum_exp += w;
+                    axpy_f16_to_f32(w, v_f16, &mut out_head[..hd]);
+                }
+            }
+            let inv_sum = 1.0 / sum_exp;
+            for val in &mut out_head[..hd] {
+                *val *= inv_sum;
+            }
+            unsafe {
+                (&mut *attn_out_sync.get())[hq * hd..(hq + 1) * hd]
+                    .copy_from_slice(&out_head[..hd]);
+            }
+        });
+
+        let attn_slice = unsafe { &*attn_out_sync.get() };
+        quantize_f32_to_q8k(attn_slice, &mut scratch.act_q);
+        let act_q = &scratch.act_q;
+        let proj_sync = &scratch.proj_tmp;
+        let wo_groups = cfg.hidden_size / 4;
+        let wo_step = 8usize;
+        let wo_tasks = (wo_groups + wo_step - 1) / wo_step;
+        pool.parallel_for(wo_tasks, |_tid, t_idx| {
+            let gs = t_idx * wo_step;
+            let ge = (gs + wo_step).min(wo_groups);
+            for g in gs..ge {
+                let v4 = gemv_raw_q4_bytes(wo_bytes, bpr_q, g, act_q);
+                unsafe {
+                    (&mut *proj_sync.get())[g * 4..g * 4 + 4].copy_from_slice(&v4);
+                }
+            }
+        });
+        for i in 0..cfg.hidden_size {
+            scratch.x[i] += unsafe { (&*proj_sync.get())[i] };
+        }
+
+        rmsnorm(&scratch.x, &norms.ffn_norm, cfg.rms_eps, &mut scratch.x_norm);
+        quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
+        let act_d = &scratch.act_d;
+
+        let gate_groups = cfg.intermediate_size / 4;
+        let g_step = 8usize;
+        let g_tasks = (gate_groups + g_step - 1) / g_step;
+        let ffn_sync = &scratch.ffn_hidden;
+        pool.parallel_for(g_tasks, |_tid, t_idx| {
+            let gs = t_idx * g_step;
+            let ge = (gs + g_step).min(gate_groups);
+            for g in gs..ge {
+                let vg = gemv_raw_q4_bytes(wgate_bytes, bpr_d, g, act_d);
+                let vu = gemv_raw_q4_bytes(wup_bytes, bpr_d, g, act_d);
+                let out4 = [
+                    silu(vg[0]) * vu[0],
+                    silu(vg[1]) * vu[1],
+                    silu(vg[2]) * vu[2],
+                    silu(vg[3]) * vu[3],
+                ];
+                unsafe {
+                    (&mut *ffn_sync.get())[g * 4..g * 4 + 4].copy_from_slice(&out4);
+                }
+            }
+        });
+
+        quantize_f32_to_q8k(unsafe { &*ffn_sync.get() }, &mut scratch.act_m);
+        let act_m = &scratch.act_m;
+        pool.parallel_for(wo_tasks, |_tid, t_idx| {
+            let gs = t_idx * wo_step;
+            let ge = (gs + wo_step).min(wo_groups);
+            for g in gs..ge {
+                let v4 = gemv_raw_q4_bytes(wdown_bytes, bpr_m, g, act_m);
+                unsafe {
+                    (&mut *proj_sync.get())[g * 4..g * 4 + 4].copy_from_slice(&v4);
+                }
+            }
+        });
+        for i in 0..cfg.hidden_size {
+            scratch.x[i] += unsafe { (&*proj_sync.get())[i] };
+        }
+    }
+
+    fn forward_hidden_batch_inmem(
+        &self,
+        layers: &[InMemoryLayer],
+        tokens: &[u32],
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+    ) {
+        let b = tokens.len();
+        let d = self.cfg.hidden_size;
+        self.forward_hidden_batch_into_scratch(layers, tokens, start_pos, kv, scratch, pool, false);
+        let last_off = (b - 1) * d;
+        let last_hidden = unsafe { &scratch.batch.xs.as_slice()[last_off..last_off + d] };
+        scratch.x.copy_from_slice(last_hidden);
+    }
+
+    /// Runs `B` tokens simultaneously through all layers, reading each weight tile ONCE per
+    /// layer instead of `B` times, with ZERO heap allocations via `scratch.batch` + thread-local
+    /// temporaries and block-major contiguous activations!
+    ///
+    /// Final hidden states for token `bi` are written into `scratch.batch.xs[bi * d .. (bi + 1) * d]`.
+    /// `decode_exact_attention = true` computes attention with the same per-head online softmax
+    /// as single-token decode, so speculative verification is bit-identical to normal generation.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_hidden_batch_into_scratch(
+        &self,
+        layers: &[InMemoryLayer],
+        tokens: &[u32],
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+        decode_exact_attention: bool,
+    ) {
+        let b = tokens.len();
+        let cfg = &self.cfg;
+        let d = cfg.hidden_size;
+        let m = cfg.intermediate_size;
+        let d_stride = if !cfg.is_relu2 && d % 1024 == 0 { d + 16 } else { d };
+        let m_stride = if !cfg.is_relu2 && m % 1024 == 0 { m + 16 } else { m };
+        let q_dim = cfg.q_dim;
+        let hd = cfg.head_dim;
+        let bpr_d = (d + 255) / 256;
+        let bpr_q = (q_dim + 255) / 256;
+        let bpr_m = (m + 255) / 256;
+
+        let use_w158a8 =
+            cfg.is_relu2 && layers.first().is_some_and(|l| matches!(l.wq, TiledMatrix::I2S { .. }));
+        let need_q8_0 = !use_w158a8 && layers.iter().any(InMemoryLayer::has_any_q8_0_weights);
+        scratch.batch.ensure_capacity(cfg, b, use_w158a8, need_q8_0);
+
+        let batch = &scratch.batch;
+        let xs = &batch.xs;
+        let q_batch = &batch.q_batch;
+        let attn_batch = &batch.attn_batch;
+        let proj_batch = &batch.proj_batch;
+        let ffn_batch = &batch.ffn_batch;
+
+        // 0. Dequantize token embeddings into contiguous `xs[bi * d .. (bi + 1) * d]`
+        if b >= 16 {
+            pool.parallel_for(b, |_tid, bi| {
+                let dst = unsafe { std::slice::from_raw_parts_mut(xs.as_mut_ptr().add(bi * d), d) };
+                self.token_embd_q8.dequantize_row(tokens[bi] as usize, dst);
+            });
+        } else {
+            for (bi, &tok) in tokens.iter().enumerate() {
+                let dst = unsafe { std::slice::from_raw_parts_mut(xs.as_mut_ptr().add(bi * d), d) };
+                self.token_embd_q8.dequantize_row(tok as usize, dst);
+            }
+        }
+
+        // 0b. Hybrid GPU+CPU split: run GPU layers `0..self.gpu_layers` first in ONE batched burst!
+        if let Some(ref g_mtx) = self.gpu {
+            let xs_mut = unsafe { std::slice::from_raw_parts_mut(xs.as_mut_ptr(), b * d) };
+            g_mtx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .forward_layers_batch(xs_mut, b, start_pos, true);
+            if layers.is_empty() {
+                return;
+            }
+        }
+
+        // Helper: quantize `src` (length `bpr * 256`) and scatter into block-major `[blk * b + bi]`,
+        // skipping plain or sub-block-transposed buffers when the consuming matrix doesn't read them.
+        #[inline]
+        fn quantize_scatter_q8k(
+            src: &[f32],
+            bi: usize,
+            b: usize,
+            bpr: usize,
+            flat_ptr: *mut Q8KBlock,
+            flat_t_ptr: *mut Q8KBlock,
+            write_plain: bool,
+            write_transposed: bool,
+        ) {
+            BATCH_Q8K_TMP.with(|qtmp_cell| {
+                let mut qtmp = qtmp_cell.borrow_mut();
+                if qtmp.len() < bpr {
+                    qtmp.resize(bpr, Q8KBlock::default());
+                }
+                quantize_f32_to_q8k(src, &mut qtmp[..bpr]);
+                for blk in 0..bpr {
+                    unsafe {
+                        let dst_idx = blk * b + bi;
+                        if write_plain {
+                            *flat_ptr.add(dst_idx) = qtmp[blk];
+                        }
+                        if write_transposed {
+                            transpose_q8k_subblocks(&qtmp[blk], &mut *flat_t_ptr.add(dst_idx));
+                        }
+                    }
+                }
+            });
+        }
+
+        #[inline]
+        fn quantize_scatter_q8_0(
+            src: &[f32],
+            bi: usize,
+            b: usize,
+            bpr: usize,
+            flat_ptr: *mut Q8_0SuperBlock,
+        ) {
+            BATCH_Q8_0_TMP.with(|qtmp_cell| {
+                let mut qtmp = qtmp_cell.borrow_mut();
+                if qtmp.len() < bpr {
+                    qtmp.resize(bpr, Q8_0SuperBlock::default());
+                }
+                quantize_f32_to_q8_0(src, &mut qtmp[..bpr]);
+                for blk in 0..bpr {
+                    unsafe {
+                        *flat_ptr.add(blk * b + bi) = qtmp[blk];
+                    }
+                }
+            });
+        }
+
+        let total_head_tasks = cfg.num_heads + 2 * cfg.num_kv_heads;
+        let groups_per_head = hd / 4;
+        let gqa_mul = cfg.num_heads / cfg.num_kv_heads;
+        let inv_sqrt_hd = 1.0 / (hd as f32).sqrt();
+        let q_per_kv = b * gqa_mul;
+        let blocks_per_kv = (q_per_kv + 7) / 8;
+
+        let d_groups = d / 4;
+        let d_step = if b >= 256 { 8usize } else { 16usize };
+        let d_tasks = (d_groups + d_step - 1) / d_step;
+        let m_groups = m / 4;
+
+        for (l_local, layer) in layers.iter().enumerate() {
+            let l = self.gpu_layers + l_local;
+            let use_q8_0_qkv = !use_w158a8 && layer.use_q8_0_qkv();
+            let use_q8_0_wo = !use_w158a8 && layer.use_q8_0_wo();
+            let use_q8_0_gu = !use_w158a8 && layer.use_q8_0_gu();
+            let use_q8_0_down = !use_w158a8 && layer.use_q8_0_down();
+            let simd_avail = crate::simd::has_avx2_fma_f16c();
+            let qkv_need_t = if let Some(ref m) = layer.wqkv_merged {
+                m.needs_transposed_q8k()
+            } else {
+                layer.wq.needs_transposed_q8k()
+                    || layer.wk.needs_transposed_q8k()
+                    || layer.wv.needs_transposed_q8k()
+            };
+            let qkv_need_plain = if let Some(ref m) = layer.wqkv_merged {
+                !m.needs_transposed_q8k() || !simd_avail
+            } else {
+                !layer.wq.needs_transposed_q8k()
+                    || !layer.wk.needs_transposed_q8k()
+                    || !layer.wv.needs_transposed_q8k()
+                    || !simd_avail
+            };
+            let wo_need_t = layer.wo.needs_transposed_q8k();
+            let wo_need_plain = !wo_need_t || !simd_avail;
+            let gu_need_t = if let Some(ref gu) = layer.w_gate_up_interleaved {
+                gu.needs_transposed_q8k()
+            } else {
+                layer.w_gate.needs_transposed_q8k() || layer.w_up.needs_transposed_q8k()
+            };
+            let gu_need_plain = if let Some(ref gu) = layer.w_gate_up_interleaved {
+                !gu.needs_transposed_q8k() || !simd_avail
+            } else {
+                !layer.w_gate.needs_transposed_q8k()
+                    || !layer.w_up.needs_transposed_q8k()
+                    || !simd_avail
+            };
+            let dn_need_t = layer.w_down.needs_transposed_q8k();
+            let dn_need_plain = !dn_need_t || !simd_avail;
+
+            // 1. Attention RMSNorm + Activation Quantize (parallel across tokens when b >= 8!)
+            let prep_attn_tok = |bi: usize| {
+                BATCH_NORM_TMP.with(|nt_cell| {
+                    let mut x_norm = nt_cell.borrow_mut();
+                    if x_norm.len() < d {
+                        x_norm.resize(d, 0.0);
+                    }
+                    let x_src = unsafe { std::slice::from_raw_parts(xs.as_mut_ptr().add(bi * d), d) };
+                    rmsnorm(x_src, &layer.norms.attn_norm, cfg.rms_eps, &mut x_norm[..d]);
+                    if use_w158a8 {
+                        unsafe {
+                            (&mut *batch.acts_d_i8.as_mut_ptr().add(bi))
+                                .quantize_from_f32(&x_norm[..d]);
+                        }
+                    } else if use_q8_0_qkv {
+                        quantize_scatter_q8_0(
+                            &x_norm[..d],
+                            bi,
+                            b,
+                            bpr_d,
+                            unsafe { batch.acts_d_q8_0_flat.as_mut_ptr() },
+                        );
+                    } else {
+                        quantize_scatter_q8k(
+                            &x_norm[..d],
+                            bi,
+                            b,
+                            bpr_d,
+                            unsafe { batch.acts_d_flat.as_mut_ptr() },
+                            unsafe { batch.acts_d_t_flat.as_mut_ptr() },
+                            qkv_need_plain,
+                            qkv_need_t,
+                        );
+                    }
+                });
+            };
+            if b >= 8 {
+                pool.parallel_for(b, |_tid, bi| prep_attn_tok(bi));
+            } else {
+                for bi in 0..b {
+                    prep_attn_tok(bi);
+                }
+            }
+
+            // 2. Batched Fused QKV + QK-Norm + RoPE + F16 KV-Cache Write (zero heap allocs!)
+            let kv_sync = SyncKv(UnsafeCell::new(kv));
+            pool.parallel_for(total_head_tasks, |_tid, h_task| {
+                BATCH_HEAD_BUFS.with(|hb_cell| {
+                    BATCH_OUT_TMP.with(|ot_cell| {
+                        let mut head_bufs = hb_cell.borrow_mut();
+                        if head_bufs.len() < b {
+                            head_bufs.resize(b, [0.0f32; 256]);
+                        }
+                        let mut out_tmp = ot_cell.borrow_mut();
+                        let need_out = groups_per_head * b;
+                        if out_tmp.len() < need_out {
+                            out_tmp.resize(need_out, [0.0f32; 4]);
+                        }
+
+                        let (mat, rg0) = if let Some(ref wqkv) = layer.wqkv_merged {
+                            (wqkv, h_task * groups_per_head)
+                        } else if h_task < cfg.num_heads {
+                            (&layer.wq, h_task * groups_per_head)
+                        } else if h_task < cfg.num_heads + cfg.num_kv_heads {
+                            (&layer.wk, (h_task - cfg.num_heads) * groups_per_head)
+                        } else {
+                            (&layer.wv, (h_task - cfg.num_heads - cfg.num_kv_heads) * groups_per_head)
+                        };
+
+                        if use_w158a8 {
+                            let acts_i8 = unsafe { &batch.acts_d_i8.as_slice()[..b] };
+                            mat.gemm_row_groups_w158a8_batch(
+                                rg0,
+                                groups_per_head,
+                                acts_i8,
+                                &mut out_tmp[..need_out],
+                            );
+                        } else if use_q8_0_qkv {
+                            let acts_q8_0 = unsafe { &batch.acts_d_q8_0_flat.as_slice()[..bpr_d * b] };
+                            mat.gemm_row_groups_batch_flat_q8_0(
+                                rg0,
+                                groups_per_head,
+                                b,
+                                acts_q8_0,
+                                &mut out_tmp[..need_out],
+                            );
+                        } else {
+                            let acts_f = unsafe { &batch.acts_d_flat.as_slice()[..bpr_d * b] };
+                            let acts_tf = unsafe { &batch.acts_d_t_flat.as_slice()[..bpr_d * b] };
+                            mat.gemm_row_groups_batch_flat(
+                                rg0,
+                                groups_per_head,
+                                b,
+                                acts_f,
+                                acts_tf,
+                                &mut out_tmp[..need_out],
+                            );
+                        }
+
+                        for g in 0..groups_per_head {
+                            for bi in 0..b {
+                                head_bufs[bi][g * 4..g * 4 + 4]
+                                    .copy_from_slice(&out_tmp[g * b + bi]);
+                            }
+                        }
+
+                        for bi in 0..b {
+                            let pos = start_pos + bi;
+                            let kv_base = l * cfg.max_seq_len * cfg.kv_dim + pos * cfg.kv_dim;
+
+                            if h_task < cfg.num_heads {
+                                if let Some(ref qb) = layer.norms.q_bias {
+                                    let b_slice = &qb[h_task * hd..(h_task + 1) * hd];
+                                    for j in 0..hd {
+                                        head_bufs[bi][j] += b_slice[j];
+                                    }
+                                }
+                                if let Some(ref qn) = layer.norms.q_norm {
+                                    rmsnorm_inplace(&mut head_bufs[bi][..hd], qn, cfg.rms_eps);
+                                }
+                                self.rope.apply_inplace(&mut head_bufs[bi][..hd], pos);
+                                unsafe {
+                                    let off = bi * q_dim + h_task * hd;
+                                    std::ptr::copy_nonoverlapping(
+                                        head_bufs[bi].as_ptr(),
+                                        q_batch.as_mut_ptr().add(off),
+                                        hd,
+                                    );
+                                }
+                            } else if h_task < cfg.num_heads + cfg.num_kv_heads {
+                                let hk = h_task - cfg.num_heads;
+                                if let Some(ref kb) = layer.norms.k_bias {
+                                    let b_slice = &kb[hk * hd..(hk + 1) * hd];
+                                    for j in 0..hd {
+                                        head_bufs[bi][j] += b_slice[j];
+                                    }
+                                }
+                                if let Some(ref kn) = layer.norms.k_norm {
+                                    rmsnorm_inplace(&mut head_bufs[bi][..hd], kn, cfg.rms_eps);
+                                }
+                                self.rope.apply_inplace(&mut head_bufs[bi][..hd], pos);
+                                unsafe {
+                                    let kv_mut = &mut **kv_sync.get();
+                                    let off = kv_base + hk * hd;
+                                    f32_slice_to_f16(
+                                        &head_bufs[bi][..hd],
+                                        &mut kv_mut.k[off..off + hd],
+                                    );
+                                }
+                            } else {
+                                let hv = h_task - cfg.num_heads - cfg.num_kv_heads;
+                                if let Some(ref vb) = layer.norms.v_bias {
+                                    let b_slice = &vb[hv * hd..(hv + 1) * hd];
+                                    for j in 0..hd {
+                                        head_bufs[bi][j] += b_slice[j];
+                                    }
+                                }
+                                unsafe {
+                                    let kv_mut = &mut **kv_sync.get();
+                                    let off = kv_base + hv * hd;
+                                    f32_slice_to_f16(
+                                        &head_bufs[bi][..hd],
+                                        &mut kv_mut.v[off..off + hd],
+                                    );
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+
+            // 3. Causal Multi-Head Attention
+            let kv_ref: &KvCache = unsafe { *kv_sync.get() };
+            let layer_kv_base = l * cfg.max_seq_len * cfg.kv_dim;
+            if decode_exact_attention {
+                pool.parallel_for(b * cfg.num_heads, |_tid, task| {
+                    let bi = task / cfg.num_heads;
+                    let hq = task % cfg.num_heads;
+                    let q_off = bi * q_dim + hq * hd;
+                    let q_slice = unsafe { &q_batch.as_slice()[q_off..q_off + hd] };
+                    let mut out_head = [0.0f32; 256];
+                    attention_online_head(
+                        q_slice,
+                        kv_ref,
+                        layer_kv_base + (hq / gqa_mul) * hd,
+                        cfg.kv_dim,
+                        start_pos + bi + 1,
+                        inv_sqrt_hd,
+                        &mut out_head[..hd],
+                    );
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            out_head.as_ptr(),
+                            attn_batch.as_mut_ptr().add(q_off),
+                            hd,
+                        );
+                    }
+                });
+            } else {
+                pool.parallel_for(cfg.num_kv_heads * blocks_per_kv, |_tid, task| {
+                    let hkv = task / blocks_per_kv;
+                    let blk = task % blocks_per_kv;
+                    let n_real = (q_per_kv - blk * 8).min(8);
+
+                    let mut q8 = [0.0f32; 8 * 256];
+                    let mut out8 = [0.0f32; 8 * 256];
+                    let mut lens = [1usize; 8];
+                    let mut q_offs = [0usize; 8];
+                    let q_all = unsafe { q_batch.as_slice() };
+                    for j in 0..8 {
+                        let qi = blk * 8 + j.min(n_real - 1);
+                        let bi = qi / gqa_mul;
+                        let hq = hkv * gqa_mul + qi % gqa_mul;
+                        let q_off = bi * q_dim + hq * hd;
+                        q_offs[j] = q_off;
+                        lens[j] = start_pos + bi + 1;
+                        q8[j * hd..(j + 1) * hd].copy_from_slice(&q_all[q_off..q_off + hd]);
+                    }
+
+                    ATTN_SCORES.with(|sc| {
+                        attn_multi8_f16(
+                            &q8[..8 * hd],
+                            &lens,
+                            &kv_ref.k,
+                            &kv_ref.v,
+                            layer_kv_base + hkv * hd,
+                            cfg.kv_dim,
+                            hd,
+                            inv_sqrt_hd,
+                            &mut sc.borrow_mut(),
+                            &mut out8[..8 * hd],
+                        );
+                    });
+
+                    for j in 0..n_real {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                out8.as_ptr().add(j * hd),
+                                attn_batch.as_mut_ptr().add(q_offs[j]),
+                                hd,
+                            );
+                        }
+                    }
+                });
+            }
+
+            // 4. Optional BitNet `attn_sub_norm` + Quantize `attn_batch` -> Batched `W_o`
+            let prep_wo_tok = |bi: usize| {
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(attn_batch.as_mut_ptr().add(bi * q_dim), q_dim)
+                };
+                if let Some(ref sub_n) = layer.norms.attn_sub_norm {
+                    rmsnorm_inplace(dst, sub_n, cfg.rms_eps);
+                }
+                if use_w158a8 {
+                    unsafe {
+                        (&mut *batch.acts_q_i8.as_mut_ptr().add(bi)).quantize_from_f32(dst);
+                    }
+                } else if use_q8_0_wo {
+                    quantize_scatter_q8_0(
+                        dst,
+                        bi,
+                        b,
+                        bpr_q,
+                        unsafe { batch.acts_q_q8_0_flat.as_mut_ptr() },
+                    );
+                } else {
+                    quantize_scatter_q8k(
+                        dst,
+                        bi,
+                        b,
+                        bpr_q,
+                        unsafe { batch.acts_q_flat.as_mut_ptr() },
+                        unsafe { batch.acts_q_t_flat.as_mut_ptr() },
+                        wo_need_plain,
+                        wo_need_t,
+                    );
+                }
+            };
+            if b >= 8 {
+                pool.parallel_for(b, |_tid, bi| prep_wo_tok(bi));
+            } else {
+                for bi in 0..b {
+                    prep_wo_tok(bi);
+                }
+            }
+
+            pool.parallel_for(d_tasks, |_tid, t_idx| {
+                let gs = t_idx * d_step;
+                let ge = (gs + d_step).min(d_groups);
+                let n = ge - gs;
+                let need = n * b;
+                BATCH_OUT_TMP.with(|ot_cell| {
+                    let mut out_tmp = ot_cell.borrow_mut();
+                    if out_tmp.len() < need {
+                        out_tmp.resize(need, [0.0f32; 4]);
+                    }
+                    if use_w158a8 {
+                        let acts_q = unsafe { &batch.acts_q_i8.as_slice()[..b] };
+                        layer
+                            .wo
+                            .gemm_row_groups_w158a8_batch(gs, n, acts_q, &mut out_tmp[..need]);
+                    } else if use_q8_0_wo {
+                        let acts_q8_0 = unsafe { &batch.acts_q_q8_0_flat.as_slice()[..bpr_q * b] };
+                        layer.wo.gemm_row_groups_batch_flat_q8_0(
+                            gs,
+                            n,
+                            b,
+                            acts_q8_0,
+                            &mut out_tmp[..need],
+                        );
+                    } else {
+                        let acts_qf = unsafe { &batch.acts_q_flat.as_slice()[..bpr_q * b] };
+                        let acts_qtf = unsafe { &batch.acts_q_t_flat.as_slice()[..bpr_q * b] };
+                        layer.wo.gemm_row_groups_batch_flat(
+                            gs,
+                            n,
+                            b,
+                            acts_qf,
+                            acts_qtf,
+                            &mut out_tmp[..need],
+                        );
+                    }
+                    for bi in 0..b {
+                        let dst_base = unsafe { proj_batch.as_mut_ptr().add(bi * d_stride + gs * 4) };
+                        for j in 0..n {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    out_tmp[j * b + bi].as_ptr(),
+                                    dst_base.add(j * 4),
+                                    4,
+                                );
+                            }
+                        }
+                    }
+                });
+            });
+
+            // 5. Fused Residual Add + FFN RMSNorm + Quantize (parallel when b >= 8!)
+            let prep_ffn_tok = |bi: usize| {
+                BATCH_NORM_TMP.with(|nt_cell| {
+                    let mut x_norm = nt_cell.borrow_mut();
+                    if x_norm.len() < d {
+                        x_norm.resize(d, 0.0);
+                    }
+                    let x_mut =
+                        unsafe { std::slice::from_raw_parts_mut(xs.as_mut_ptr().add(bi * d), d) };
+                    let p_src =
+                        unsafe { std::slice::from_raw_parts(proj_batch.as_mut_ptr().add(bi * d_stride), d) };
+                    for i in 0..d {
+                        x_mut[i] += p_src[i];
+                    }
+                    rmsnorm(x_mut, &layer.norms.ffn_norm, cfg.rms_eps, &mut x_norm[..d]);
+                    if use_w158a8 {
+                        unsafe {
+                            (&mut *batch.acts_d_i8.as_mut_ptr().add(bi))
+                                .quantize_from_f32(&x_norm[..d]);
+                        }
+                    } else if use_q8_0_gu {
+                        quantize_scatter_q8_0(
+                            &x_norm[..d],
+                            bi,
+                            b,
+                            bpr_d,
+                            unsafe { batch.acts_d_q8_0_flat.as_mut_ptr() },
+                        );
+                    } else {
+                        quantize_scatter_q8k(
+                            &x_norm[..d],
+                            bi,
+                            b,
+                            bpr_d,
+                            unsafe { batch.acts_d_flat.as_mut_ptr() },
+                            unsafe { batch.acts_d_t_flat.as_mut_ptr() },
+                            gu_need_plain,
+                            gu_need_t,
+                        );
+                    }
+                });
+            };
+            if b >= 8 {
+                pool.parallel_for(b, |_tid, bi| prep_ffn_tok(bi));
+            } else {
+                for bi in 0..b {
+                    prep_ffn_tok(bi);
+                }
+            }
+
+            // 6. Batched FFN: BitNet exact `ReLU^2` Zero-Skipping vs Standard Dense SwiGLU
+            if let Some((ref up_rows, ref down_cols)) = layer.relu2_exact_ffn {
+                let m_step = 16usize;
+                let m_tasks = (m_groups + m_step - 1) / m_step;
+                let acts_i8 = unsafe { &batch.acts_d_i8.as_slice()[..b] };
+
+                pool.parallel_for(m_tasks, |_tid, t_idx| {
+                    let gs = t_idx * m_step;
+                    let ge = (gs + m_step).min(m_groups);
+                    let cnt = ge - gs;
+                    let need = cnt * b;
+                    BATCH_OUT_TMP.with(|ot_cell| {
+                        let mut vg = ot_cell.borrow_mut();
+                        if vg.len() < need {
+                            vg.resize(need, [0.0f32; 4]);
+                        }
+                        layer.w_gate.gemm_row_groups_w158a8_batch(
+                            gs,
+                            cnt,
+                            acts_i8,
+                            &mut vg[..need],
+                        );
+
+                        let mut active_toks = [0usize; 128];
+                        let mut u_vals = [0.0f32; 128];
+                        let ffn_ptr = unsafe { ffn_batch.as_mut_ptr() };
+
+                        for j in 0..cnt {
+                            let g = gs + j;
+                            for k in 0..4 {
+                                let r = g * 4 + k;
+                                let mut n_act = 0usize;
+                                for bi in 0..b {
+                                    let gv = vg[j * b + bi][k];
+                                    if gv > 0.0 {
+                                        active_toks[n_act] = bi;
+                                        n_act += 1;
+                                    } else {
+                                        unsafe {
+                                            *ffn_ptr.add(bi * m + r) = 0.0;
+                                        }
+                                    }
+                                }
+                                if n_act > 0 {
+                                    up_rows.dot_row_w158a8_active(
+                                        r,
+                                        acts_i8,
+                                        &active_toks[..n_act],
+                                        &mut u_vals[..n_act],
+                                    );
+                                    for idx in 0..n_act {
+                                        let bi = active_toks[idx];
+                                        let gv = vg[j * b + bi][k];
+                                        unsafe {
+                                            *ffn_ptr.add(bi * m + r) = (gv * gv) * u_vals[idx];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
+
+                // Exact `ffn_sub_norm` per token (zeros stay exact 0.0!)
+                if let Some(ref sub_n) = layer.norms.ffn_sub_norm {
+                    let norm_tok = |bi: usize| {
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(ffn_batch.as_mut_ptr().add(bi * m), m)
+                        };
+                        rmsnorm_inplace(dst, sub_n, cfg.rms_eps);
+                    };
+                    if b >= 8 {
+                        pool.parallel_for(b, |_tid, bi| norm_tok(bi));
+                    } else {
+                        for bi in 0..b {
+                            norm_tok(bi);
+                        }
+                    }
+                }
+
+                // Exact sparse `ColumnMajorI2S` W_down across disjoint 128-row output strips
+                // (`chunk_step = 4` -> 20 balanced tasks for d=2560, 16 KB L1 tile handles 32 tokens in 1 pass!).
+                let n_chunks = d / 32;
+                let chunk_step = 4usize;
+                let strip_tasks = (n_chunks + chunk_step - 1) / chunk_step;
+                let ffn_slice = unsafe { &ffn_batch.as_slice()[..b * m] };
+                pool.parallel_for(strip_tasks, |_tid, t_idx| {
+                    let cs = t_idx * chunk_step;
+                    let ce = (cs + chunk_step).min(n_chunks);
+                    unsafe {
+                        down_cols.gemm_sparse_strip_raw(
+                            cs,
+                            ce,
+                            ffn_slice,
+                            b,
+                            proj_batch.as_mut_ptr(),
+                        );
+                    }
+                });
+            } else {
+                // Standard Dense SwiGLU Gate + Up
+                let acts_df = unsafe { &batch.acts_d_flat.as_slice()[..bpr_d * b] };
+                let acts_dtf = unsafe { &batch.acts_d_t_flat.as_slice()[..bpr_d * b] };
+                let acts_dq8 = if use_q8_0_gu {
+                    unsafe { &batch.acts_d_q8_0_flat.as_slice()[..bpr_d * b] }
+                } else {
+                    &[]
+                };
+
+                if let Some(ref gu_interleaved) = layer.w_gate_up_interleaved {
+                    // Interleaved in 8-group strips: combine `k_strips = 2` strips (32 row groups!)
+                    // into ONE GEMM call for 2x higher L1d activation reuse and zero heap allocs!
+                    let strip_g = 8usize;
+                    let n_strips = (m_groups + strip_g - 1) / strip_g;
+                    let k_strips = if b >= 256 { 1usize } else { 2usize };
+                    let n_tasks = (n_strips + k_strips - 1) / k_strips;
+
+                    pool.parallel_for(n_tasks, |_tid, t_idx| {
+                        let s0 = t_idx * k_strips;
+                        let s_end = (s0 + k_strips).min(n_strips);
+                        let num_s = s_end - s0;
+                        // All full 8-group strips except possibly last if m_groups % 8 != 0
+                        let base_rg = s0 * (2 * strip_g);
+                        let total_g_orig = ((s_end * strip_g).min(m_groups)) - (s0 * strip_g);
+                        let total_rg = 2 * total_g_orig;
+                        let need = total_rg * b;
+
+                        BATCH_OUT_TMP.with(|ot_cell| {
+                            let mut both = ot_cell.borrow_mut();
+                            if both.len() < need {
+                                both.resize(need, [0.0f32; 4]);
+                            }
+                            if use_q8_0_gu {
+                                gu_interleaved.gemm_row_groups_batch_flat_q8_0(
+                                    base_rg,
+                                    total_rg,
+                                    b,
+                                    acts_dq8,
+                                    &mut both[..need],
+                                );
+                            } else {
+                                gu_interleaved.gemm_row_groups_batch_flat(
+                                    base_rg,
+                                    total_rg,
+                                    b,
+                                    acts_df,
+                                    acts_dtf,
+                                    &mut both[..need],
+                                );
+                            }
+                            let mut local_rg = 0usize;
+                            for ls in 0..num_s {
+                                let gs = (s0 + ls) * strip_g;
+                                let cnt = (m_groups - gs).min(strip_g);
+                                let g_off = local_rg * b;
+                                let u_off = (local_rg + cnt) * b;
+                                let n_floats = cnt * b * 4;
+                                unsafe {
+                                    let g_f32 = std::slice::from_raw_parts_mut(
+                                        both.as_mut_ptr().add(g_off) as *mut f32,
+                                        n_floats,
+                                    );
+                                    let u_f32 = std::slice::from_raw_parts(
+                                        both.as_ptr().add(u_off) as *const f32,
+                                        n_floats,
+                                    );
+                                    if cfg.is_relu2 {
+                                        relu2_mul_inplace_f32(g_f32, u_f32);
+                                    } else {
+                                        silu_mul_inplace_f32(g_f32, u_f32);
+                                    }
+                                }
+                                for bi in 0..b {
+                                    let dst_base = unsafe { ffn_batch.as_mut_ptr().add(bi * m_stride + gs * 4) };
+                                    for j in 0..cnt {
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(
+                                                both[g_off + j * b + bi].as_ptr(),
+                                                dst_base.add(j * 4),
+                                                4,
+                                            );
+                                        }
+                                    }
+                                }
+                                local_rg += 2 * cnt;
+                            }
+                        });
+                    });
+                } else {
+                    let m_step = 16usize;
+                    let m_tasks = (m_groups + m_step - 1) / m_step;
+                    pool.parallel_for(m_tasks, |_tid, t_idx| {
+                        let gs = t_idx * m_step;
+                        let ge = (gs + m_step).min(m_groups);
+                        let cnt = ge - gs;
+                        let half = cnt * b;
+                        let need = 2 * half;
+                        BATCH_OUT_TMP.with(|ot_cell| {
+                            let mut both = ot_cell.borrow_mut();
+                            if both.len() < need {
+                                both.resize(need, [0.0f32; 4]);
+                            }
+                            let (vg, vu) = both[..need].split_at_mut(half);
+                            if use_q8_0_gu {
+                                layer.w_gate.gemm_row_groups_batch_flat_q8_0(
+                                    gs, cnt, b, acts_dq8, vg,
+                                );
+                                layer.w_up.gemm_row_groups_batch_flat_q8_0(
+                                    gs, cnt, b, acts_dq8, vu,
+                                );
+                            } else {
+                                layer.w_gate.gemm_row_groups_batch_flat(
+                                    gs, cnt, b, acts_df, acts_dtf, vg,
+                                );
+                                layer.w_up.gemm_row_groups_batch_flat(
+                                    gs, cnt, b, acts_df, acts_dtf, vu,
+                                );
+                            }
+                            unsafe {
+                                let n_floats = half * 4;
+                                let g_f32 = std::slice::from_raw_parts_mut(vg.as_mut_ptr() as *mut f32, n_floats);
+                                let u_f32 = std::slice::from_raw_parts(vu.as_ptr() as *const f32, n_floats);
+                                if cfg.is_relu2 {
+                                    relu2_mul_inplace_f32(g_f32, u_f32);
+                                } else {
+                                    silu_mul_inplace_f32(g_f32, u_f32);
+                                }
+                            }
+                            for bi in 0..b {
+                                let dst_base = unsafe { ffn_batch.as_mut_ptr().add(bi * m_stride + gs * 4) };
+                                for j in 0..cnt {
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            vg[j * b + bi].as_ptr(),
+                                            dst_base.add(j * 4),
+                                            4,
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    });
+                }
+
+                // Batched `ffn_sub_norm` + Quantize + Transpose -> Batched `W_down`
+                let prep_dn_tok = |bi: usize| {
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(ffn_batch.as_mut_ptr().add(bi * m_stride), m)
+                    };
+                    if let Some(ref sub_n) = layer.norms.ffn_sub_norm {
+                        rmsnorm_inplace(dst, sub_n, cfg.rms_eps);
+                    }
+                    if use_q8_0_down {
+                        quantize_scatter_q8_0(
+                            dst,
+                            bi,
+                            b,
+                            bpr_m,
+                            unsafe { batch.acts_m_q8_0_flat.as_mut_ptr() },
+                        );
+                    } else {
+                        quantize_scatter_q8k(
+                            dst,
+                            bi,
+                            b,
+                            bpr_m,
+                            unsafe { batch.acts_m_flat.as_mut_ptr() },
+                            unsafe { batch.acts_m_t_flat.as_mut_ptr() },
+                            dn_need_plain,
+                            dn_need_t,
+                        );
+                    }
+                };
+                if b >= 8 {
+                    pool.parallel_for(b, |_tid, bi| prep_dn_tok(bi));
+                } else {
+                    for bi in 0..b {
+                        prep_dn_tok(bi);
+                    }
+                }
+
+                let acts_mf = unsafe { &batch.acts_m_flat.as_slice()[..bpr_m * b] };
+                let acts_mtf = unsafe { &batch.acts_m_t_flat.as_slice()[..bpr_m * b] };
+                let acts_mq8 = if use_q8_0_down {
+                    unsafe { &batch.acts_m_q8_0_flat.as_slice()[..bpr_m * b] }
+                } else {
+                    &[]
+                };
+                pool.parallel_for(d_tasks, |_tid, t_idx| {
+                    let gs = t_idx * d_step;
+                    let ge = (gs + d_step).min(d_groups);
+                    let n = ge - gs;
+                    let need = n * b;
+                    BATCH_OUT_TMP.with(|ot_cell| {
+                        let mut out_tmp = ot_cell.borrow_mut();
+                        if out_tmp.len() < need {
+                            out_tmp.resize(need, [0.0f32; 4]);
+                        }
+                        if use_q8_0_down {
+                            layer.w_down.gemm_row_groups_batch_flat_q8_0(
+                                gs,
+                                n,
+                                b,
+                                acts_mq8,
+                                &mut out_tmp[..need],
+                            );
+                        } else {
+                            layer.w_down.gemm_row_groups_batch_flat(
+                                gs,
+                                n,
+                                b,
+                                acts_mf,
+                                acts_mtf,
+                                &mut out_tmp[..need],
+                            );
+                        }
+                        for bi in 0..b {
+                            let dst_base = unsafe { proj_batch.as_mut_ptr().add(bi * d_stride + gs * 4) };
+                            for j in 0..n {
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        out_tmp[j * b + bi].as_ptr(),
+                                        dst_base.add(j * 4),
+                                        4,
+                                    );
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+
+            // 7. Residual Add onto `xs` (parallel when b >= 8!)
+            let add_res_tok = |bi: usize| {
+                let x_mut =
+                    unsafe { std::slice::from_raw_parts_mut(xs.as_mut_ptr().add(bi * d), d) };
+                let p_src =
+                    unsafe { std::slice::from_raw_parts(proj_batch.as_mut_ptr().add(bi * d_stride), d) };
+                for i in 0..d {
+                    x_mut[i] += p_src[i];
+                }
+            };
+            if b >= 8 {
+                pool.parallel_for(b, |_tid, bi| add_res_tok(bi));
+            } else {
+                for bi in 0..b {
+                    add_res_tok(bi);
+                }
+            }
+        }
+    }
+}
+
+/// Context Suffix N-Gram Speculative Drafter (greedy-exact when paired with `speculative_verify_greedy`).
+pub struct SuffixDrafter {
+    pub max_draft: usize,
+}
+
+impl SuffixDrafter {
+    pub fn new(max_draft: usize) -> Self {
+        Self { max_draft }
+    }
+
+    pub fn propose(&self, history: &[u32]) -> Vec<u32> {
+        let n = history.len();
+        if n < 4 || self.max_draft == 0 {
+            return Vec::new();
+        }
+        // High-confidence 4-gram and 3-gram suffix match (~80%+ acceptance rate, zero wasted compute on 2-grams)
+        for pat_len in [4usize, 3usize] {
+            if n <= pat_len + 1 {
+                continue;
+            }
+            let needle = &history[n - pat_len..];
+            let search_end = n - pat_len - 1;
+            for i in (0..search_end).rev() {
+                if &history[i..i + pat_len] == needle {
+                    let match_next = i + pat_len;
+                    let avail = (n - match_next).min(self.max_draft);
+                    if avail > 0 {
+                        return history[match_next..match_next + avail].to_vec();
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+}
+
+/// Online-softmax attention of one query head over `seq_len` cached keys
+/// (key/value `t` at `base + t * stride`). Single-token decode and speculative verification
+/// both use exactly this operation order, so verification reproduces decode bit for bit.
+#[inline]
+fn attention_online_head(
+    q: &[f32],
+    kv: &KvCache,
+    base: usize,
+    stride: usize,
+    seq_len: usize,
+    scale: f32,
+    out: &mut [f32],
+) {
+    let hd = q.len();
+    out.fill(0.0);
+    let mut max_score = f32::NEG_INFINITY;
+    let mut sum_exp = 0.0f32;
+    for t in 0..seq_len {
+        let off = base + t * stride;
+        let score = dot_f32_f16(q, &kv.k[off..off + hd]) * scale;
+        let v_f16 = &kv.v[off..off + hd];
+        if score > max_score {
+            let rescale = (max_score - score).exp();
+            if sum_exp > 0.0 {
+                for val in out.iter_mut() {
+                    *val *= rescale;
+                }
+            }
+            sum_exp = sum_exp * rescale + 1.0;
+            max_score = score;
+            axpy_f16_to_f32(1.0, v_f16, out);
+        } else {
+            let w = (score - max_score).exp();
+            sum_exp += w;
+            axpy_f16_to_f32(w, v_f16, out);
+        }
+    }
+    let inv_sum = 1.0 / sum_exp;
+    for val in out.iter_mut() {
+        *val *= inv_sum;
+    }
+}
+
+fn read_layer_norms(
+    gguf: &GgufFile,
+    file: &mut File,
+    l: usize,
+    cfg: &ModelConfig,
+) -> io::Result<LayerNorms> {
+    let check_len = |name: &str, v: Vec<f32>, expected: usize| -> io::Result<Vec<f32>> {
+        if v.len() != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Tensor {name} length {} != expected {expected}", v.len()),
+            ));
+        }
+        Ok(v)
+    };
+    let read_opt = |gguf: &GgufFile, file: &mut File, name: String, expected: usize| -> io::Result<Option<Vec<f32>>> {
+        if gguf.tensors.contains_key(&name) {
+            let v = gguf.read_tensor_f32(file, &name)?;
+            Ok(Some(check_len(&name, v, expected)?))
+        } else {
+            Ok(None)
+        }
+    };
+
+    let an_name = format!("blk.{l}.attn_norm.weight");
+    let fn_name = format!("blk.{l}.ffn_norm.weight");
+    let attn_norm = check_len(&an_name, gguf.read_tensor_f32(file, &an_name)?, cfg.hidden_size)?;
+    let ffn_norm = check_len(&fn_name, gguf.read_tensor_f32(file, &fn_name)?, cfg.hidden_size)?;
+    let q_norm = read_opt(gguf, file, format!("blk.{l}.attn_q_norm.weight"), cfg.head_dim)?;
+    let k_norm = read_opt(gguf, file, format!("blk.{l}.attn_k_norm.weight"), cfg.head_dim)?;
+    let q_bias = read_opt(gguf, file, format!("blk.{l}.attn_q.bias"), cfg.q_dim)?;
+    let k_bias = read_opt(gguf, file, format!("blk.{l}.attn_k.bias"), cfg.kv_dim)?;
+    let v_bias = read_opt(gguf, file, format!("blk.{l}.attn_v.bias"), cfg.kv_dim)?;
+    let attn_sub_norm = read_opt(gguf, file, format!("blk.{l}.attn_sub_norm.weight"), cfg.q_dim)?;
+    let ffn_sub_norm = read_opt(gguf, file, format!("blk.{l}.ffn_sub_norm.weight"), cfg.intermediate_size)?;
+    Ok(LayerNorms {
+        attn_norm,
+        q_norm,
+        k_norm,
+        q_bias,
+        k_bias,
+        v_bias,
+        attn_sub_norm,
+        ffn_norm,
+        ffn_sub_norm,
+    })
+}
+
+fn load_tiled(
+    gguf: &GgufFile,
+    file: &mut File,
+    name: &str,
+    prefer_q4: bool,
+) -> io::Result<TiledMatrix> {
+    let info = gguf
+        .tensors
+        .get(name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("Missing {name}")))?;
+    let raw = gguf.read_tensor_bytes(file, name)?;
+    Ok(TiledMatrix::from_gguf_raw(
+        &raw,
+        info.ggml_type,
+        info.rows(),
+        info.cols(),
+        prefer_q4,
+    ))
+}
+
+fn load_tiled_q4_stream(
+    gguf: &GgufFile,
+    file: &mut File,
+    name: &str,
+) -> io::Result<TiledMatrix> {
+    let info = gguf
+        .tensors
+        .get(name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("Missing {name}")))?;
+    let raw = gguf.read_tensor_bytes(file, name)?;
+    Ok(TiledMatrix::pack_q4_from_raw(
+        &raw,
+        info.ggml_type,
+        info.rows(),
+        info.cols(),
+    ))
+}
+
+#[inline]
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+/// Builds a 64-byte cache-aligned `.beestream` validation header containing magic, format version,
+/// model geometry, source GGUF size, and an FNV-1a content fingerprint over the GGUF tensor table
+/// plus the first and last 64 KiB of the GGUF file (prevents stale cache reuse on modified models).
+fn build_beestream_header(
+    gguf: &GgufFile,
+    file: &mut File,
+    cfg: &ModelConfig,
+    layer_chunk_bytes: usize,
+) -> io::Result<[u8; BEESTREAM_HEADER_BYTES]> {
+    let file_size = file.metadata()?.len();
+    let mut fp = 0xCBF2_9CE4_8422_2325u64;
+    fp = fnv1a_update(fp, &file_size.to_le_bytes());
+    fp = fnv1a_update(fp, &(gguf.tensors.len() as u64).to_le_bytes());
+
+    let mut tensor_keys: Vec<&String> = gguf.tensors.keys().collect();
+    tensor_keys.sort();
+    for key in tensor_keys {
+        let t = &gguf.tensors[key];
+        fp = fnv1a_update(fp, key.as_bytes());
+        fp = fnv1a_update(fp, &(t.ggml_type as u32).to_le_bytes());
+        fp = fnv1a_update(fp, &t.rel_offset.to_le_bytes());
+        for &dim in &t.dims {
+            fp = fnv1a_update(fp, &dim.to_le_bytes());
+        }
+    }
+
+    // Hash first 64 KiB and last 64 KiB of the GGUF file so weight/metadata edits invalidate the cache
+    let sample_len = (64 * 1024usize).min(file_size as usize);
+    let mut sample = vec![0u8; sample_len];
+    if sample_len > 0 {
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut sample)?;
+        fp = fnv1a_update(fp, &sample);
+        if file_size as usize > sample_len {
+            file.seek(SeekFrom::Start(file_size - sample_len as u64))?;
+            file.read_exact(&mut sample)?;
+            fp = fnv1a_update(fp, &sample);
+        }
+    }
+
+    let mut hdr = [0u8; BEESTREAM_HEADER_BYTES];
+    hdr[0..8].copy_from_slice(BEESTREAM_MAGIC);
+    hdr[8..12].copy_from_slice(&BEESTREAM_VERSION.to_le_bytes());
+    hdr[12..16].copy_from_slice(&(cfg.num_layers as u32).to_le_bytes());
+    hdr[16..20].copy_from_slice(&(cfg.hidden_size as u32).to_le_bytes());
+    hdr[20..24].copy_from_slice(&(cfg.intermediate_size as u32).to_le_bytes());
+    hdr[24..28].copy_from_slice(&(cfg.q_dim as u32).to_le_bytes());
+    hdr[28..32].copy_from_slice(&(cfg.kv_dim as u32).to_le_bytes());
+    hdr[32..40].copy_from_slice(&file_size.to_le_bytes());
+    hdr[40..48].copy_from_slice(&fp.to_le_bytes());
+    hdr[48..56].copy_from_slice(&(layer_chunk_bytes as u64).to_le_bytes());
+    Ok(hdr)
+}
+
+fn verify_beestream_cache(
+    pack_path: &Path,
+    expected_file_size: u64,
+    expected_header: &[u8; BEESTREAM_HEADER_BYTES],
+) -> bool {
+    let Ok(mut f) = File::open(pack_path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if meta.len() != expected_file_size {
+        return false;
+    }
+    let mut on_disk = [0u8; BEESTREAM_HEADER_BYTES];
+    if f.read_exact(&mut on_disk).is_err() {
+        return false;
+    }
+    &on_disk == expected_header
+}

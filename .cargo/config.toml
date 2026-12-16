@@ -1,0 +1,4 @@
+# Portable x86-64 / cross-CPU release build.
+# AVX2 / FMA / F16C micro-kernels are selected dynamically at runtime via
+# `is_x86_feature_detected!` in `src/simd.rs` and `src/tmac.rs`, so the same
+# binary runs cleanly on both older CPUs (scalar fallback) and modern CPUs.

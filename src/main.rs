@@ -1632,16 +1632,18 @@ fn open_desktop_app_window(url: &str) {
     }
 }
 
-/// Page shown in the app window while the model is still loading; it reloads itself every
-/// second until the real web UI answers. Matches `#111112` matte theme and app favicon.
+/// Page shown in the app window while the model is still loading; silently polls
+/// `/api/beebit/status` via fetch (zero page-reload flicker) and swaps in `/` once ready.
 const LOADING_PAGE: &str = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>BeeBit</title>\
 <link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Crect x='2' y='2' width='60' height='60' rx='14' fill='%23141417' stroke='%232c2c33' stroke-width='2'/%3E%3Cg transform='translate(0,1)'%3E%3Cpath d='M25 25C24 14 33 9 43 11C42 20 35 26 25 25Z' fill='%23ececef'/%3E%3Cpath d='M12.5 42.5L21.5 29H31.5L22.5 42.5H12.5Z' fill='%23ececef'/%3E%3Cpath d='M26 42.5L35 29H43L34 42.5H26Z' fill='%23d49b2a'/%3E%3Cpath d='M37.5 42.5L46.5 29H51C53.7 29 55 32 53.3 34.2L47.3 42.5H37.5Z' fill='%23ececef'/%3E%3Cpolygon points='8.5,49.5 11.4,45.1 19.2,45.1' fill='%23ececef'/%3E%3C/g%3E%3C/svg%3E\">\
-<meta http-equiv=\"refresh\" content=\"1\"><style>html,body{height:100%;margin:0;background:#111112;\
+<style>html,body{height:100%;margin:0;background:#111112;\
 color:#ececef;font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',system-ui,sans-serif;display:flex;align-items:center;\
 justify-content:center}.b{text-align:center}.s{width:30px;height:30px;margin:0 auto 16px;\
 border:2.5px solid #26262a;border-top-color:#d49b2a;border-radius:50%;animation:r .9s linear infinite}\
 @keyframes r{to{transform:rotate(360deg)}}h2{margin:0 0 6px;font-size:17px;font-weight:600}p{margin:0;color:#8a8a93;font-size:13px;font-family:ui-monospace,Consolas,monospace}</style></head><body>\
-<div class=\"b\"><div class=\"s\"></div><h2>BeeBit</h2><p>Loading model...</p></div></body></html>";
+<div class=\"b\"><div class=\"s\"></div><h2>BeeBit</h2><p>Loading model...</p></div>\
+<script>(function p(){fetch('/api/beebit/status',{cache:'no-store'}).then(function(r){if(r.ok)location.replace('/');else setTimeout(p,350);}).catch(function(){setTimeout(p,350);});})();</script>\
+</body></html>";
 
 /// Answers every request with `LOADING_PAGE` (or 503 for API calls) until `loading` is false.
 fn serve_loading_page(

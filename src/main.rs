@@ -36,9 +36,81 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+/// Set when `beebit.exe` was started by double-clicking it in Explorer (its console window
+/// closes as soon as the process exits, so errors must wait for a key press).
+static DOUBLE_CLICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn is_double_clicked() -> bool {
+    DOUBLE_CLICKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// True when this process owns its console alone, i.e. it was launched from Explorer and not
+/// from an existing PowerShell / cmd window.
+#[cfg(windows)]
+fn launched_from_explorer() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    }
+    let mut pids = [0u32; 4];
+    // SAFETY: the buffer is valid for `pids.len()` u32 entries.
+    let n = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+    n == 1
+}
+
+#[cfg(not(windows))]
+fn launched_from_explorer() -> bool {
+    false
+}
+
+fn wait_for_enter() {
+    eprint!("\nPress Enter to close this window...");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
+}
+
 fn die(msg: &str) -> ! {
     eprintln!("Error: {msg}");
+    if is_double_clicked() {
+        wait_for_enter();
+    }
     std::process::exit(1);
+}
+
+/// Double-click start: no arguments, own console window. Starts the local server and opens
+/// the web app, offering to download a small model on first run.
+fn cmd_double_click() {
+    DOUBLE_CLICKED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        wait_for_enter();
+    }));
+
+    eprintln!("BeeBit {} - offline AI engine", env!("CARGO_PKG_VERSION"));
+    eprintln!("Keep this window open while you use BeeBit. Close it to stop BeeBit.\n");
+
+    if discover_local_models(None).is_empty() {
+        let spec = "qwen3-0.6b";
+        let size_mib = lookup_catalog(spec).map(|c| c.size_bytes / (1024 * 1024)).unwrap_or(365);
+        let dir = default_models_dir();
+        eprintln!("No model found in {}.", dir.display());
+        eprint!("Download the small starter model {spec} ({size_mib} MiB) now? [Y/n] ");
+        let _ = io::stderr().flush();
+        let mut answer = String::new();
+        let _ = io::stdin().read_line(&mut answer);
+        let answer = answer.trim().to_ascii_lowercase();
+        if !(answer.is_empty() || answer == "y" || answer == "yes") {
+            eprintln!("\nNo model, nothing to run. Put a .gguf file into {} and start BeeBit again.", dir.display());
+            wait_for_enter();
+            return;
+        }
+        or_die(pull_model_with_opts(spec, &dir, false, false), "Model download failed");
+        eprintln!();
+    }
+
+    cmd_app(&[]);
 }
 
 fn or_die<T, E: Display>(res: Result<T, E>, ctx: &str) -> T {
@@ -66,6 +138,10 @@ fn parse_arg<T: FromStr>(args: &[String], i: &mut usize, flag: &str) -> T {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.len() < 2 && launched_from_explorer() {
+        cmd_double_click();
+        return;
+    }
     if args.len() < 2 || args[1] == "--help" || args[1] == "-h" {
         print_usage();
         return;
@@ -516,6 +592,9 @@ impl CliOpts {
         if opts.model_path.is_empty() {
             eprintln!("Error: missing -m <model.gguf> (and no local .gguf found in models directory)");
             print_usage();
+            if is_double_clicked() {
+                wait_for_enter();
+            }
             std::process::exit(1);
         }
         opts

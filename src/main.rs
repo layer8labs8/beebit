@@ -33,6 +33,7 @@ use std::env;
 use std::fmt::Display;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
@@ -1594,24 +1595,80 @@ fn open_desktop_app_window(url: &str) {
     }
 }
 
+/// Page shown in the app window while the model is still loading; it reloads itself every
+/// second until the real web UI answers.
+const LOADING_PAGE: &str = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>BeeBit</title>\
+<meta http-equiv=\"refresh\" content=\"1\"><style>html,body{height:100%;margin:0;background:#0b0e14;\
+color:#ececef;font-family:'Segoe UI',system-ui,sans-serif;display:flex;align-items:center;\
+justify-content:center}.b{text-align:center}.s{width:34px;height:34px;margin:0 auto 18px;\
+border:3px solid #2c2c33;border-top-color:#d49b2a;border-radius:50%;animation:r .9s linear infinite}\
+@keyframes r{to{transform:rotate(360deg)}}p{color:#9a9aa3;font-size:14px}</style></head><body>\
+<div class=\"b\"><div class=\"s\"></div><h2>BeeBit</h2><p>Loading model...</p></div></body></html>";
+
+/// Answers every request with `LOADING_PAGE` (or 503 for API calls) until `loading` is false.
+fn serve_loading_page(listener: std::net::TcpListener, loading: Arc<std::sync::atomic::AtomicBool>) {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+    if listener.set_nonblocking(true).is_err() {
+        return;
+    }
+    while loading.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let is_page = head.starts_with("GET / ") || head.starts_with("GET /index.html ");
+                let (status, ctype, body) = if is_page {
+                    ("200 OK", "text/html; charset=utf-8", LOADING_PAGE)
+                } else {
+                    ("503 Service Unavailable", "application/json", "{\"error\":\"model is loading\"}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nRetry-After: 1\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(30)),
+            Err(_) => std::thread::sleep(Duration::from_millis(30)),
+        }
+    }
+}
+
 fn cmd_app(args: &[String]) {
     let opts = CliOpts::parse_allow_auto_model(args);
-    let (state, host, port) = build_server_state(opts);
-    let preferred = format!("{host}:{port}");
+    // Bind and open the window first, then load the model: the window shows a loading page
+    // right away instead of appearing only after the model is in RAM.
+    let preferred = format!("{}:{}", opts.host, opts.port);
     let listener = std::net::TcpListener::bind(&preferred)
-        .or_else(|_| std::net::TcpListener::bind(format!("{host}:0")));
+        .or_else(|_| std::net::TcpListener::bind(format!("{}:0", opts.host)));
     let listener = or_die(listener, "Failed to bind BeeBit desktop app port");
     let bound_addr = listener
         .local_addr()
         .map(|a| a.to_string())
         .unwrap_or(preferred);
     let url = format!("http://{bound_addr}/");
+
+    let loading = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let loader = listener.try_clone().ok().map(|l| {
+        let flag = Arc::clone(&loading);
+        std::thread::spawn(move || serve_loading_page(l, flag))
+    });
     eprintln!("[BeeBit App] Opening desktop window -> {url}");
     let url_launch = url.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(250));
-        open_desktop_app_window(&url_launch);
-    });
+    std::thread::spawn(move || open_desktop_app_window(&url_launch));
+
+    let (state, _host, _port) = build_server_state(opts);
+
+    loading.store(false, std::sync::atomic::Ordering::Release);
+    if let Some(t) = loader {
+        let _ = t.join();
+    }
+    // The clone shares the socket, so its non-blocking mode must be undone for the real server.
+    or_die(listener.set_nonblocking(false), "Failed to reset BeeBit app socket");
     or_die(
         run_server_with_listener(listener, &bound_addr, state),
         "BeeBit app server failed",

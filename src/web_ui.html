@@ -250,6 +250,35 @@
     padding: 1px 5px;
     border-radius: 4px;
   }
+  .math-block {
+    margin: 10px 0;
+    padding: 10px 14px;
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-family: var(--font-mono);
+    font-size: 13.5px;
+    color: var(--text);
+    overflow-x: auto;
+    text-align: center;
+  }
+  .math-inline {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    color: #f3f3f7;
+    background: rgba(255, 255, 255, 0.04);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .math-boxed {
+    display: inline-block;
+    padding: 3px 10px;
+    border: 1.5px solid var(--amber);
+    border-radius: 6px;
+    color: #f4d081;
+    font-weight: 600;
+    background: rgba(212, 155, 42, 0.08);
+  }
   .code-block {
     margin: 10px 0;
     background: var(--code-bg);
@@ -713,6 +742,9 @@ function renderMarkdown(text) {
         if (!trimmed) continue;
         if (/^#{1,3}\s+/.test(trimmed)) {
           html += '<h3>' + formatInline(trimmed.replace(/^#{1,3}\s+/, '')) + '</h3>';
+        } else if (/^\$\$[\s\S]*\$\$$/.test(trimmed) || /^\\\[[\s\S]*\\\]$/.test(trimmed)) {
+          const inner = trimmed.replace(/^\$\$|\$\$$|^\\\[|\\\]$/g, '').trim();
+          html += '<div class="math-block">' + formatMathExpr(inner) + '</div>';
         } else if (trimmed.split('\n').every(l => !l.trim() || /^[-*]\s+/.test(l))) {
           const items = trimmed.split('\n').filter(l => l.trim()).map(l => '<li>' + formatInline(l.replace(/^[-*]\s+/, '')) + '</li>').join('');
           html += '<ul>' + items + '</ul>';
@@ -732,11 +764,42 @@ function renderMarkdown(text) {
   }
   return html || '<p></p>';
 }
+function formatMathExpr(raw) {
+  let m = escapeHtml((raw || '').trim());
+  m = m.replace(/\\text\{([^{}]*)\}/g, '$1');
+  m = m.replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '($1 / $2)');
+  m = m.replace(/\\sqrt\{([^{}]+)\}/g, '√($1)');
+  m = m.replace(/\\times\b/g, '×').replace(/\\div\b/g, '÷').replace(/\\cdot\b/g, '·');
+  m = m.replace(/\\pm\b/g, '±').replace(/\\leq?\b/g, '≤').replace(/\\geq?\b/g, '≥');
+  m = m.replace(/\\neq?\b/g, '≠').replace(/\\approx\b/g, '≈').replace(/\\infty\b/g, '∞');
+  m = m.replace(/\\pi\b/g, 'π').replace(/\\left|\\right/g, '');
+  m = m.replace(/\\boxed\{([^{}]+)\}/g, '<span class="math-boxed">$1</span>');
+  return m.replace(/\s+/g, ' ').trim();
+}
 function formatInline(s) {
-  let x = escapeHtml(s);
+  const mathSlots = [];
+  let pre = s.replace(/\$\$([^$]+?)\$\$/g, (_, inner) => {
+    const id = mathSlots.length;
+    mathSlots.push('<span class="math-inline">' + formatMathExpr(inner) + '</span>');
+    return '\x00M' + id + '\x00';
+  });
+  pre = pre.replace(/\\\((.+?)\\\)/g, (_, inner) => {
+    const id = mathSlots.length;
+    mathSlots.push('<span class="math-inline">' + formatMathExpr(inner) + '</span>');
+    return '\x00M' + id + '\x00';
+  });
+  pre = pre.replace(/\$([^\n$]{1,140}?)\$/g, (full, inner) => {
+    const t = inner.trim();
+    if (!t || (!/[\\=+\-*/^_{}()]/.test(t) && /\s/.test(t))) return full;
+    const id = mathSlots.length;
+    mathSlots.push('<span class="math-inline">' + formatMathExpr(t) + '</span>');
+    return '\x00M' + id + '\x00';
+  });
+  let x = escapeHtml(pre);
   x = x.replace(/`([^`]+)`/g, '<code class="inline">$1</code>');
   x = x.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   x = x.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+  x = x.replace(/\x00M(\d+)\x00/g, (_, idx) => mathSlots[Number(idx)] || '');
   return x;
 }
 

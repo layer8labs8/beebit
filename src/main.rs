@@ -1239,7 +1239,9 @@ fn cmd_ppl(args: &[String]) {
         "Failed to build engine",
     );
 
-    let tokens = tokenizer.encode(&text);
+    // Like llama.cpp's llama-perplexity: tokenize the whole text with the model's BOS rule, so
+    // chunk boundaries (and therefore the scored tokens) match llama.cpp exactly.
+    let tokens = encode_prompt_for_model(&tokenizer, &text, false);
     let n_chunks = (tokens.len() / n_ctx).min(max_chunks);
     if n_chunks == 0 {
         die(&format!(

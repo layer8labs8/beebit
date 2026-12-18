@@ -228,8 +228,8 @@ Run `beebit pull --list` to view built-in SHA-256 verified short names:
 
 `beebit serve [model] [--models-dir <dir>] [--port 11434] [--host 127.0.0.1] [--thermal balanced] [--allow-origin <url>] [--api-key <key>]`
 
-- **OpenAI API:** `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` (JSON + UTF-8-safe SSE streaming)
-- **Ollama API (with live dynamic model switching):** `HEAD /`, `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show`, `POST /api/chat`, `POST /api/generate`
+- **OpenAI API:** `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` (JSON + UTF-8-safe SSE streaming), `POST /v1/embeddings`
+- **Ollama API (with live dynamic model switching):** `HEAD /`, `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show`, `POST /api/chat`, `POST /api/generate`, `POST /api/embed`, `POST /api/embeddings`
 - **Desktop Controls & Telemetry:** `GET /api/beebit/status`, `POST /api/beebit/thermal`, `POST /api/beebit/select`, `POST /api/beebit/gpu`, `POST /api/beebit/browse` *(loopback-only)*, `GET /api/beebit/catalog`, `POST /api/beebit/hf`, `POST /api/beebit/pull`, `GET /api/beebit/pull/status`
 - **Security defaults ([SECURITY.md](SECURITY.md)):**
   - **DNS rebinding guard:** validates HTTP `Host` headers on every request (allows `localhost`, `*.localhost` e.g. `beebit.localhost`, `127.0.0.1`, `[::1]`, the socket's bound LAN IP, and `--allow-origin` hosts; rejects unknown hosts with `403`).
@@ -301,7 +301,8 @@ Samples: [C](examples/c/main.c) · [Python `ctypes`](examples/python/ctypes_dll.
 - **Large-model memory bandwidth:** On 7B–8B models, single-token CPU decode is RAM-bandwidth bound (`~3–4 tok/s` on 4-vCPU Xeon, matching Ollama at `t=0.8`); draft-model speculative decoding (`0.6B -> 4B/8B`) is the planned lever for higher decode speed.
 - **Prefill gaps on specific formats:** `Q5_K` `pp512` (`-16%` to `-25%` vs `llama.cpp`) and BitNet `I2_S` `pp512` (`-20%` vs `bitnet.cpp`) trail their decode gains (`+24%` to `+67%`).
 - **Model families:** Gemma, Phi, Mistral, and MoE architectures are planned for `v1.0+` (see [ROADMAP.md](ROADMAP.md)).
-- **No embeddings endpoint yet:** `/v1/embeddings` and `/api/embeddings` are planned for `v1.0`.
+- **Embeddings:** last-token pooled and L2-normalised (the method used by `Qwen3-Embedding`). Chat models also return vectors, but use a dedicated embedding model for search/RAG quality.
+- **Long chats:** when a conversation no longer fits the context window (`-c`, default 2048), the oldest messages are dropped automatically (system prompt and latest message are kept).
 - **Full-precision weights:** `F16`/`BF16`/`F32` GGUF models load cleanly and pack into 8-bit `Q8` tiles in RAM (negligible PPL difference, 2–4× smaller RAM); native unquantized float matmul kernels are not implemented.
 
 ---

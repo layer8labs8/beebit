@@ -822,6 +822,13 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }
         ("POST", "/api/show") => handle_ollama_show(&mut stream, body_str, shared, cors_ref),
+        ("POST", "/v1/embeddings") => {
+            handle_embeddings(&mut stream, body_str, shared, cors_ref, EmbedApi::OpenAi)
+        }
+        ("POST", "/api/embed") => handle_embeddings(&mut stream, body_str, shared, cors_ref, EmbedApi::OllamaEmbed),
+        ("POST", "/api/embeddings") => {
+            handle_embeddings(&mut stream, body_str, shared, cors_ref, EmbedApi::OllamaLegacy)
+        }
         ("POST", "/v1/chat/completions") => {
             handle_openai_chat(&mut stream, body_str, shared, cors_ref)
         }
@@ -839,6 +846,119 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
         }
         _ => write_json_error(&mut stream, "404 Not Found", "Endpoint not found", cors_ref),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmbedApi {
+    /// `POST /v1/embeddings` (`input`: string or array) -> `data[].embedding`
+    OpenAi,
+    /// `POST /api/embed` (`input`: string or array) -> `embeddings[][]`
+    OllamaEmbed,
+    /// `POST /api/embeddings` (`prompt`: string) -> `embedding[]`
+    OllamaLegacy,
+}
+
+fn format_f32_array(v: &[f32]) -> String {
+    let mut out = String::with_capacity(v.len() * 12 + 2);
+    out.push('[');
+    for (i, x) in v.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if x.is_finite() {
+            out.push_str(&format!("{x}"));
+        } else {
+            out.push('0');
+        }
+    }
+    out.push(']');
+    out
+}
+
+/// Embeddings for OpenAI- and Ollama-style clients: last-token pooled, L2-normalised hidden
+/// states of the loaded model (best with an embedding model such as Qwen3-Embedding).
+fn handle_embeddings(
+    stream: &mut TcpStream,
+    body: &str,
+    shared: Arc<Mutex<ServerState>>,
+    cors_origin: Option<&str>,
+    api: EmbedApi,
+) -> std::io::Result<()> {
+    if !validate_json_object(body) {
+        return write_json_error(stream, "400 Bad Request", "Invalid JSON", cors_origin);
+    }
+    let inputs = match api {
+        EmbedApi::OllamaLegacy => json_get_string(body, "prompt").into_iter().collect::<Vec<_>>(),
+        _ => json_get_string_or_array(body, "input"),
+    };
+    if inputs.is_empty() {
+        let field = if api == EmbedApi::OllamaLegacy { "prompt" } else { "input" };
+        return write_json_error(
+            stream,
+            "400 Bad Request",
+            &format!("Missing '{field}' (a string or an array of strings)"),
+            cors_origin,
+        );
+    }
+    if inputs.len() > 256 {
+        return write_json_error(stream, "400 Bad Request", "At most 256 inputs per request", cors_origin);
+    }
+    let req_model = json_get_string(body, "model");
+    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(msg) = st.ensure_model_loaded(req_model.as_deref()) {
+        return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
+    }
+    let mut vectors = Vec::with_capacity(inputs.len());
+    let mut total_tokens = 0usize;
+    for text in &inputs {
+        let mut ids = st.tokenizer.encode(text);
+        if st.tokenizer.add_bos_token {
+            if let Some(bos) = st.tokenizer.bos_token_id {
+                if ids.first().copied() != Some(bos) {
+                    ids.insert(0, bos);
+                }
+            }
+        }
+        if st.tokenizer.add_eos_token && ids.last().copied() != Some(st.tokenizer.eos_token_id) {
+            ids.push(st.tokenizer.eos_token_id);
+        }
+        if ids.is_empty() {
+            ids.push(st.tokenizer.bos_token_id.unwrap_or(st.tokenizer.eos_token_id));
+        }
+        total_tokens += ids.len().min(st.engine.cfg.max_seq_len);
+        let ServerState { engine, kv, scratch, pool, mode, .. } = &mut *st;
+        pool.enter_burst();
+        let v = engine.embed_last_token(&ids, kv, scratch, pool, *mode);
+        pool.exit_burst();
+        vectors.push(v);
+    }
+    let model_name = json_escape(&st.model_name);
+    drop(st);
+
+    let json = match api {
+        EmbedApi::OpenAi => {
+            let data: Vec<String> = vectors
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    format!("{{\"object\":\"embedding\",\"index\":{i},\"embedding\":{}}}", format_f32_array(v))
+                })
+                .collect();
+            format!(
+                "{{\"object\":\"list\",\"data\":[{}],\"model\":\"{model_name}\",\"usage\":{{\"prompt_tokens\":{total_tokens},\"total_tokens\":{total_tokens}}}}}",
+                data.join(",")
+            )
+        }
+        EmbedApi::OllamaEmbed => {
+            let rows: Vec<String> = vectors.iter().map(|v| format_f32_array(v)).collect();
+            format!(
+                "{{\"model\":\"{model_name}\",\"embeddings\":[{}],\"prompt_eval_count\":{total_tokens}}}",
+                rows.join(",")
+            )
+        }
+        EmbedApi::OllamaLegacy => format!("{{\"embedding\":{}}}", format_f32_array(&vectors[0])),
+    };
+    write_response(stream, "200 OK", "application/json", &json, cors_origin)
 }
 
 fn handle_ollama_show(

@@ -67,6 +67,8 @@ pub struct BpeTokenizer {
     pub char_to_byte: HashMap<char, u8>,
     pub bos_token_id: Option<u32>,
     pub add_bos_token: bool,
+    /// GGUF `tokenizer.ggml.add_eos_token` (set by embedding models such as Qwen3-Embedding).
+    pub add_eos_token: bool,
     pub eos_token_id: u32,
     pub eot_token_id: u32,
     pub stop_tokens: Vec<u32>,
@@ -138,6 +140,12 @@ impl BpeTokenizer {
             .get("tokenizer.ggml.add_bos_token")
             .and_then(|v| v.as_bool());
 
+        let add_eos_token = gguf
+            .metadata
+            .get("tokenizer.ggml.add_eos_token")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
         let eos_token_id = gguf
             .metadata
             .get("tokenizer.ggml.eos_token_id")
@@ -196,6 +204,7 @@ impl BpeTokenizer {
             char_to_byte,
             bos_token_id,
             add_bos_token,
+            add_eos_token,
             eos_token_id,
             eot_token_id,
             stop_tokens,

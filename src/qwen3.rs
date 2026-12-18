@@ -1707,6 +1707,35 @@ impl Qwen3Engine {
         accepted
     }
 
+    /// Sentence embedding of `tokens`: hidden state of the last token after the final norm,
+    /// L2-normalised (last-token pooling, as used by Qwen3-Embedding). Overwrites `kv` from
+    /// position 0. Input longer than the context window is truncated to its first tokens.
+    pub fn embed_last_token(
+        &self,
+        tokens: &[u32],
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+        mode: EngineMode,
+    ) -> Vec<f32> {
+        let n = tokens.len().min(self.cfg.max_seq_len);
+        if n == 0 {
+            return vec![0.0; self.cfg.hidden_size];
+        }
+        if n > 1 {
+            self.prefill_hidden_only(&tokens[..n - 1], 0, kv, scratch, pool, mode);
+        }
+        self.forward_hidden(tokens[n - 1], n - 1, kv, scratch, pool, mode);
+        let mut out = vec![0.0f32; self.cfg.hidden_size];
+        rmsnorm(&scratch.x, &self.output_norm, self.cfg.rms_eps, &mut out);
+        let norm = out.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>().sqrt();
+        if norm > 0.0 {
+            let inv = (1.0 / norm) as f32;
+            out.iter_mut().for_each(|v| *v *= inv);
+        }
+        out
+    }
+
     pub fn forward_hidden(
         &self,
         token_id: u32,

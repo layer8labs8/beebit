@@ -28,6 +28,9 @@ pub struct FastLmHead {
     /// Block-major `[b in 0..blocks_per_row][rg in 0..padded_vocab/4]` `Tile4x256Q2` slabs.
     pub block_q2_tiles: Vec<AlignedBytes>,
     pub residual_norms: Vec<f32>,
+    /// Token ids that are always scored exactly (special/control tokens such as `<|im_end|>` or
+    /// `</tool_call>`): their rows are rare in training, so the 2-bit sketch can miss them.
+    pub always_verify: Vec<u32>,
 }
 
 struct SyncMutVec<T>(UnsafeCell<Vec<T>>);
@@ -66,6 +69,7 @@ impl FastLmHead {
             padded_vocab: 0,
             block_q2_tiles: Vec::new(),
             residual_norms: Vec::new(),
+            always_verify: Vec::new(),
         }
     }
 
@@ -133,6 +137,7 @@ impl FastLmHead {
             padded_vocab,
             block_q2_tiles: slabs_sync.into_inner(),
             residual_norms: norms_sync.into_inner(),
+            always_verify: Vec::new(),
         }
     }
 
@@ -255,6 +260,14 @@ impl FastLmHead {
         if merged.len() > eff_verify {
             merged.select_nth_unstable_by(eff_verify, |a, b| b.1.total_cmp(&a.1));
             merged.truncate(eff_verify);
+        }
+        if !self.always_verify.is_empty() {
+            let have: std::collections::HashSet<u32> = merged.iter().map(|c| c.0).collect();
+            for &id in &self.always_verify {
+                if (id as usize) < self.vocab_size && !have.contains(&id) {
+                    merged.push((id, f32::NEG_INFINITY));
+                }
+            }
         }
 
         let n_cand = merged.len();

@@ -667,6 +667,21 @@ pub struct Qwen3Engine {
     pub streamed_layer_bytes_per_token: usize,
 }
 
+/// Control and user-defined token ids from GGUF `tokenizer.ggml.token_type` (types 3 and 4),
+/// capped at 1024: chat-format tokens the fast LM head must always score exactly.
+fn special_token_ids(gguf: &GgufFile) -> Vec<u32> {
+    match gguf.metadata.get("tokenizer.ggml.token_type") {
+        Some(crate::gguf::MetadataValue::ArrayI32(types)) => types
+            .iter()
+            .enumerate()
+            .filter(|(_, &t)| t == 3 || t == 4)
+            .map(|(id, _)| id as u32)
+            .take(1024)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 impl Qwen3Engine {
     /// Loads the model in pure CPU mode (backwards-compatible default for tests/CPU callers).
     pub fn load(
@@ -777,7 +792,8 @@ impl Qwen3Engine {
 
         if use_streaming {
             let head_ref = lm_head_q8.as_ref().unwrap_or(&token_embd_q8);
-            let fast_head = FastLmHead::build(head_ref, pool);
+            let mut fast_head = FastLmHead::build(head_ref, pool);
+            fast_head.always_verify = special_token_ids(gguf);
             Self::load_streaming_backend(
                 gguf,
                 &mut file,
@@ -961,7 +977,9 @@ impl Qwen3Engine {
                 FastLmHead::empty()
             } else {
                 let head_ref = lm_head_q8.as_ref().unwrap_or(&token_embd_q8);
-                FastLmHead::build(head_ref, pool)
+                let mut head = FastLmHead::build(head_ref, pool);
+                head.always_verify = special_token_ids(gguf);
+                head
             };
 
             Ok(Self {

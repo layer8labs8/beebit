@@ -136,6 +136,37 @@ pub fn lookup_catalog(spec: &str) -> Option<&'static ModelCatalogEntry> {
     None
 }
 
+/// BeeBit's per-user data folder: `BEEBIT_HOME` if set, else `~/.beebit`
+/// (`C:\Users\<name>\.beebit` on Windows), the same wherever BeeBit is started from.
+pub fn beebit_home() -> PathBuf {
+    if let Some(h) = env::var("BEEBIT_HOME").ok().map(|h| h.trim().to_string()).filter(|h| !h.is_empty()) {
+        return PathBuf::from(h);
+    }
+    let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    env::var_os(home_var)
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".beebit")
+}
+
+/// Default download folder for models: `<beebit_home>/models`.
+pub fn user_models_dir() -> PathBuf {
+    beebit_home().join("models")
+}
+
+/// Portable mode: a `models` folder next to the executable (e.g. on a USB stick).
+fn portable_models_dir() -> Option<PathBuf> {
+    let dir = env::current_exe().ok()?.parent()?.join("models");
+    dir.is_dir().then_some(dir)
+}
+
+/// `BEEBIT_HOME` set: only BeeBit's own folders are used (no legacy or working-directory lookups).
+fn isolated_home() -> bool {
+    env::var("BEEBIT_HOME").is_ok_and(|h| !h.trim().is_empty())
+}
+
+/// Folders searched for `.gguf` models, in priority order.
 pub fn model_search_dirs(extra: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(d) = extra {
@@ -147,9 +178,15 @@ pub fn model_search_dirs(extra: Option<&Path>) -> Vec<PathBuf> {
             dirs.push(PathBuf::from(trimmed));
         }
     }
-    #[cfg(windows)]
-    dirs.push(PathBuf::from(r"D:\models"));
-    dirs.push(PathBuf::from("models"));
+    if let Some(p) = portable_models_dir() {
+        dirs.push(p);
+    }
+    dirs.push(user_models_dir());
+    if !isolated_home() {
+        #[cfg(windows)]
+        dirs.push(PathBuf::from(r"D:\models"));
+        dirs.push(PathBuf::from("models"));
+    }
     dirs
 }
 
@@ -173,10 +210,26 @@ pub fn resolve_model_spec(raw: &str, extra_dir: Option<&Path>) -> String {
             return cand_base.to_string_lossy().into_owned();
         }
     }
+    // Name without the `.gguf` extension, matched case-insensitively ("qwen3-0.6b-q4_0").
+    if !mapped.to_ascii_lowercase().ends_with(".gguf") {
+        let want = format!("{}.gguf", fname.to_string_lossy()).to_lowercase();
+        for (_, _, path) in discover_local_models(extra_dir) {
+            if path.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == want) {
+                return path.to_string_lossy().into_owned();
+            }
+        }
+    }
     raw.to_string()
 }
 
 /// Lists all `.gguf` files discovered across BeeBit's model search directories `(short_name, size_bytes, path)`.
+/// Cheap check that a file starts like a GGUF model (skips broken or renamed files).
+fn has_gguf_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"GGUF"
+}
+
 pub fn discover_local_models(extra_dir: Option<&Path>) -> Vec<(Option<&'static str>, u64, PathBuf)> {
     let mut seen = std::collections::HashSet::new();
     let mut found = Vec::new();
@@ -188,6 +241,7 @@ pub fn discover_local_models(extra_dir: Option<&Path>) -> Vec<(Option<&'static s
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("gguf")).unwrap_or(false)
                 && path.is_file()
+                && has_gguf_magic(&path)
             {
                 let key = path
                     .file_name()
@@ -211,19 +265,25 @@ pub fn discover_local_models(extra_dir: Option<&Path>) -> Vec<(Option<&'static s
 
 /// Returns the default directory for downloaded models (`BEEBIT_MODELS_DIR` -> `D:\models` if
 /// present -> `.\models`).
+/// Where downloads go: `BEEBIT_MODELS_DIR`, else a portable `models` folder next to the
+/// executable, else `~/.beebit/models` (never the current working directory, which may be
+/// `System32` or change between runs).
 pub fn default_models_dir() -> PathBuf {
     if let Ok(dir) = env::var("BEEBIT_MODELS_DIR") {
         if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
+            return PathBuf::from(dir.trim());
         }
+    }
+    if let Some(p) = portable_models_dir() {
+        return p;
     }
     #[cfg(windows)]
     {
-        if Path::new(r"D:\models").exists() {
+        if !isolated_home() && Path::new(r"D:\models").is_dir() {
             return PathBuf::from(r"D:\models");
         }
     }
-    PathBuf::from("models")
+    user_models_dir()
 }
 
 pub fn print_catalog() {
@@ -570,6 +630,38 @@ pub fn pull_model_with_opts(
 /// Pulls a catalog short name or direct HTTP(S) GGUF URL into `dest_dir` with optional live atomic
 /// progress reporting (used by the Desktop App UI).
 pub fn pull_model_with_progress(
+    spec: &str,
+    dest_dir: &Path,
+    skip_verify: bool,
+    allow_insecure_http: bool,
+    progress: Option<&PullProgress>,
+) -> io::Result<PathBuf> {
+    pull_model_inner(spec, dest_dir, skip_verify, allow_insecure_http, progress)
+        .map_err(|e| io::Error::new(e.kind(), explain_network_error(&e.to_string())))
+}
+
+/// Adds a plain-language hint to common network failures (WinHTTP error codes on Windows).
+pub fn explain_network_error(msg: &str) -> String {
+    let hint = [
+        ("err=12007", "the server name could not be resolved: no internet connection or DNS problem"),
+        ("err=12029", "could not connect to the server: check the internet connection, VPN or firewall"),
+        ("err=12030", "the connection was dropped: check the internet connection and try again"),
+        ("err=12002", "the connection timed out: the network is slow or blocked"),
+        ("err=12175", "secure (HTTPS) connection failed: check the PC's date and time"),
+        ("err=12045", "the server's HTTPS certificate is not trusted: check the PC's date and time"),
+        ("No space left", "the disk is full: free some space and try again"),
+        ("os error 112", "the disk is full: free some space and try again"),
+    ]
+    .iter()
+    .find(|(code, _)| msg.contains(code))
+    .map(|(_, h)| *h);
+    match hint {
+        Some(h) => format!("{h}\n  (details: {msg})"),
+        None => msg.to_string(),
+    }
+}
+
+fn pull_model_inner(
     spec: &str,
     dest_dir: &Path,
     skip_verify: bool,

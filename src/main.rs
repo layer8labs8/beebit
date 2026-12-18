@@ -23,7 +23,7 @@ use beebit::qwen3::{EngineMode, Qwen3Engine};
 use beebit::radix_kv::RadixKvCache;
 use beebit::sampler::{Sampler, SamplingParams};
 use beebit::server::{
-    run_server, run_server_with_listener, DynamicModelConfig, ServerSecurity, ServerState,
+    run_server_with_listener, DynamicModelConfig, ServerSecurity, ServerState,
 };
 use beebit::speculative::{step_lossless_speculative, DraftModelRunner, SpeculativeStats};
 use beebit::threadpool::{recommended_threads, SubCorePool, ThermalProfile};
@@ -31,8 +31,8 @@ use beebit::tokenizer::{BpeTokenizer, Utf8Stream};
 use beebit::tui::{run_tui, TuiConfig};
 use std::env;
 use std::fmt::Display;
-use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -92,54 +92,92 @@ fn cmd_double_click() {
     eprintln!("BeeBit {} - offline AI engine", env!("CARGO_PKG_VERSION"));
     eprintln!("Keep this window open while you use BeeBit. Close it to stop BeeBit.\n");
 
-    let custom_dir = env::var("BEEBIT_MODELS_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let has_models = if let Some(ref d) = custom_dir {
-        std::fs::read_dir(d)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|e| {
-                let p = e.path();
-                p.is_file()
-                    && p.extension()
-                        .and_then(|x| x.to_str())
-                        .is_some_and(|x| x.eq_ignore_ascii_case("gguf"))
-            })
-    } else {
-        !discover_local_models(None).is_empty()
-    };
-    if !has_models {
-        let spec = env::var("BEEBIT_STARTER_MODEL").unwrap_or_else(|_| "qwen3-0.6b".to_string());
-        let size_mib = lookup_catalog(&spec).map(|c| c.size_bytes / (1024 * 1024)).unwrap_or(365);
-        let dir = custom_dir.clone().unwrap_or_else(default_models_dir);
-        eprintln!("No model found in {}.", dir.display());
-        eprint!("Download the small starter model {spec} ({size_mib} MiB) now? [Y/n] ");
-        let _ = io::stderr().flush();
-        let mut answer = String::new();
-        let _ = io::stdin().read_line(&mut answer);
-        let answer = answer.trim().to_ascii_lowercase();
-        if !(answer.is_empty() || answer == "y" || answer == "yes") {
-            eprintln!("\nNo model, nothing to run. Put a .gguf file into {} and start BeeBit again.", dir.display());
-            wait_for_enter();
-            return;
-        }
-        let allow_http = env::var("BEEBIT_STARTER_INSECURE").as_deref() == Ok("1");
-        or_die(
-            pull_model_with_opts(&spec, &dir, false, allow_http),
-            "Model download failed",
-        );
-        eprintln!();
-    }
-
-    if let Some(ref d) = custom_dir {
-        cmd_app(&["--models-dir".to_string(), d.to_string_lossy().into_owned()]);
-    } else {
+    if offer_starter_model(None) {
         cmd_app(&[]);
+    } else {
+        wait_for_enter();
+    }
+}
+
+/// Set by commands that may ask the user to download a first model (`app`, `tui`).
+static OFFER_DOWNLOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// First run with no local model: asks to download the small starter model (when someone can
+/// answer) and returns true once a model is available. On "no" it creates the models folder and
+/// opens it, so the user can drop their own `.gguf` file in.
+fn offer_starter_model(models_dir: Option<&Path>) -> bool {
+    if !discover_local_models(models_dir).is_empty() {
+        return true;
+    }
+    let dir = models_dir.map(Path::to_path_buf).unwrap_or_else(default_models_dir);
+    let spec = env::var("BEEBIT_STARTER_MODEL").unwrap_or_else(|_| "qwen3-0.6b".to_string());
+    let size_mib = lookup_catalog(&spec).map(|c| c.size_bytes / (1024 * 1024)).unwrap_or(365);
+    if !(is_double_clicked() || io::stdin().is_terminal()) {
+        return false; // nobody to ask; the caller prints how to get a model
+    }
+    eprintln!("No AI model found yet (models folder: {}).", dir.display());
+    eprint!("Download the small starter model {spec} ({size_mib} MiB) now? [Y/n] ");
+    let _ = io::stderr().flush();
+    let mut answer = String::new();
+    let _ = io::stdin().read_line(&mut answer);
+    let answer = answer.trim().to_ascii_lowercase();
+    if !(answer.is_empty() || answer == "y" || answer == "yes" || answer == "h" || answer == "he") {
+        let _ = std::fs::create_dir_all(&dir);
+        eprintln!(
+            "\nOK. Put a .gguf model file into this folder and start BeeBit again:\n  {}",
+            dir.display()
+        );
+        open_folder(&dir);
+        return false;
+    }
+    let allow_http = env::var("BEEBIT_STARTER_INSECURE").as_deref() == Ok("1");
+    match pull_model_with_opts(&spec, &dir, false, allow_http) {
+        Ok(_) => {
+            eprintln!();
+            true
+        }
+        Err(e) => {
+            eprintln!("\nDownload failed: {e}");
+            eprintln!("Check the internet connection and try again (BeeBit itself works offline after this).");
+            false
+        }
+    }
+}
+
+/// Opens a folder in the system file manager (best effort, interactive sessions only).
+fn open_folder(dir: &Path) {
+    if env::var("BEEBIT_NO_BROWSER").is_ok() {
+        return;
+    }
+    let opener = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(opener).arg(dir).spawn();
+}
+
+/// Opens a model file, explaining the usual problems in plain words.
+fn open_gguf_or_die(path: &str) -> GgufFile {
+    match GgufFile::open(path) {
+        Ok(g) => g,
+        Err(e) => {
+            let msg = e.to_string();
+            let why = if msg.contains("magic") {
+                "this file is not a GGUF model (BeeBit runs .gguf files, e.g. from Hugging Face)"
+            } else if msg.contains("fill whole buffer") || msg.contains("unexpected end") || msg.contains("UnexpectedEof") {
+                "the file is incomplete or damaged (an interrupted download?). Delete it and download it again"
+            } else if msg.contains("os error 2") || msg.contains("os error 3") {
+                "the file does not exist"
+            } else if msg.contains("os error 5") || msg.contains("os error 32") {
+                "the file cannot be read (no permission, or it is still being copied/downloaded)"
+            } else {
+                "the model file could not be read"
+            };
+            die(&format!("cannot open model {path}: {why}\n  (details: {msg})"))
+        }
     }
 }
 
@@ -643,20 +681,47 @@ impl CliOpts {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| first_path.display().to_string());
                 eprintln!(
-                    "[BeeBit] Loading {} ({:.0} MiB)...",
+                    "[BeeBit] Model: {} ({:.0} MiB)",
                     fname,
                     size as f64 / (1024.0 * 1024.0)
                 );
                 opts.model_path = first_path.to_string_lossy().into_owned();
             }
         }
-        if opts.model_path.is_empty() {
-            eprintln!("Error: missing -m <model.gguf> (and no local .gguf found in models directory)");
-            print_usage();
-            if is_double_clicked() {
-                wait_for_enter();
+        if opts.model_path.is_empty()
+            && !require_model
+            && OFFER_DOWNLOAD.load(std::sync::atomic::Ordering::Relaxed)
+            && offer_starter_model(opts.models_dir.as_deref())
+        {
+            if let Some((_, _, p)) = discover_local_models(opts.models_dir.as_deref())
+                .into_iter()
+                .min_by_key(|&(_, size, _)| size)
+            {
+                opts.model_path = p.to_string_lossy().into_owned();
             }
-            std::process::exit(1);
+        }
+        if opts.model_path.is_empty() {
+            let local = discover_local_models(opts.models_dir.as_deref());
+            if !local.is_empty() {
+                let names: Vec<String> = local
+                    .iter()
+                    .map(|(_, _, p)| {
+                        p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+                    })
+                    .collect();
+                die(&format!(
+                    "which model? Name one after the command, e.g.  beebit run {} -p \"Hello\"\n  Local models: {}",
+                    if names[0].contains(' ') { format!("\"{}\"", names[0]) } else { names[0].clone() },
+                    names.join(", ")
+                ));
+            }
+            let dir = opts.models_dir.clone().unwrap_or_else(default_models_dir);
+            die(&format!(
+                "no AI model found.\n  Download the small starter model:  beebit pull qwen3-0.6b   (364 MiB)\n  \
+                 Or pass your own file:             beebit <command> C:\\path\\to\\model.gguf\n  \
+                 Models folder: {}",
+                dir.display()
+            ));
         }
         opts
     }
@@ -707,7 +772,7 @@ fn encode_prompt_for_model(tokenizer: &BpeTokenizer, text: &str, is_chat: bool) 
 
 fn cmd_info(args: &[String]) {
     let opts = CliOpts::parse(args);
-    let gguf = or_die(GgufFile::open(&opts.model_path), "Failed to open GGUF");
+    let gguf = open_gguf_or_die(&opts.model_path);
     println!("=== BeeBit GGUF Inspector ===");
     println!("File:            {}", gguf.path.display());
     println!("GGUF Version:    v{}", gguf.version);
@@ -762,7 +827,7 @@ fn cmd_run(args: &[String]) {
     let (engine_mode, head_strategy) = opts.engine_and_head_mode();
 
     let t_load_start = Instant::now();
-    let gguf = or_die(GgufFile::open(&opts.model_path), "Failed to open GGUF");
+    let gguf = open_gguf_or_die(&opts.model_path);
     let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
     let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
     let engine = or_die(
@@ -879,7 +944,7 @@ fn cmd_interactive(args: &[String]) {
     let (engine_mode, head_strategy) = opts.engine_and_head_mode();
 
     let t_load_start = Instant::now();
-    let gguf = or_die(GgufFile::open(&opts.model_path), "Failed to open GGUF");
+    let gguf = open_gguf_or_die(&opts.model_path);
     let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
     let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
     let engine = or_die(
@@ -1182,7 +1247,7 @@ fn cmd_bench(args: &[String]) {
     let (engine_mode, head_strategy) = opts.engine_and_head_mode();
 
     let t0 = Instant::now();
-    let gguf = or_die(GgufFile::open(&opts.model_path), "Failed to open GGUF");
+    let gguf = open_gguf_or_die(&opts.model_path);
     let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
     let engine = or_die(
         Qwen3Engine::load_with_gpu(
@@ -1321,7 +1386,7 @@ fn cmd_tokenize(args: &[String]) {
     } else {
         or_die(std::fs::read_to_string(&file), "Failed to read -f file")
     };
-    let gguf = or_die(GgufFile::open(&opts.model_path), "Failed to open GGUF");
+    let gguf = open_gguf_or_die(&opts.model_path);
     let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
     let ids = encode_prompt_for_model(&tokenizer, &text, false);
     let list: Vec<String> = ids.iter().map(|t| t.to_string()).collect();
@@ -1366,7 +1431,7 @@ fn cmd_ppl(args: &[String]) {
     }
 
     let text = or_die(std::fs::read_to_string(&file), "Failed to read -f file");
-    let gguf = or_die(GgufFile::open(&opts.model_path), "Failed to open GGUF");
+    let gguf = open_gguf_or_die(&opts.model_path);
     let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
     let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
     let engine = or_die(
@@ -1464,7 +1529,7 @@ fn cmd_gui(args: &[String]) {
         let opts = CliOpts::parse(args);
         let (engine_mode, head_strategy) = opts.engine_and_head_mode();
         let t0 = Instant::now();
-        let gguf = or_die(GgufFile::open(&opts.model_path), "Failed to open GGUF");
+        let gguf = open_gguf_or_die(&opts.model_path);
         let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
         let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
         let engine = or_die(
@@ -1503,7 +1568,7 @@ fn cmd_gui(args: &[String]) {
 fn build_server_state(opts: CliOpts) -> (ServerState, String, u16) {
     let (engine_mode, head_strategy) = opts.engine_and_head_mode();
     let t0 = Instant::now();
-    let gguf = or_die(GgufFile::open(&opts.model_path), "Failed to open GGUF");
+    let gguf = open_gguf_or_die(&opts.model_path);
     let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
     let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
     let engine = or_die(
@@ -1589,11 +1654,53 @@ fn build_server_state(opts: CliOpts) -> (ServerState, String, u16) {
     (state, host, port)
 }
 
+/// True when a BeeBit server (ready or still loading its model) answers at `addr`.
+fn beebit_running_at(addr: &str) -> bool {
+    use std::io::Read;
+    use std::net::{TcpStream, ToSocketAddrs};
+    let Some(sock) = addr.to_socket_addrs().ok().and_then(|mut a| a.next()) else {
+        return false;
+    };
+    let timeout = std::time::Duration::from_millis(800);
+    let Ok(mut s) = TcpStream::connect_timeout(&sock, timeout) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(timeout));
+    let req = format!("GET /api/beebit/status HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    if s.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut body = String::new();
+    let _ = s.read_to_string(&mut body);
+    body.contains("\"beebit\":true") || (body.contains("\"status\":\"ok\"") && body.contains("\"mode\""))
+}
+
+/// Explains a port that is already taken (another BeeBit, or e.g. Ollama on 11434).
+fn port_busy_message(addr: &str, port: u16) -> String {
+    if beebit_running_at(addr) {
+        format!(
+            "BeeBit is already running at http://{addr}/ (close that window first, or start another one with --port {})",
+            port.wrapping_add(1)
+        )
+    } else {
+        format!(
+            "port {port} is already used by another program (Ollama also uses 11434). Start BeeBit on another port: beebit serve --port {}",
+            port.wrapping_add(1)
+        )
+    }
+}
+
 fn cmd_serve(args: &[String]) {
     let opts = CliOpts::parse_allow_auto_model(args);
-    let (state, host, port) = build_server_state(opts);
-    let addr = format!("{host}:{port}");
-    or_die(run_server(&addr, state), "BeeBit server failed");
+    // Take the port before loading the model, so a busy port fails in a second, not after a
+    // long model load.
+    let addr = format!("{}:{}", opts.host, opts.port);
+    let listener = match std::net::TcpListener::bind(&addr) {
+        Ok(l) => l,
+        Err(_) => die(&port_busy_message(&addr, opts.port)),
+    };
+    let (state, _host, _port) = build_server_state(opts);
+    or_die(run_server_with_listener(listener, &addr, state), "BeeBit server failed");
 }
 
 fn open_desktop_app_window(url: &str) {
@@ -1713,7 +1820,7 @@ fn serve_loading_page(
                 let (status, ctype, body) = if is_page {
                     ("200 OK", "text/html; charset=utf-8", LOADING_PAGE)
                 } else {
-                    ("503 Service Unavailable", "application/json", "{\"error\":\"model is loading\"}")
+                    ("503 Service Unavailable", "application/json", "{\"error\":\"model is loading\",\"beebit\":true}")
                 };
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nRetry-After: 1\r\nConnection: close\r\n\r\n{body}",
@@ -1738,12 +1845,32 @@ fn browser_connect_url(bound_addr: &str) -> String {
 }
 
 fn cmd_app(args: &[String]) {
+    OFFER_DOWNLOAD.store(true, std::sync::atomic::Ordering::Relaxed);
     let opts = CliOpts::parse_allow_auto_model(args);
     // Bind and open the window first, then load the model: the window shows a loading page
     // right away instead of appearing only after the model is in RAM.
     let preferred = format!("{}:{}", opts.host, opts.port);
-    let listener = std::net::TcpListener::bind(&preferred)
-        .or_else(|_| std::net::TcpListener::bind(format!("{}:0", opts.host)));
+    let listener = match std::net::TcpListener::bind(&preferred) {
+        Ok(l) => Ok(l),
+        Err(_) if beebit_running_at(&preferred) => {
+            // Second start (e.g. double-clicked again): reuse the running BeeBit instead of
+            // loading the model a second time.
+            let url = browser_connect_url(&preferred);
+            eprintln!("BeeBit is already running -> {url}\nOpening its window.");
+            open_desktop_app_window(&url);
+            if is_double_clicked() {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+            return;
+        }
+        Err(_) => {
+            eprintln!(
+                "Port {} is used by another program (Ollama also uses 11434); using a free port.",
+                opts.port
+            );
+            std::net::TcpListener::bind(format!("{}:0", opts.host))
+        }
+    };
     let listener = or_die(listener, "Failed to bind BeeBit desktop app port");
     let bound_addr = listener
         .local_addr()
@@ -1776,6 +1903,7 @@ fn cmd_app(args: &[String]) {
 }
 
 fn cmd_tui(args: &[String]) {
+    OFFER_DOWNLOAD.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut opts = CliOpts::parse_allow_auto_model(args);
     if !opts.temp_explicit {
         opts.sampling.temperature = 0.7;

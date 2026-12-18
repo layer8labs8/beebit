@@ -17,6 +17,54 @@ use std::thread::{self, JoinHandle};
 
 pub const CACHE_LINE: usize = 64;
 
+/// Physical memory currently available to new allocations, in bytes (`GlobalMemoryStatusEx`
+/// on Windows, `MemAvailable` on Linux). Returns `0` when unknown (e.g. macOS).
+pub fn available_ram_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            length: u32,
+            memory_load: u32,
+            total_phys: u64,
+            avail_phys: u64,
+            total_page_file: u64,
+            avail_page_file: u64,
+            total_virtual: u64,
+            avail_virtual: u64,
+            avail_extended_virtual: u64,
+        }
+        extern "system" {
+            fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+        }
+        // SAFETY: the struct is plain data sized as the API expects; `length` is set first.
+        unsafe {
+            let mut st: MemoryStatusEx = std::mem::zeroed();
+            st.length = std::mem::size_of::<MemoryStatusEx>() as u32;
+            if GlobalMemoryStatusEx(&mut st) != 0 {
+                return st.avail_phys;
+            }
+        }
+        0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(info) = std::fs::read_to_string("/proc/meminfo") {
+            for line in info.lines() {
+                if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    let kb: u64 = rest.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+                    return kb * 1024;
+                }
+            }
+        }
+        0
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        0
+    }
+}
+
 /// Returns the current process resident memory (RSS / WorkingSetSize) in bytes using zero
 /// external crates (`K32GetProcessMemoryInfo` on Windows, `/proc/self/status` `VmRSS` on Linux,
 /// `task_info(MACH_TASK_BASIC_INFO)` on macOS). Returns `0` if unavailable on the current OS.

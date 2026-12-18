@@ -1015,6 +1015,8 @@ fn test_radix_kv_cache_disk_persistence_and_exact_restore() {
         rms_eps: 1e-6,
         rope_theta: 1e6,
         max_seq_len: 128,
+        train_ctx: 0,
+        kv_q8: false,
         is_relu2: false,
     };
 
@@ -1074,7 +1076,120 @@ fn test_radix_kv_cache_disk_persistence_and_exact_restore() {
         assert_eq!(&kv_src.v[base..base + len], &kv_dst.v[base..base + len]);
     }
 
+    // A q8 KV cache restores the same f16 SSD blocks (re-quantized) and saves them back
+    // within q8 rounding.
+    let mut kv_src = KvCache::new(&cfg);
+    let real = det_rand(31, kv_src.k.len() * 2, 4.0);
+    for (i, x) in kv_src.k.iter_mut().enumerate() {
+        *x = f32_to_f16(real[2 * i]);
+    }
+    for (i, x) in kv_src.v.iter_mut().enumerate() {
+        *x = f32_to_f16(real[2 * i + 1]);
+    }
+    let q8_dir = tmp_dir.join("q8");
+    let mut cache3 = RadixKvCache::new(fake_model, &cfg, Some(q8_dir), 16);
+    assert_eq!(cache3.store_prefix(&tokens, 0, &kv_src), 2);
+    let cfg_q8 = ModelConfig { kv_q8: true, ..cfg.clone() };
+    let mut kv_q8 = KvCache::new(&cfg_q8);
+    assert!(kv_q8.is_q8() && kv_q8.k.is_empty());
+    let stats_q8 = cache3.restore_prefix(&tokens, &mut kv_q8);
+    assert_eq!(stats_q8.matched_tokens, 32);
+    let len = 32 * cfg.kv_dim;
+    let (mut k_back, mut v_back) = (vec![0u16; len], vec![0u16; len]);
+    for l in 0..cfg.num_layers {
+        let base = l * cfg.max_seq_len * cfg.kv_dim;
+        kv_q8.read_f16(base, &mut k_back, &mut v_back);
+        for (src, back) in [(&kv_src.k, &k_back), (&kv_src.v, &v_back)] {
+            for i in 0..len {
+                let a = f16_to_f32(src[base + i]);
+                let b = f16_to_f32(back[i]);
+                // per-32 group: error <= scale / 2 = max|x| / 254
+                let g = (i / 32) * 32;
+                let amax = (g..g + 32).map(|j| f16_to_f32(src[base + j]).abs()).fold(0.0f32, f32::max);
+                assert!((a - b).abs() <= amax / 254.0 * 1.01 + 1e-3 * amax, "{a} vs {b}");
+            }
+        }
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// q8 KV kernels: AVX2 equals scalar fallback, attention close to the f64 reference on the
+/// dequantized values, and quantization error bounded by half a step.
+#[test]
+fn test_kv_q8_kernels_match_reference() {
+    use beebit::simd::{attn_multi8_q8, axpy_q8_to_f32, dot_f32_q8, quantize_kv_q8, KV_Q8_GROUP};
+
+    let hd = 128;
+    let n_kv_heads = 4;
+    let stride = n_kv_heads * hd;
+    let n_keys = 257;
+    let off0 = 2 * hd;
+    let scale = 1.0 / (hd as f32).sqrt();
+
+    // Quantize like the engine does: one head (hd values) at a time.
+    let kf = det_rand(21, n_keys * stride, 3.0);
+    let vf = det_rand(22, n_keys * stride, 1.0);
+    let quant = |src: &[f32]| {
+        let mut q = vec![0i8; src.len()];
+        let mut s = vec![0.0f32; src.len() / KV_Q8_GROUP];
+        for h in 0..src.len() / hd {
+            quantize_kv_q8(
+                &src[h * hd..(h + 1) * hd],
+                &mut q[h * hd..(h + 1) * hd],
+                &mut s[h * hd / KV_Q8_GROUP..(h + 1) * hd / KV_Q8_GROUP],
+            );
+        }
+        (q, s)
+    };
+    let (kq, ks) = quant(&kf);
+    let (vq, vs) = quant(&vf);
+    let deq = |q: &[i8], s: &[f32], i: usize| q[i] as f32 * s[i / KV_Q8_GROUP];
+    for i in 0..kf.len() {
+        let g = i / KV_Q8_GROUP;
+        assert!((kf[i] - deq(&kq, &ks, i)).abs() <= ks[g] * 0.5001, "quant error at {i}");
+    }
+
+    // dot / axpy vs scalar math on the dequantized values
+    let q = det_rand(23, hd, 2.0);
+    for t in [0usize, 5, 256] {
+        let o = off0 + t * stride;
+        let want: f64 = (0..hd).map(|i| q[i] as f64 * deq(&kq, &ks, o + i) as f64).sum();
+        let got = dot_f32_q8(&q, &kq[o..o + hd], &ks[o / KV_Q8_GROUP..]) as f64;
+        assert!((got - want).abs() < 1e-3 * want.abs().max(1.0), "dot {got} vs {want}");
+        let mut out = vec![0.5f32; hd];
+        axpy_q8_to_f32(0.75, &vq[o..o + hd], &vs[o / KV_Q8_GROUP..], &mut out);
+        for i in 0..hd {
+            let w = 0.5 + 0.75 * deq(&vq, &vs, o + i);
+            assert!((out[i] - w).abs() < 1e-5, "axpy {} vs {w}", out[i]);
+        }
+    }
+
+    // batched attention vs f64 reference over dequantized K/V
+    let q8 = det_rand(24, 8 * hd, 3.0);
+    let lens = [257usize, 256, 1, 2, 100, 257, 33, 128];
+    let mut scores = Vec::new();
+    let mut out8 = vec![0.0f32; 8 * hd];
+    attn_multi8_q8(&q8, &lens, &kq, &ks, &vq, &vs, off0, stride, hd, scale, &mut scores, &mut out8);
+    let mut err = 0.0f64;
+    for j in 0..8 {
+        let qj = &q8[j * hd..(j + 1) * hd];
+        let s: Vec<f64> = (0..lens[j])
+            .map(|t| {
+                let o = off0 + t * stride;
+                (0..hd).map(|i| qj[i] as f64 * deq(&kq, &ks, o + i) as f64).sum::<f64>() * scale as f64
+            })
+            .collect();
+        let m = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let p: Vec<f64> = s.iter().map(|&x| (x - m).exp()).collect();
+        let sum: f64 = p.iter().sum();
+        for i in 0..hd {
+            let r: f64 = (0..lens[j]).map(|t| p[t] / sum * deq(&vq, &vs, off0 + t * stride + i) as f64).sum();
+            err = err.max((out8[j * hd + i] as f64 - r).abs());
+        }
+    }
+    println!("attn_multi8_q8 max abs error vs f64: {err:.3e}");
+    assert!(err < 1e-5, "attn_multi8_q8 error too large: {err}");
 }
 
 #[test]

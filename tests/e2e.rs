@@ -510,6 +510,26 @@ fn http_server_end_to_end() {
     assert!(as_num(&r, &["prompt_eval_count"]) < 1024.0);
     check("long chat trimmed to context");
 
+    // --- context size: admin endpoint, Ollama num_ctx, capped at the model's trained length ---
+    let st = json(&srv.req("GET", "/api/beebit/status", "").1);
+    assert_eq!(as_num(&st, &["ctx_len"]), 1024.0);
+    assert!(as_num(&st, &["kv_mb_per_1k"]) > 0.0);
+    let ctx_max = as_num(&st, &["ctx_max"]);
+    let st = srv.post_ok("/api/beebit/context", r#"{"ctx":2048}"#);
+    assert_eq!(as_num(&st, &["ctx_len"]), 2048.0);
+    let r = srv.post_ok(
+        "/api/generate",
+        r#"{"stream":false,"prompt":"Hi","options":{"num_ctx":100000000,"num_predict":2,"temperature":0}}"#,
+    );
+    assert!(!as_str(&r, &["response"]).is_empty() || as_num(&r, &["eval_count"]) >= 0.0);
+    let st = json(&srv.req("GET", "/api/beebit/status", "").1);
+    let ctx = as_num(&st, &["ctx_len"]);
+    assert!(ctx >= 512.0 && (ctx_max == 0.0 || ctx <= ctx_max), "ctx {ctx} max {ctx_max}");
+    let (code, _) = srv.req("POST", "/api/beebit/context", "{}");
+    assert_eq!(code, 400);
+    srv.post_ok("/api/beebit/context", r#"{"ctx":1024}"#);
+    check("context size: picker endpoint + num_ctx + caps");
+
     // --- errors and security ---
     assert_eq!(srv.req("POST", "/api/chat", "not json").0, 400);
     assert_eq!(srv.req("POST", "/api/chat", r#"{"messages":[]}"#).0, 400);
@@ -643,7 +663,7 @@ fn engine_logits_are_deterministic_across_runs() {
     let Some(model) = test_model() else { return };
     let gguf = GgufFile::open(&model).unwrap();
     let pool = SubCorePool::new(4);
-    let engine = Qwen3Engine::load(&gguf, &pool, EngineMode::Exact, 256, None).unwrap();
+    let mut engine = Qwen3Engine::load(&gguf, &pool, EngineMode::Exact, 256, None).unwrap();
     let tok = BpeTokenizer::from_gguf(&gguf).unwrap();
     let ids = tok.encode("Reply with one short sentence about the ocean waves and the moon tonight.");
     let n = ids.len();
@@ -669,10 +689,32 @@ fn engine_logits_are_deterministic_across_runs() {
         logits
     };
     let tokenwise: Vec<usize> = (1..=n).collect();
-    for splits in [vec![n], tokenwise] {
+    let f16_logits = logits_for(&[n]);
+    for splits in [vec![n], tokenwise.clone()] {
         let a = logits_for(&splits);
         for _ in 0..3 {
             assert!(a == logits_for(&splits), "logits changed between identical runs");
         }
+    }
+
+    // q8 KV cache: also deterministic, and the same next-token prediction as f16.
+    engine.cfg.kv_q8 = true;
+    let logits_for = |splits: &[usize]| -> Vec<f32> {
+        let mut kv = engine.new_kv_cache();
+        assert!(kv.is_q8());
+        let mut sc = engine.new_scratch(&pool);
+        let mut logits = Vec::new();
+        let mut start = 0;
+        for &end in splits {
+            engine.prefill_tokens_logits(&ids[start..end], start, &mut kv, &mut sc, &pool, EngineMode::Exact, &mut logits);
+            start = end;
+        }
+        logits
+    };
+    let argmax = |l: &[f32]| l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i);
+    for splits in [vec![n], tokenwise] {
+        let a = logits_for(&splits);
+        assert!(a == logits_for(&splits), "q8 logits changed between identical runs");
+        assert_eq!(argmax(&a), argmax(&f16_logits), "q8 KV changed the greedy next token");
     }
 }

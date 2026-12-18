@@ -5477,6 +5477,250 @@ unsafe fn attn_multi8_f16_avx2(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// q8 KV cache: int8 values with one f32 scale per 32 values (like GGML q8_0, f32 scale)
+// ---------------------------------------------------------------------------------------------
+
+/// Values per q8 KV scale group.
+pub const KV_Q8_GROUP: usize = 32;
+
+/// Quantizes `src` (length multiple of 32) to int8 with one scale per 32 values
+/// (`x ≈ q * scale`, `scale = max|x| / 127`).
+#[inline]
+pub fn quantize_kv_q8(src: &[f32], dst: &mut [i8], scales: &mut [f32]) {
+    debug_assert!(src.len() % KV_Q8_GROUP == 0 && dst.len() == src.len());
+    for (g, chunk) in src.chunks_exact(KV_Q8_GROUP).enumerate() {
+        let amax = chunk.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        let scale = amax / 127.0;
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        scales[g] = scale;
+        for (d, &x) in dst[g * KV_Q8_GROUP..(g + 1) * KV_Q8_GROUP].iter_mut().zip(chunk) {
+            *d = (x * inv).round().clamp(-127.0, 127.0) as i8;
+        }
+    }
+}
+
+/// `sum(q[i] * k[i] * scale[i / 32])`.
+#[inline]
+pub fn dot_f32_q8(q: &[f32], k: &[i8], scales: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() && q.len() % KV_Q8_GROUP == 0 {
+            return unsafe { dot_f32_q8_avx2(q, k, scales) };
+        }
+    }
+    let mut total = 0.0f32;
+    for (g, (qc, kc)) in q.chunks(KV_Q8_GROUP).zip(k.chunks(KV_Q8_GROUP)).enumerate() {
+        let acc: f32 = qc.iter().zip(kc).map(|(&a, &b)| a * b as f32).sum();
+        total += acc * scales[g];
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn load8_i8_ps(p: *const i8) -> __m256 {
+    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(p as *const __m128i)))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_q8_avx2(q: &[f32], k: &[i8], scales: &[f32]) -> f32 {
+    let pq = q.as_ptr();
+    let pk = k.as_ptr();
+    let mut total = _mm256_setzero_ps();
+    for g in 0..q.len() / KV_Q8_GROUP {
+        let b = g * KV_Q8_GROUP;
+        let mut acc = _mm256_mul_ps(_mm256_loadu_ps(pq.add(b)), load8_i8_ps(pk.add(b)));
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(pq.add(b + 8)), load8_i8_ps(pk.add(b + 8)), acc);
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(pq.add(b + 16)), load8_i8_ps(pk.add(b + 16)), acc);
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(pq.add(b + 24)), load8_i8_ps(pk.add(b + 24)), acc);
+        total = _mm256_fmadd_ps(acc, _mm256_set1_ps(*scales.get_unchecked(g)), total);
+    }
+    hsum_ps_avx2(total)
+}
+
+/// `out[i] += weight * v[i] * scale[i / 32]`.
+#[inline]
+pub fn axpy_q8_to_f32(weight: f32, v: &[i8], scales: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() && out.len() % KV_Q8_GROUP == 0 {
+            unsafe { axpy_q8_to_f32_avx2(weight, v, scales, out) };
+            return;
+        }
+    }
+    for (g, (oc, vc)) in out.chunks_mut(KV_Q8_GROUP).zip(v.chunks(KV_Q8_GROUP)).enumerate() {
+        let ws = weight * scales[g];
+        for (o, &x) in oc.iter_mut().zip(vc) {
+            *o += ws * x as f32;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_q8_to_f32_avx2(weight: f32, v: &[i8], scales: &[f32], out: &mut [f32]) {
+    let pv = v.as_ptr();
+    let po = out.as_mut_ptr();
+    for g in 0..out.len() / KV_Q8_GROUP {
+        let ws = _mm256_set1_ps(weight * *scales.get_unchecked(g));
+        let b = g * KV_Q8_GROUP;
+        for c in (0..KV_Q8_GROUP).step_by(8) {
+            let o = po.add(b + c);
+            _mm256_storeu_ps(o, _mm256_fmadd_ps(ws, load8_i8_ps(pv.add(b + c)), _mm256_loadu_ps(o)));
+        }
+    }
+}
+
+/// [`attn_multi8_f16`] for a q8 KV cache: `k`/`v` int8, `ks`/`vs` one scale per 32 values of
+/// the same flat layout (`off0` and `stride` must be multiples of 32).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_multi8_q8(
+    q8: &[f32],
+    lens: &[usize; 8],
+    k: &[i8],
+    ks: &[f32],
+    v: &[i8],
+    vs: &[f32],
+    off0: usize,
+    stride: usize,
+    hd: usize,
+    scale: f32,
+    scores: &mut Vec<f32>,
+    out8: &mut [f32],
+) {
+    let n_keys = *lens.iter().max().unwrap();
+    assert!(n_keys >= 1 && lens.iter().all(|&l| l >= 1));
+    assert!(q8.len() >= 8 * hd && out8.len() >= 8 * hd && hd % KV_Q8_GROUP == 0);
+    assert!(off0 % KV_Q8_GROUP == 0 && stride % KV_Q8_GROUP == 0);
+    assert!(off0 + (n_keys - 1) * stride + hd <= k.len().min(v.len()));
+    if scores.len() < 8 * n_keys {
+        scores.resize(8 * n_keys, 0.0);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            unsafe { attn_multi8_q8_avx2(q8, lens, k, ks, v, vs, off0, stride, hd, scale, n_keys, scores, out8) };
+            return;
+        }
+    }
+    for j in 0..8 {
+        let q = &q8[j * hd..(j + 1) * hd];
+        let len = lens[j];
+        let mut m = f32::NEG_INFINITY;
+        for t in 0..n_keys {
+            let s = if t < len {
+                let o = off0 + t * stride;
+                dot_f32_q8(q, &k[o..o + hd], &ks[o / KV_Q8_GROUP..]) * scale
+            } else {
+                f32::NEG_INFINITY
+            };
+            scores[t * 8 + j] = s;
+            m = m.max(s);
+        }
+        let mut sum = 0.0f32;
+        for t in 0..n_keys {
+            let p = if t < len { (scores[t * 8 + j] - m).exp() } else { 0.0 };
+            scores[t * 8 + j] = p;
+            sum += p;
+        }
+        let o = &mut out8[j * hd..(j + 1) * hd];
+        o.fill(0.0);
+        for t in 0..len {
+            let vo = off0 + t * stride;
+            axpy_q8_to_f32(scores[t * 8 + j], &v[vo..vo + hd], &vs[vo / KV_Q8_GROUP..], o);
+        }
+        let inv = 1.0 / sum;
+        for oi in o.iter_mut() {
+            *oi *= inv;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attn_multi8_q8_avx2(
+    q8: &[f32],
+    lens: &[usize; 8],
+    k: &[i8],
+    ks: &[f32],
+    v: &[i8],
+    vs: &[f32],
+    off0: usize,
+    stride: usize,
+    hd: usize,
+    scale: f32,
+    n_keys: usize,
+    scores: &mut [f32],
+    out8: &mut [f32],
+) {
+    let qp = q8.as_ptr();
+    let sp = scores.as_mut_ptr();
+    let vscale = _mm256_set1_ps(scale);
+    let neg_inf = _mm256_set1_ps(f32::NEG_INFINITY);
+    let lens_v = _mm256_setr_epi32(
+        lens[0] as i32, lens[1] as i32, lens[2] as i32, lens[3] as i32,
+        lens[4] as i32, lens[5] as i32, lens[6] as i32, lens[7] as i32,
+    );
+
+    // Pass 1: scores, masked beyond each query's causal length.
+    let mut vmax = neg_inf;
+    for t in 0..n_keys {
+        let base = off0 + t * stride;
+        let kt = k.as_ptr().add(base);
+        let mut acc = [_mm256_setzero_ps(); 8];
+        let mut c = 0;
+        while c < hd {
+            let gs = _mm256_set1_ps(*ks.get_unchecked((base + c) / KV_Q8_GROUP));
+            let kv = _mm256_mul_ps(load8_i8_ps(kt.add(c)), gs);
+            for j in 0..8 {
+                acc[j] = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(j * hd + c)), kv, acc[j]);
+            }
+            c += 8;
+        }
+        let s = _mm256_mul_ps(hsum8_ps(acc), vscale);
+        let valid = _mm256_castsi256_ps(_mm256_cmpgt_epi32(lens_v, _mm256_set1_epi32(t as i32)));
+        let s = _mm256_blendv_ps(neg_inf, s, valid);
+        vmax = _mm256_max_ps(vmax, s);
+        _mm256_storeu_ps(sp.add(t * 8), s);
+    }
+
+    // Pass 2: p = exp(s - max), per-query sums.
+    let mut vsum = _mm256_setzero_ps();
+    for t in 0..n_keys {
+        let s = _mm256_loadu_ps(sp.add(t * 8));
+        let keep = _mm256_cmp_ps(s, neg_inf, _CMP_GT_OQ);
+        let p = _mm256_and_ps(exp256_ps(_mm256_sub_ps(s, vmax)), keep);
+        vsum = _mm256_add_ps(vsum, p);
+        _mm256_storeu_ps(sp.add(t * 8), p);
+    }
+    let mut inv = [0.0f32; 8];
+    _mm256_storeu_ps(inv.as_mut_ptr(), _mm256_div_ps(_mm256_set1_ps(1.0), vsum));
+
+    // Pass 3: out_j = sum_t p[t][j] * v_t / sum_j.
+    let op = out8.as_mut_ptr();
+    let mut c = 0;
+    while c < hd {
+        let mut acc = [_mm256_setzero_ps(); 8];
+        for t in 0..n_keys {
+            let base = off0 + t * stride + c;
+            let gs = _mm256_set1_ps(*vs.get_unchecked(base / KV_Q8_GROUP));
+            let vv = _mm256_mul_ps(load8_i8_ps(v.as_ptr().add(base)), gs);
+            let pt = sp.add(t * 8);
+            for j in 0..8 {
+                acc[j] = _mm256_fmadd_ps(_mm256_broadcast_ss(&*pt.add(j)), vv, acc[j]);
+            }
+        }
+        for j in 0..8 {
+            _mm256_storeu_ps(op.add(j * hd + c), _mm256_mul_ps(acc[j], _mm256_set1_ps(inv[j])));
+        }
+        c += 8;
+    }
+}
+
 #[inline]
 pub fn f32_slice_to_f16(src: &[f32], dst: &mut [u16]) {
     let n = src.len();

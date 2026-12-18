@@ -9,11 +9,12 @@
 //! 5. Dynamic-energy `FastLmHead` candidate filter + greedy n-gram speculative batch verification.
 
 use crate::fast_head::{FastLmHead, LmHeadStrategy};
-use crate::gguf::GgufFile;
+use crate::gguf::{f16_to_f32, f32_to_f16, GgufFile};
 use crate::gpu::{GpuEngine, GpuLayersMode};
 use crate::memory::{ChunkDescriptor, MiniChunkRing};
 use crate::simd::{
-    attn_multi8_f16, axpy_f16_to_f32, dot_f32_f16, f32_slice_to_f16, gemv_raw_q4_bytes,
+    attn_multi8_f16, attn_multi8_q8, axpy_f16_to_f32, axpy_q8_to_f32, dot_f32_f16, dot_f32_q8,
+    f32_slice_to_f16, gemv_raw_q4_bytes, quantize_kv_q8, KV_Q8_GROUP,
     quantize_f32_to_q8_0, quantize_f32_to_q8k, relu2_mul_inplace_f32, rmsnorm, rmsnorm_inplace,
     rope_neox_inplace, rope_norm_inplace, silu, silu_mul_inplace_f32, transpose_q8k_subblocks,
     Q8KBlock, Q8_0SuperBlock, RowMatrixQ8, Tile4x256Q4, TiledMatrix,
@@ -148,6 +149,8 @@ impl ModelConfig {
             .and_then(|v| v.as_f32())
             .unwrap_or(if arch.starts_with("bitnet") { 500_000.0 } else { 1_000_000.0 });
         let is_relu2 = arch.starts_with("bitnet");
+        let train_ctx = get_meta("context_length").and_then(|v| v.as_usize()).unwrap_or(0);
+        let kv_dim = num_kv_heads * head_dim;
 
         let emb_info = gguf.tensors.get("token_embd.weight").ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "Missing token_embd.weight")
@@ -174,11 +177,13 @@ impl ModelConfig {
             num_kv_heads,
             head_dim,
             q_dim: num_heads * head_dim,
-            kv_dim: num_kv_heads * head_dim,
+            kv_dim,
             vocab_size,
             rms_eps,
             rope_theta,
             max_seq_len,
+            train_ctx,
+            kv_q8: false,
             is_relu2,
         })
     }
@@ -198,8 +203,77 @@ pub struct ModelConfig {
     pub vocab_size: usize,
     pub rms_eps: f32,
     pub rope_theta: f32,
+    /// Working context in tokens (what the KV cache holds).
     pub max_seq_len: usize,
+    /// Longest context the model was trained for (`<arch>.context_length`), 0 if unknown.
+    pub train_ctx: usize,
+    /// KV cache stored as int8 + per-32 scales instead of f16.
+    pub kv_q8: bool,
     pub is_relu2: bool,
+}
+
+impl ModelConfig {
+    /// KV-cache memory per token of context, in bytes.
+    pub fn kv_bytes_per_token(&self) -> usize {
+        let per_value = if self.kv_q8 { 1.0 + 4.0 / KV_Q8_GROUP as f64 } else { 2.0 };
+        (self.num_layers as f64 * self.kv_dim as f64 * per_value * 2.0) as usize
+    }
+}
+
+/// KV cache storage chosen with `--kv-type` / `BEEBIT_KV_TYPE`: 0 = not set, 1 = f16, 2 = q8.
+static KV_TYPE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets the KV cache type for models loaded from now on (`f16` or `q8`, also `q8_0`).
+pub fn set_kv_cache_type(name: &str) -> Result<(), String> {
+    let v = match name.trim().to_ascii_lowercase().as_str() {
+        "f16" | "fp16" => 1,
+        "q8" | "q8_0" | "int8" => 2,
+        other => return Err(format!("unknown KV cache type '{other}' (expected f16 or q8)")),
+    };
+    KV_TYPE.store(v, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// True when the q8 KV cache was requested (flag first, then `BEEBIT_KV_TYPE`).
+pub fn kv_q8_requested() -> bool {
+    match KV_TYPE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => std::env::var("BEEBIT_KV_TYPE")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "q8" | "q8_0" | "int8"))
+            .unwrap_or(false),
+    }
+}
+
+/// Never let the KV cache take more than this share of the RAM that is free at load time.
+const KV_MAX_SHARE_OF_FREE_RAM: f64 = 0.6;
+
+/// Clamps a requested context to what the model was trained for (without RoPE scaling the model
+/// produces garbage past it) and to what fits in free RAM, saying why when it changes it.
+pub fn fit_context(requested: usize, train_ctx: usize, kv_bytes_per_token: usize) -> usize {
+    let mut ctx = requested;
+    if train_ctx > 0 && ctx > train_ctx {
+        eprintln!(
+            "[BeeBit] Context {requested} is longer than this model supports ({train_ctx} tokens); using {train_ctx}."
+        );
+        ctx = train_ctx;
+    }
+    let free = crate::memory::available_ram_bytes();
+    if free > 0 && kv_bytes_per_token > 0 {
+        let fits = ((free as f64 * KV_MAX_SHARE_OF_FREE_RAM) / kv_bytes_per_token as f64) as usize;
+        let fits = (fits / 256 * 256).max(512);
+        if ctx > fits {
+            let mib = |t: usize| (t * kv_bytes_per_token) as f64 / (1024.0 * 1024.0);
+            eprintln!(
+                "[BeeBit] Context {ctx} needs {:.0} MiB RAM but only {:.0} MiB is free; using {fits} ({:.0} MiB).",
+                mib(ctx),
+                free as f64 / (1024.0 * 1024.0),
+                mib(fits)
+            );
+            ctx = fits;
+        }
+    }
+    ctx
 }
 
 #[inline(always)]
@@ -363,23 +437,116 @@ impl RopeTables {
     }
 }
 
+/// Attention key/value cache: `[layer][pos][kv_dim]`, stored as f16 or, with `--kv-type q8`,
+/// as int8 with one f32 scale per 32 values (about half the RAM).
 pub struct KvCache {
     pub num_layers: usize,
     pub max_seq_len: usize,
     pub kv_dim: usize,
+    /// f16 storage (empty in q8 mode).
     pub k: Vec<u16>,
     pub v: Vec<u16>,
+    /// q8 storage (empty in f16 mode): values and per-32 scales.
+    pub kq: Vec<i8>,
+    pub vq: Vec<i8>,
+    pub ks: Vec<f32>,
+    pub vs: Vec<f32>,
 }
 
 impl KvCache {
     pub fn new(cfg: &ModelConfig) -> Self {
         let total = cfg.num_layers * cfg.max_seq_len * cfg.kv_dim;
+        let (f16_len, q8_len) = if cfg.kv_q8 { (0, total) } else { (total, 0) };
         Self {
             num_layers: cfg.num_layers,
             max_seq_len: cfg.max_seq_len,
             kv_dim: cfg.kv_dim,
-            k: vec![0u16; total],
-            v: vec![0u16; total],
+            k: vec![0u16; f16_len],
+            v: vec![0u16; f16_len],
+            kq: vec![0i8; q8_len],
+            vq: vec![0i8; q8_len],
+            ks: vec![0.0f32; q8_len / KV_Q8_GROUP],
+            vs: vec![0.0f32; q8_len / KV_Q8_GROUP],
+        }
+    }
+
+    #[inline]
+    pub fn is_q8(&self) -> bool {
+        !self.kq.is_empty()
+    }
+
+    /// Stores one head's key (`src.len()` values at flat offset `off`).
+    #[inline]
+    pub fn store_k(&mut self, off: usize, src: &[f32]) {
+        let n = src.len();
+        if self.is_q8() {
+            let g = off / KV_Q8_GROUP;
+            quantize_kv_q8(src, &mut self.kq[off..off + n], &mut self.ks[g..g + n / KV_Q8_GROUP]);
+        } else {
+            f32_slice_to_f16(src, &mut self.k[off..off + n]);
+        }
+    }
+
+    /// Stores one head's value.
+    #[inline]
+    pub fn store_v(&mut self, off: usize, src: &[f32]) {
+        let n = src.len();
+        if self.is_q8() {
+            let g = off / KV_Q8_GROUP;
+            quantize_kv_q8(src, &mut self.vq[off..off + n], &mut self.vs[g..g + n / KV_Q8_GROUP]);
+        } else {
+            f32_slice_to_f16(src, &mut self.v[off..off + n]);
+        }
+    }
+
+    /// `<q, key at off>`.
+    #[inline]
+    pub fn dot_k(&self, q: &[f32], off: usize) -> f32 {
+        let n = q.len();
+        if self.is_q8() {
+            dot_f32_q8(q, &self.kq[off..off + n], &self.ks[off / KV_Q8_GROUP..])
+        } else {
+            dot_f32_f16(q, &self.k[off..off + n])
+        }
+    }
+
+    /// `out += w * value at off`.
+    #[inline]
+    pub fn axpy_v(&self, w: f32, off: usize, out: &mut [f32]) {
+        let n = out.len();
+        if self.is_q8() {
+            axpy_q8_to_f32(w, &self.vq[off..off + n], &self.vs[off / KV_Q8_GROUP..], out);
+        } else {
+            axpy_f16_to_f32(w, &self.v[off..off + n], out);
+        }
+    }
+
+    /// Copies `n` keys and values starting at flat offset `off` out as f16 (SSD prefix cache).
+    pub fn read_f16(&self, off: usize, k_out: &mut [u16], v_out: &mut [u16]) {
+        let n = k_out.len();
+        if self.is_q8() {
+            for i in 0..n {
+                let g = (off + i) / KV_Q8_GROUP;
+                k_out[i] = f32_to_f16(self.kq[off + i] as f32 * self.ks[g]);
+                v_out[i] = f32_to_f16(self.vq[off + i] as f32 * self.vs[g]);
+            }
+        } else {
+            k_out.copy_from_slice(&self.k[off..off + n]);
+            v_out.copy_from_slice(&self.v[off..off + n]);
+        }
+    }
+
+    /// Writes `n` f16 keys and values at flat offset `off` (multiple of 32 in q8 mode).
+    pub fn write_f16(&mut self, off: usize, k_in: &[u16], v_in: &[u16]) {
+        let n = k_in.len();
+        if self.is_q8() {
+            let kf: Vec<f32> = k_in.iter().map(|&h| f16_to_f32(h)).collect();
+            let vf: Vec<f32> = v_in.iter().map(|&h| f16_to_f32(h)).collect();
+            self.store_k(off, &kf);
+            self.store_v(off, &vf);
+        } else {
+            self.k[off..off + n].copy_from_slice(k_in);
+            self.v[off..off + n].copy_from_slice(v_in);
         }
     }
 
@@ -717,7 +884,13 @@ impl Qwen3Engine {
         gpu_mode: GpuLayersMode,
         gpu_device: Option<usize>,
     ) -> io::Result<Self> {
-        let cfg = ModelConfig::from_gguf(gguf, max_seq_len)?;
+        let mut cfg = ModelConfig::from_gguf(gguf, max_seq_len)?;
+        // q8 KV needs whole 32-value groups per head; the GPU path keeps f16.
+        cfg.kv_q8 = kv_q8_requested()
+            && cfg.head_dim % KV_Q8_GROUP == 0
+            && matches!(gpu_mode, GpuLayersMode::CpuOnly | GpuLayersMode::Auto);
+        cfg.max_seq_len = fit_context(cfg.max_seq_len, cfg.train_ctx, cfg.kv_bytes_per_token());
+        let max_seq_len = cfg.max_seq_len;
         let emb_info = gguf.tensors.get("token_embd.weight").ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "Missing token_embd.weight")
         })?;
@@ -974,6 +1147,9 @@ impl Qwen3Engine {
                 gpu_opt = None;
                 gpu_device_name = None;
                 gpu_vram_bytes = 0;
+            } else if cfg.kv_q8 {
+                eprintln!("[BeeBit] q8 KV cache is CPU-only; using f16 KV with GPU layers.");
+                cfg.kv_q8 = false;
             }
 
             let fast_head = if gpu_has_lm_head {
@@ -1941,7 +2117,7 @@ impl Qwen3Engine {
                 unsafe {
                     let kv_mut = &mut **kv_sync.get();
                     let off = kv_base_off + hk * hd;
-                    f32_slice_to_f16(&head_buf[..hd], &mut kv_mut.k[off..off + hd]);
+                    kv_mut.store_k(off, &head_buf[..hd]);
                 }
             } else {
                 let hv = h_task - cfg.num_heads - cfg.num_kv_heads;
@@ -1954,7 +2130,7 @@ impl Qwen3Engine {
                 unsafe {
                     let kv_mut = &mut **kv_sync.get();
                     let off = kv_base_off + hv * hd;
-                    f32_slice_to_f16(&head_buf[..hd], &mut kv_mut.v[off..off + hd]);
+                    kv_mut.store_v(off, &head_buf[..hd]);
                 }
             }
         });
@@ -2316,7 +2492,7 @@ impl Qwen3Engine {
                 unsafe {
                     let kv_mut = &mut **kv_sync.get();
                     let off = kv_base_off + hk * hd;
-                    f32_slice_to_f16(&head_buf[..hd], &mut kv_mut.k[off..off + hd]);
+                    kv_mut.store_k(off, &head_buf[..hd]);
                 }
             } else {
                 let hv = h_task - cfg.num_heads - cfg.num_kv_heads;
@@ -2329,7 +2505,7 @@ impl Qwen3Engine {
                 unsafe {
                     let kv_mut = &mut **kv_sync.get();
                     let off = kv_base_off + hv * hd;
-                    f32_slice_to_f16(&head_buf[..hd], &mut kv_mut.v[off..off + hd]);
+                    kv_mut.store_v(off, &head_buf[..hd]);
                 }
             }
         });
@@ -2349,8 +2525,7 @@ impl Qwen3Engine {
             let mut sum_exp = 0.0f32;
             for t in 0..seq_len {
                 let kv_off = layer_kv_base + t * cfg.kv_dim + hkv * hd;
-                let score = dot_f32_f16(q_slice, &kv_ref.k[kv_off..kv_off + hd]) * inv_sqrt_hd;
-                let v_f16 = &kv_ref.v[kv_off..kv_off + hd];
+                let score = kv_ref.dot_k(q_slice, kv_off) * inv_sqrt_hd;
                 if score > max_score {
                     let rescale = (max_score - score).exp();
                     if sum_exp > 0.0 {
@@ -2360,11 +2535,11 @@ impl Qwen3Engine {
                     }
                     sum_exp = sum_exp * rescale + 1.0;
                     max_score = score;
-                    axpy_f16_to_f32(1.0, v_f16, &mut out_head[..hd]);
+                    kv_ref.axpy_v(1.0, kv_off, &mut out_head[..hd]);
                 } else {
                     let w = (score - max_score).exp();
                     sum_exp += w;
-                    axpy_f16_to_f32(w, v_f16, &mut out_head[..hd]);
+                    kv_ref.axpy_v(w, kv_off, &mut out_head[..hd]);
                 }
             }
             let inv_sum = 1.0 / sum_exp;
@@ -2775,10 +2950,7 @@ impl Qwen3Engine {
                                 unsafe {
                                     let kv_mut = &mut **kv_sync.get();
                                     let off = kv_base + hk * hd;
-                                    f32_slice_to_f16(
-                                        &head_bufs[bi][..hd],
-                                        &mut kv_mut.k[off..off + hd],
-                                    );
+                                    kv_mut.store_k(off, &head_bufs[bi][..hd]);
                                 }
                             } else {
                                 let hv = h_task - cfg.num_heads - cfg.num_kv_heads;
@@ -2791,10 +2963,7 @@ impl Qwen3Engine {
                                 unsafe {
                                     let kv_mut = &mut **kv_sync.get();
                                     let off = kv_base + hv * hd;
-                                    f32_slice_to_f16(
-                                        &head_bufs[bi][..hd],
-                                        &mut kv_mut.v[off..off + hd],
-                                    );
+                                    kv_mut.store_v(off, &head_bufs[bi][..hd]);
                                 }
                             }
                         }
@@ -2851,18 +3020,35 @@ impl Qwen3Engine {
                     }
 
                     ATTN_SCORES.with(|sc| {
-                        attn_multi8_f16(
-                            &q8[..8 * hd],
-                            &lens,
-                            &kv_ref.k,
-                            &kv_ref.v,
-                            layer_kv_base + hkv * hd,
-                            cfg.kv_dim,
-                            hd,
-                            inv_sqrt_hd,
-                            &mut sc.borrow_mut(),
-                            &mut out8[..8 * hd],
-                        );
+                        if kv_ref.is_q8() {
+                            attn_multi8_q8(
+                                &q8[..8 * hd],
+                                &lens,
+                                &kv_ref.kq,
+                                &kv_ref.ks,
+                                &kv_ref.vq,
+                                &kv_ref.vs,
+                                layer_kv_base + hkv * hd,
+                                cfg.kv_dim,
+                                hd,
+                                inv_sqrt_hd,
+                                &mut sc.borrow_mut(),
+                                &mut out8[..8 * hd],
+                            );
+                        } else {
+                            attn_multi8_f16(
+                                &q8[..8 * hd],
+                                &lens,
+                                &kv_ref.k,
+                                &kv_ref.v,
+                                layer_kv_base + hkv * hd,
+                                cfg.kv_dim,
+                                hd,
+                                inv_sqrt_hd,
+                                &mut sc.borrow_mut(),
+                                &mut out8[..8 * hd],
+                            );
+                        }
                     });
 
                     for j in 0..n_real {
@@ -3421,14 +3607,12 @@ fn attention_online_head(
     scale: f32,
     out: &mut [f32],
 ) {
-    let hd = q.len();
     out.fill(0.0);
     let mut max_score = f32::NEG_INFINITY;
     let mut sum_exp = 0.0f32;
     for t in 0..seq_len {
         let off = base + t * stride;
-        let score = dot_f32_f16(q, &kv.k[off..off + hd]) * scale;
-        let v_f16 = &kv.v[off..off + hd];
+        let score = kv.dot_k(q, off) * scale;
         if score > max_score {
             let rescale = (max_score - score).exp();
             if sum_exp > 0.0 {
@@ -3438,11 +3622,11 @@ fn attention_online_head(
             }
             sum_exp = sum_exp * rescale + 1.0;
             max_score = score;
-            axpy_f16_to_f32(1.0, v_f16, out);
+            kv.axpy_v(1.0, off, out);
         } else {
             let w = (score - max_score).exp();
             sum_exp += w;
-            axpy_f16_to_f32(w, v_f16, out);
+            kv.axpy_v(w, off, out);
         }
     }
     let inv_sum = 1.0 / sum_exp;

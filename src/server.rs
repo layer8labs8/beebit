@@ -264,6 +264,48 @@ impl ServerState {
         Ok(())
     }
 
+    /// Changes the working context (KV-cache size) by reloading the active model, like Ollama does
+    /// for a new `num_ctx`. The engine clamps it to the model's trained length and to free RAM.
+    /// Asking again for the same value is a no-op.
+    pub fn set_context_len(&mut self, requested: usize) -> Result<(), String> {
+        let requested = requested.clamp(256, 1 << 24);
+        let mut dcfg = self.dynamic_models.clone().unwrap_or(DynamicModelConfig {
+            active_path: PathBuf::from(&self.model_name),
+            models_dir: None,
+            ctx_len: self.engine.cfg.max_seq_len,
+            ram_budget_mb: None,
+            gpu_mode: GpuLayersMode::Auto,
+            gpu_device: None,
+            kv_cache_dir: None,
+        });
+        if dcfg.ctx_len == requested || self.engine.cfg.max_seq_len == requested {
+            return Ok(());
+        }
+        let path = dcfg.active_path.clone();
+        if !path.is_file() {
+            return Err("context can only be changed when the model was loaded from a file".into());
+        }
+        let previous = dcfg.ctx_len;
+        dcfg.ctx_len = requested;
+        self.dynamic_models = Some(dcfg);
+        eprintln!("[BeeBit] Changing context to {requested} tokens (reloading the model)...");
+        if let Err(e) = self.load_model_from_path(&path, None) {
+            if let Some(d) = self.dynamic_models.as_mut() {
+                d.ctx_len = previous;
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Applies Ollama's `options.num_ctx` when a request carries one.
+    fn apply_num_ctx(&mut self, body: &str) -> Result<(), String> {
+        match json_get_usize(body, "num_ctx") {
+            Some(n) if n > 0 => self.set_context_len(n),
+            _ => Ok(()),
+        }
+    }
+
     /// Dynamically switches the active model when an Ollama/OpenAI client requests another
     /// locally discovered `.gguf` model. Unknown placeholder names (e.g. `"gpt-4"`, `"default"`)
     /// fall back to the active model for broad OpenAI client compatibility.
@@ -664,6 +706,7 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
         ("POST", "/api/beebit/thermal")
             | ("POST", "/api/beebit/select")
             | ("POST", "/api/beebit/gpu")
+            | ("POST", "/api/beebit/context")
             | ("POST", "/api/beebit/hf")
             | ("POST", "/api/beebit/pull")
             | ("GET", "/api/beebit/pull/status")
@@ -763,6 +806,20 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
         }
         ("POST", "/api/beebit/gpu") => {
             handle_beebit_gpu(&mut stream, body_str, shared, cors_ref)
+        }
+        ("POST", "/api/beebit/context") => {
+            if !validate_json_object(body_str) {
+                return write_json_error(&mut stream, "400 Bad Request", "Invalid JSON", cors_ref);
+            }
+            let Some(ctx) = json_get_usize(body_str, "ctx") else {
+                return write_json_error(&mut stream, "400 Bad Request", "Missing 'ctx' (tokens)", cors_ref);
+            };
+            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(msg) = st.set_context_len(ctx) {
+                return write_json_error(&mut stream, "500 Internal Server Error", &msg, cors_ref);
+            }
+            let json = format_status_json(&st);
+            write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }
         ("POST", "/api/beebit/browse") => {
             handle_beebit_browse(&mut stream, shared, cors_ref)
@@ -1089,7 +1146,7 @@ fn format_status_json(st: &ServerState) -> String {
     let gpu_active = st.engine.gpu_layers > 0;
     let gpu_vram_mb = st.engine.gpu_vram_bytes as f64 / (1024.0 * 1024.0);
     format!(
-        "{{\"status\":\"ok\",\"version\":\"{}\",\"model\":\"{}\",\"arch\":\"{}\",\"mode\":\"{}\",\"thermal\":\"{}\",\"cool_ms\":{},\"backend\":\"{}\",\"layer_ram_mb\":{:.1},\"rss_mb\":{:.1},\"model_file_mb\":{:.1},\"ctx_len\":{},\"threads\":{},\"has_draft\":{},\"gpu_available\":{},\"gpu_active\":{},\"gpu_layers\":{},\"gpu_vram_mb\":{:.1},\"gpu_name\":\"{}\"}}",
+        "{{\"status\":\"ok\",\"version\":\"{}\",\"model\":\"{}\",\"arch\":\"{}\",\"mode\":\"{}\",\"thermal\":\"{}\",\"cool_ms\":{},\"backend\":\"{}\",\"layer_ram_mb\":{:.1},\"rss_mb\":{:.1},\"model_file_mb\":{:.1},\"ctx_len\":{},\"ctx_max\":{},\"kv_mb_per_1k\":{:.1},\"ram_free_mb\":{:.0},\"threads\":{},\"has_draft\":{},\"gpu_available\":{},\"gpu_active\":{},\"gpu_layers\":{},\"gpu_vram_mb\":{:.1},\"gpu_name\":\"{}\"}}",
         env!("CARGO_PKG_VERSION"),
         json_escape(&st.model_name),
         json_escape(&st.engine.cfg.arch),
@@ -1101,6 +1158,9 @@ fn format_status_json(st: &ServerState) -> String {
         rss_mb,
         model_file_mb,
         st.engine.cfg.max_seq_len,
+        st.engine.cfg.train_ctx,
+        (st.engine.cfg.kv_bytes_per_token() * 1024) as f64 / (1024.0 * 1024.0),
+        crate::memory::available_ram_bytes() as f64 / (1024.0 * 1024.0),
         st.pool.num_threads(),
         st.draft_runner.is_some(),
         gpu_available,
@@ -2250,7 +2310,7 @@ fn handle_ollama_chat(
     let json_mode = json_output_mode(body);
     add_output_instructions(&mut messages, &tools, json_mode.as_ref());
     let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(msg) = st.ensure_model_loaded(req_model.as_deref()) {
+    if let Err(msg) = st.ensure_model_loaded(req_model.as_deref()).and_then(|_| st.apply_num_ctx(body)) {
         return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
     }
     let sampling =
@@ -2345,7 +2405,7 @@ fn handle_ollama_generate(
     let raw_mode = json_get_bool(body, "raw").unwrap_or(false);
     let req_model = json_get_string(body, "model");
     let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(msg) = st.ensure_model_loaded(req_model.as_deref()) {
+    if let Err(msg) = st.ensure_model_loaded(req_model.as_deref()).and_then(|_| st.apply_num_ctx(body)) {
         return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
     }
     let sampling =

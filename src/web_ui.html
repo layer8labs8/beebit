@@ -388,6 +388,7 @@
   .ctrl-pill.active-cool { color: var(--text); border-color: var(--border-focus); }
   .ctrl-pill.active-gpu { color: var(--amber); border-color: #6b5220; }
   select.ctrl-pill { padding-right: 6px; max-width: 240px; }
+  #ctx-select { max-width: 132px; }
 
   /* Models Modal (Minimal Matte Monochrome) */
   .modal-backdrop {
@@ -599,6 +600,7 @@
           <button class="ctrl-pill" id="btn-models" title="Open local .gguf file or download from HuggingFace / URL">+ Models</button>
           <button class="ctrl-pill" id="btn-gpu" title="Toggle CPU vs OpenCL GPU backend">CPU</button>
           <button class="ctrl-pill" id="btn-thermal" title="Cycle CPU thermal profile (Performance / Balanced / Cool)">Perf</button>
+          <select class="ctrl-pill" id="ctx-select" title="Context length: how much of the chat the model remembers. Longer uses more RAM."></select>
           <button class="ctrl-pill" id="btn-temp-quick" title="Toggle sampled (0.7) vs greedy (0.0)">t=0.7</button>
         </div>
         <button class="send-btn" id="btn-send" title="Send (Enter)">
@@ -677,6 +679,7 @@ const elModelSel = document.getElementById('model-select');
 const elModelsBtn = document.getElementById('btn-models');
 const elGpuBtn = document.getElementById('btn-gpu');
 const elThermal = document.getElementById('btn-thermal');
+const elCtx = document.getElementById('ctx-select');
 const elModal = document.getElementById('models-modal');
 const elModalClose = document.getElementById('btn-modal-close');
 const elBrowseBtn = document.getElementById('btn-browse-file');
@@ -962,6 +965,7 @@ function updateStatusUI(st) {
   const short = shortModelName(st.model);
   elSideModel.textContent = `${short} · ${fmtMem(st.model_file_mb)}`;
   elWhisper.textContent = `${st.backend} · ${fmtMem(st.rss_mb)} RAM · ctx ${st.ctx_len}`;
+  renderCtxOptions(st);
   const tMap = { performance: 'Perf', balanced: 'Balanced', cool: 'Cool' };
   elThermal.textContent = tMap[st.thermal] || st.thermal;
   elThermal.classList.toggle('active-cool', st.thermal === 'cool');
@@ -1048,6 +1052,64 @@ elModelSel.addEventListener('change', async () => {
   } catch (_) {
     await refreshServer();
   } finally {
+    elDot.classList.remove('busy');
+  }
+});
+
+function fmtCtx(n) {
+  return n >= 1024 && n % 1024 === 0 ? `${n / 1024}K` : String(n);
+}
+
+// Context choices up to the model's trained length, each with its RAM cost. Choices that do
+// not fit in free RAM are disabled (the current KV cache is freed when the context changes).
+function renderCtxOptions(st) {
+  if (!elCtx || elCtx.matches(':focus')) return;
+  const perK = st.kv_mb_per_1k || 0;
+  const max = st.ctx_max || 131072;
+  const room = (st.ram_free_mb || 0) * 0.6 + perK * (st.ctx_len / 1024);
+  const sizes = [2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144].filter(n => n <= max);
+  if (st.ctx_max && !sizes.includes(st.ctx_max)) sizes.push(st.ctx_max);
+  if (!sizes.includes(st.ctx_len)) sizes.push(st.ctx_len);
+  sizes.sort((a, b) => a - b);
+  elCtx.innerHTML = '';
+  for (const n of sizes) {
+    const mb = perK * n / 1024;
+    const opt = document.createElement('option');
+    opt.value = n;
+    opt.textContent = `ctx ${fmtCtx(n)} · ${fmtMem(mb)}`;
+    if (st.ram_free_mb && mb > room && n !== st.ctx_len) {
+      opt.disabled = true;
+      opt.textContent += ' · no RAM';
+    }
+    opt.selected = n === st.ctx_len;
+    elCtx.appendChild(opt);
+  }
+}
+
+elCtx.addEventListener('change', async () => {
+  const n = parseInt(elCtx.value, 10);
+  if (!n || state.streaming || !state.status || n === state.status.ctx_len) return;
+  elDot.classList.add('busy');
+  elCtx.disabled = true;
+  elSideModel.textContent = `Changing context to ${fmtCtx(n)}...`;
+  try {
+    const r = await fetch('/api/beebit/context', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ctx: n }),
+    });
+    if (r.ok) {
+      state.lastStats = null;
+      updateStatusUI(await r.json());
+    } else {
+      const err = await r.json().catch(() => ({}));
+      elFoot.textContent = (err.error && err.error.message) || `Context change failed (${r.status})`;
+      updateStatusUI(state.status);
+    }
+  } catch (_) {
+    updateStatusUI(state.status);
+  } finally {
+    elCtx.disabled = false;
     elDot.classList.remove('busy');
   }
 });

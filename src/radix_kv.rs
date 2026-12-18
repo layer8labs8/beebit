@@ -160,10 +160,11 @@ impl RadixKvCache {
             for l in 0..self.num_layers {
                 let src_off = l * elems_per_layer;
                 let dst_off = l * kv.max_seq_len * kv.kv_dim + pos_start * kv.kv_dim;
-                kv.k[dst_off..dst_off + elems_per_layer]
-                    .copy_from_slice(&k_src[src_off..src_off + elems_per_layer]);
-                kv.v[dst_off..dst_off + elems_per_layer]
-                    .copy_from_slice(&v_src[src_off..src_off + elems_per_layer]);
+                kv.write_f16(
+                    dst_off,
+                    &k_src[src_off..src_off + elems_per_layer],
+                    &v_src[src_off..src_off + elems_per_layer],
+                );
             }
             stats.matched_tokens = pos_start + KV_BLOCK_TOKENS;
         }
@@ -198,10 +199,11 @@ impl RadixKvCache {
                 for l in 0..self.num_layers {
                     let src_off = l * kv.max_seq_len * kv.kv_dim + pos_start * kv.kv_dim;
                     let dst_off = l * elems_per_layer;
-                    k_dst[dst_off..dst_off + elems_per_layer]
-                        .copy_from_slice(&kv.k[src_off..src_off + elems_per_layer]);
-                    v_dst[dst_off..dst_off + elems_per_layer]
-                        .copy_from_slice(&kv.v[src_off..src_off + elems_per_layer]);
+                    kv.read_f16(
+                        src_off,
+                        &mut k_dst[dst_off..dst_off + elems_per_layer],
+                        &mut v_dst[dst_off..dst_off + elems_per_layer],
+                    );
                 }
             }
 

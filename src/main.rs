@@ -371,8 +371,11 @@ fn format_backend_label(engine: &Qwen3Engine) -> String {
             "CPU Scalar"
         };
         format!(
-            "{cpu_tag} (layer_RAM={:.1} MiB)",
-            engine.resident_layer_bytes as f64 / (1024.0 * 1024.0)
+            "{cpu_tag} (layer_RAM={:.1} MiB, ctx={} KV={} {:.0} MiB)",
+            engine.resident_layer_bytes as f64 / (1024.0 * 1024.0),
+            engine.cfg.max_seq_len,
+            if engine.cfg.kv_q8 { "q8" } else { "f16" },
+            (engine.cfg.kv_bytes_per_token() * engine.cfg.max_seq_len) as f64 / (1024.0 * 1024.0)
         )
     }
 }
@@ -607,6 +610,12 @@ impl CliOpts {
                 }
                 "--head-topk" => {
                     opts.topk_head = parse_arg(args, &mut i, "--head-topk");
+                }
+                "--kv-type" | "--cache-type" => {
+                    let t = next_arg(args, &mut i, "--kv-type");
+                    if let Err(e) = beebit::qwen3::set_kv_cache_type(t) {
+                        die(&e);
+                    }
                 }
                 "--ram-budget-mb" => {
                     opts.ram_budget_mb = Some(parse_arg(args, &mut i, "--ram-budget-mb"));
@@ -1959,6 +1968,12 @@ fn cmd_mcp(args: &[String]) {
                 }
                 cfg.ctx_len = c;
             }
+            "--kv-type" | "--cache-type" => {
+                let t = next_arg(args, &mut i, "--kv-type");
+                if let Err(e) = beebit::qwen3::set_kv_cache_type(t) {
+                    die(&e);
+                }
+            }
             "--ram-budget-mb" | "--ram-budget" => {
                 cfg.ram_budget_mb = Some(parse_arg(args, &mut i, "--ram-budget-mb"));
             }
@@ -2027,7 +2042,7 @@ fn print_usage() {
            beebit run         <model> [-p \"prompt\" | -f <file>] [--mode turbo-dense|dense|turbo-q4|speculative] [--thermal performance|balanced|cool] [--cool-ms N] [--temp 0.0] [--top-k 40] [--top-p 0.95] [--min-p 0.05] [--repeat-penalty 1.0] [--seed N] [--kv-cache] [-n 128] [--chat]\n\
            beebit app         [model] [--models-dir <dir>] [--thermal performance|balanced|cool]  (Desktop app window)\n\
            beebit tui         [model] [--models-dir <dir>] [--thermal performance|balanced|cool]  (OpenCode-style TUI)\n\
-           beebit serve       [model] [--models-dir <dir>] [--allow-origin <url>] [--api-key <key>] [--thermal performance|balanced|cool] [--gpu-layers auto|all|0|N] [--port 11434] [-t 6]\n\
+           beebit serve       [model] [--models-dir <dir>] [--allow-origin <url>] [--api-key <key>] [--thermal performance|balanced|cool] [--gpu-layers auto|all|0|N] [--port 11434] [-t 6] [-c 2048] [--kv-type f16|q8]\n\
            beebit mcp         [model] [--models-dir <dir>] [--preload] [-t 6]  (JSON-RPC 2.0 stdio)\n\
            beebit interactive <model> [--gpu-layers auto|all|0|N] [--temp 0.7] [-n 192]\n\
            beebit gui         <model> [--gpu-layers auto|all|0|N] [-n 96]\n\

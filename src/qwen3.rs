@@ -620,7 +620,7 @@ pub struct DecodeScratch {
 impl DecodeScratch {
     pub fn new(cfg: &ModelConfig, n_threads: usize) -> Self {
         let partials_len = if cfg.is_relu2 {
-            n_threads.max(1) * cfg.hidden_size
+            RELU2_RANGES_PER_THREAD * n_threads.max(1) * cfg.hidden_size
         } else {
             0
         };
@@ -666,6 +666,9 @@ pub struct Qwen3Engine {
     pub resident_layer_bytes: usize,
     pub streamed_layer_bytes_per_token: usize,
 }
+
+/// Fixed column ranges per thread for BitNet's sparse `W_down` (deterministic, load-balanced).
+const RELU2_RANGES_PER_THREAD: usize = 4;
 
 /// Control and user-defined token ids from GGUF `tokenizer.ggml.token_type` (types 3 and 4),
 /// capped at 1024: chat-format tokens the fast LM head must always score exactly.
@@ -2080,23 +2083,25 @@ impl Qwen3Engine {
                     }
                 }
 
+                // One fixed contiguous range of active columns per partial row, indexed by task
+                // (not by whichever thread runs it): the summation order is the same on every run,
+                // so greedy output is deterministic with any thread count.
                 let n_threads = pool.num_threads();
-                let partials_mut = unsafe { &mut *scratch.thread_partials.get() };
-                partials_mut.fill(0.0);
                 let partials_sync = &scratch.thread_partials;
                 let act_idx = &scratch.active_ffn_idx;
                 let act_val = &scratch.active_ffn_val;
                 let n_act = act_idx.len();
-                let chunk = 32usize;
-                let n_tasks = (n_act + chunk - 1) / chunk;
+                let chunk = n_act.div_ceil(RELU2_RANGES_PER_THREAD * n_threads).max(1);
+                let n_tasks = n_act.div_ceil(chunk);
 
-                pool.parallel_for(n_tasks, |tid, t_idx| {
+                pool.parallel_for(n_tasks, |_tid, t_idx| {
                     let s = t_idx * chunk;
                     let e = (s + chunk).min(n_act);
                     let y_local = unsafe {
                         &mut (&mut *partials_sync.get())
-                            [tid * cfg.hidden_size..(tid + 1) * cfg.hidden_size]
+                            [t_idx * cfg.hidden_size..(t_idx + 1) * cfg.hidden_size]
                     };
+                    y_local.fill(0.0);
                     let mut i = s;
                     while i + 4 <= e {
                         down_cols.axpy4_columns(
@@ -2112,13 +2117,22 @@ impl Qwen3Engine {
                     }
                 });
 
+                // Parallel fixed-order reduction over disjoint 256-float strips of `x`.
                 let partials = unsafe { &*partials_sync.get() };
-                for t in 0..n_threads {
-                    let row = &partials[t * cfg.hidden_size..(t + 1) * cfg.hidden_size];
-                    for i in 0..cfg.hidden_size {
-                        scratch.x[i] += row[i];
+                let x_ptr = scratch.x.as_mut_ptr() as usize;
+                let d = cfg.hidden_size;
+                let strip = 256usize;
+                pool.parallel_for(d.div_ceil(strip), |_tid, si| {
+                    let s0 = si * strip;
+                    let s1 = (s0 + strip).min(d);
+                    let x = unsafe { std::slice::from_raw_parts_mut((x_ptr as *mut f32).add(s0), s1 - s0) };
+                    for t in 0..n_tasks {
+                        let row = &partials[t * d + s0..t * d + s1];
+                        for (xi, ri) in x.iter_mut().zip(row) {
+                            *xi += ri;
+                        }
                     }
-                }
+                });
             }
         } else {
             let use_q8_0_gu = layer.use_q8_0_gu();

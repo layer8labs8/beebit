@@ -93,11 +93,17 @@ def get_source():
     if src.exists():
         shutil.rmtree(src)
     tars = list(pathlib.Path("/kaggle/input").rglob("beebit_src.tar.gz"))
-    if not tars:
-        raise FileNotFoundError("beebit_src.tar.gz not found under /kaggle/input")
-    src.mkdir(parents=True)
-    with tarfile.open(tars[0], "r:gz") as tf:
-        tf.extractall(src)
+    if tars:
+        src.mkdir(parents=True)
+        with tarfile.open(tars[0], "r:gz") as tf:
+            tf.extractall(src)
+    else:
+        # Kaggle unpacks uploaded archives: use the folder holding the top-level Cargo.toml.
+        cargos = [p for p in pathlib.Path("/kaggle/input").rglob("Cargo.toml") if "crates" not in p.parts]
+        if not cargos:
+            raise FileNotFoundError("BeeBit source not found under /kaggle/input")
+        shutil.copytree(cargos[0].parent, src)
+    log(f"source: {src} ({sum(1 for _ in src.rglob('*.rs'))} .rs files)")
     for bad in [src / "rust-toolchain.toml", src / "kaggle api.txt"]:
         if bad.exists():
             bad.unlink()

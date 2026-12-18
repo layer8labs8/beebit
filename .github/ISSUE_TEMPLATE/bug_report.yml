@@ -1,0 +1,43 @@
+name: Bug report
+description: Something crashes, looks wrong, or is slower than expected
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you expect, and what did you see instead?
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command or steps
+      description: The exact command you ran (or the clicks in the app).
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: BeeBit version
+      description: Output of `beebit --version`
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: OS and CPU
+      placeholder: "Windows 11, Intel i5-1235U / Ubuntu 22.04, Ryzen 5 5600"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model file
+      placeholder: Qwen3-0.6B-Q4_0.gguf
+  - type: textarea
+    id: log
+    attributes:
+      label: Log output
+      render: text

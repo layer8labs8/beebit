@@ -16,7 +16,7 @@ Run local LLMs (0.5B–8B & BitNet 1.58-bit) with a built-in **Desktop App**, **
 [![Dependencies: 0](https://img.shields.io/badge/crates-0%20dependencies-1f1f23?style=flat)](#architecture--simd-backends)
 [![Binary Size](https://img.shields.io/badge/binary-~1.7%20MB-1f1f23?style=flat)](#quick-start)
 
-[Quick Start](#quick-start) · [Benchmarks](#benchmarks) · [Desktop App & TUI](#desktop-app-tui--thermal-control) · [HTTP API & MCP](#http-server-security--mcp) · [C API](#c-api-shared-library) · [Sponsors](#sponsors) · [Limitations](#limitations)
+[Quick Start](#quick-start) · [Benchmarks](#benchmarks) · [Desktop App & TUI](#desktop-app-tui--thermal-control) · [HTTP API & MCP](#http-server-security--mcp) · [C API](#c-api-shared-library) · [Limitations](#limitations) · [Report a bug](#feedback--bug-reports)
 
 <br />
 
@@ -36,7 +36,7 @@ Run local LLMs (0.5B–8B & BitNet 1.58-bit) with a built-in **Desktop App**, **
 | **External dependencies** | **0 crates** (pure Rust `std` + runtime-dispatched SIMD) | CMake, C++ toolchain, Go/Python/Electron |
 | **Built-in interfaces** | **Desktop App** (`beebit app` or double-click `.exe`), **TUI** (`beebit tui`), **CLI**, **OpenAI/Ollama API**, **MCP**, **C DLL** | Separate daemon + separate Web UI + separate MCP bridge |
 | **Native quantization** | `Q4_0`, `Q4_1`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, **BitNet `I2_S` (1.58-bit)** | BitNet typically requires a separate `bitnet.cpp` fork |
-| **x86-64 CPU throughput** | **+35%…+59%** prefill & **+8%…+32%** decode vs `llama.cpp` (`0.6B–8B`), **+1%…+23%** vs `Ollama` (`0.6B–4B`), **+67%** decode vs `bitnet.cpp` | Reference baselines (see [Benchmarks](#benchmarks); macOS is CPU-only NEON, no Metal yet) |
+| **x86-64 CPU throughput** | On a 4-vCPU Xeon (Kaggle): **+35%…+59%** prefill & **+8%…+32%** decode vs `llama.cpp` (`0.6B–8B`), **+1%…+23%** vs `Ollama` (`0.6B–4B`), **+67%** decode vs `bitnet.cpp`. Results vary by CPU: on a 4C/8T laptop (i7-8565U) decode is ahead but `Q4_K_M` prefill trails `llama.cpp` by 13–25% | Reference baselines (see [Benchmarks](#benchmarks); macOS is CPU-only NEON, no Metal yet) |
 
 ---
 
@@ -295,6 +295,7 @@ Samples: [C](examples/c/main.c) · [Python `ctypes`](examples/python/ctypes_dll.
 
 ## Limitations
 
+- **Results vary by CPU:** the headline numbers come from a 4-vCPU Xeon. On the i7-8565U laptop, `Q4_K_M` prefill is 13–25% behind `llama.cpp` while decode is ahead. Please share your own numbers in an issue.
 - **macOS (Apple Silicon):** Unsigned binary (requires `xattr -d com.apple.quarantine beebit` on first run) and CPU-only ARM64 NEON with no Metal GPU backend yet — expect BeeBit on macOS to be slower than Ollama or `llama.cpp` with Metal.
 - **OpenCL GPU vs CUDA/Vulkan/Metal:** BeeBit includes a zero-dependency OpenCL 1.2 GPU backend for VRAM offload (`0 MiB` CPU layer RAM), not yet dedicated CUDA, Vulkan, or Metal backends. On weak laptop GPUs (e.g. MX230), CPU AVX2 is faster than OpenCL.
 - **Large-model memory bandwidth:** On 7B–8B models, single-token CPU decode is RAM-bandwidth bound (`~3–4 tok/s` on 4-vCPU Xeon, matching Ollama at `t=0.8`); draft-model speculative decoding (`0.6B -> 4B/8B`) is the planned lever for higher decode speed.
@@ -302,6 +303,12 @@ Samples: [C](examples/c/main.c) · [Python `ctypes`](examples/python/ctypes_dll.
 - **Model families:** Gemma, Phi, Mistral, and MoE architectures are planned for `v1.0+` (see [ROADMAP.md](ROADMAP.md)).
 - **No embeddings endpoint yet:** `/v1/embeddings` and `/api/embeddings` are planned for `v1.0`.
 - **Full-precision weights:** `F16`/`BF16`/`F32` GGUF models load cleanly and pack into 8-bit `Q8` tiles in RAM (negligible PPL difference, 2–4× smaller RAM); native unquantized float matmul kernels are not implemented.
+
+---
+
+## Feedback & Bug Reports
+
+BeeBit is young and moves fast. If something breaks, looks wrong or is slower than expected on your machine, please [open an issue](https://github.com/layer8labs8/beebit/issues/new/choose) with your OS, CPU, model file and the command you ran — bugs are fixed quickly.
 
 ---
 

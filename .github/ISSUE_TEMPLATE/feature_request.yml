@@ -1,0 +1,15 @@
+name: Feature request
+description: A model, API or feature you need
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you need?
+      description: Describe the use case, not only the solution.
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model or format (if relevant)

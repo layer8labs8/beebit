@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Commercial license
+    url: https://github.com/layer8labs8/beebit/blob/main/COMMERCIAL.md
+    about: Embedding BeeBit in closed-source software

@@ -1481,6 +1481,53 @@ pub(crate) fn prepare_prompt_ids(
     Ok(prompt_ids)
 }
 
+/// Builds chat prompt ids that fit the context window: when the conversation is too long, the
+/// oldest non-system messages are dropped (system prompt and the latest message are kept),
+/// leaving room for up to `max_new` generated tokens (at most half the window).
+pub(crate) fn prepare_chat_prompt_ids(
+    st: &ServerState,
+    messages: &[(String, String)],
+    max_new: usize,
+) -> Result<Vec<u32>, String> {
+    let ctx = st.engine.cfg.max_seq_len;
+    let reserve = max_new.clamp(16, (ctx / 2).max(16));
+    let budget = ctx.saturating_sub(reserve).max(1);
+    let mut msgs: Vec<(String, String)> = messages.to_vec();
+    let mut dropped = 0usize;
+    loop {
+        let formatted = st.tokenizer.format_chat_messages(&st.engine.cfg.arch, &msgs);
+        let fits = st.tokenizer.encode(&formatted).len() <= budget;
+        // Oldest message that may be dropped: not a system prompt and not the latest turn.
+        let victim = msgs
+            .iter()
+            .enumerate()
+            .position(|(i, (role, _))| role != "system" && i + 1 < msgs.len());
+        match (fits, victim) {
+            (true, _) | (false, None) => {
+                if dropped > 0 {
+                    eprintln!(
+                        "[BeeBit] Conversation longer than context ({ctx} tokens): dropped {dropped} oldest message(s)"
+                    );
+                }
+                return prepare_prompt_ids(st, &formatted, true);
+            }
+            (false, Some(i)) => {
+                msgs.remove(i);
+                dropped += 1;
+                // Do not start the history with an orphan assistant reply.
+                while let Some(j) = msgs.iter().position(|(r, _)| r != "system") {
+                    if msgs[j].0 == "assistant" && j + 1 < msgs.len() {
+                        msgs.remove(j);
+                        dropped += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn generate_streamed<F>(
     st: &mut ServerState,
     prompt_ids: &[u32],
@@ -1861,10 +1908,7 @@ fn handle_openai_chat(
         resolve_endpoint_sampling(body, &st.default_sampling, ApiEndpoint::OpenAi, st.temp_explicit);
     let max_t = max_tokens.unwrap_or(st.default_max_tokens);
     let model_name = st.model_name.clone();
-    let formatted = st
-        .tokenizer
-        .format_chat_messages(&st.engine.cfg.arch, &messages);
-    let prompt_ids = match prepare_prompt_ids(&st, &formatted, true) {
+    let prompt_ids = match prepare_chat_prompt_ids(&st, &messages, max_t) {
         Ok(ids) => ids,
         Err(msg) => return write_json_error(stream, "400 Bad Request", &msg, cors_origin),
     };
@@ -1983,10 +2027,7 @@ fn handle_ollama_chat(
         resolve_endpoint_sampling(body, &st.default_sampling, ApiEndpoint::Ollama, st.temp_explicit);
     let max_t = json_get_usize(body, "num_predict").unwrap_or(st.default_max_tokens);
     let model_name = st.model_name.clone();
-    let formatted = st
-        .tokenizer
-        .format_chat_messages(&st.engine.cfg.arch, &messages);
-    let prompt_ids = match prepare_prompt_ids(&st, &formatted, true) {
+    let prompt_ids = match prepare_chat_prompt_ids(&st, &messages, max_t) {
         Ok(ids) => ids,
         Err(msg) => return write_json_error(stream, "400 Bad Request", &msg, cors_origin),
     };

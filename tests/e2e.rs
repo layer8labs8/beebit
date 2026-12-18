@@ -107,6 +107,104 @@ fn cli_usage_and_argument_errors() {
 // MCP over stdio (protocol part needs no model)
 // ---------------------------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------------------------
+// First run on a clean PC: no models, nothing configured, odd folders, broken files, busy port
+// ---------------------------------------------------------------------------------------------
+
+/// Runs beebit like on a fresh machine: an empty BeeBit home (`BEEBIT_HOME`, which also turns
+/// off the legacy `D:\models` / `.\models` lookups), its own working directory, piped stdin.
+fn run_fresh(home: &std::path::Path, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> (i32, String) {
+    let cwd = home.join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut cmd = Command::new(BIN);
+    cmd.args(args)
+        .current_dir(&cwd)
+        .env("BEEBIT_HOME", home)
+        .env("BEEBIT_NO_BROWSER", "1")
+        .env_remove("BEEBIT_MODELS_DIR")
+        .env_remove("BEEBIT_STARTER_MODEL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("run beebit");
+    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.code().unwrap_or(-1), text)
+}
+
+#[test]
+fn first_run_on_a_clean_pc() {
+    // A user folder with spaces and non-ASCII letters, like "C:\Users\Əli Həsənov".
+    let home = std::env::temp_dir().join(format!("beebit e2e Yükləmə {}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let models = home.join("models");
+
+    // No model at all: every command explains how to get one, nothing hangs waiting for input.
+    for cmd in [&["serve"][..], &["app"], &["tui"], &["run", "-p", "hi"], &["bench"]] {
+        let (code, out) = run_fresh(&home, cmd, "", &[]);
+        assert_eq!(code, 1, "{cmd:?}: {out}");
+        assert!(out.contains("no AI model found"), "{cmd:?}: {out}");
+        assert!(out.contains("beebit pull qwen3-0.6b"), "{cmd:?}: {out}");
+        assert!(!out.contains("Usage:"), "{cmd:?} should not dump the usage text: {out}");
+    }
+    let (code, out) = run_fresh(&home, &["run", "qwen3-0.6b", "-p", "hi"], "", &[]);
+    assert_eq!(code, 1);
+    assert!(out.contains("beebit pull qwen3-0.6b"), "{out}");
+
+    // Double-click, user answers "no": the models folder is created and named.
+    let dc = [("BEEBIT_SIMULATE_DOUBLE_CLICK", "1")];
+    let (code, out) = run_fresh(&home, &[], "n\n\n", &dc);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Download the small starter model"), "{out}");
+    assert!(out.contains("Put a .gguf model file into this folder"), "{out}");
+    assert!(out.contains("Press Enter to close"), "{out}");
+    assert!(models.is_dir(), "models folder should be created for the user");
+
+    // Double-click, user answers "yes" but there is no internet: a clear message, no crash.
+    let offline = [("BEEBIT_SIMULATE_DOUBLE_CLICK", "1"), ("BEEBIT_STARTER_MODEL", "https://127.0.0.1:1/m.gguf")];
+    let (code, out) = run_fresh(&home, &[], "y\n\n", &offline);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Download failed"), "{out}");
+    assert!(out.contains("internet"), "{out}");
+    assert!(!out.contains("panicked"), "{out}");
+
+    // Broken files in the models folder: a text file renamed to .gguf is ignored, an
+    // interrupted download is explained.
+    std::fs::write(models.join("aaa-not-a-model.gguf"), b"hello").unwrap();
+    let mut partial = b"GGUF".to_vec();
+    partial.extend_from_slice(&[3, 0, 0, 0, 0xff, 0xff]);
+    std::fs::write(models.join("Yarım model.gguf"), &partial).unwrap();
+    let (code, out) = run_fresh(&home, &["run", "-p", "hi"], "", &[]);
+    assert_eq!(code, 1);
+    assert!(out.contains("which model?") && out.contains("Yarım model"), "{out}");
+    assert!(!out.contains("aaa-not-a-model"), "non-GGUF files must not be offered: {out}");
+    let (code, out) = run_fresh(&home, &["run", "yarım model", "-p", "hi"], "", &[]);
+    assert_eq!(code, 1);
+    assert!(out.contains("incomplete or damaged"), "name without .gguf must resolve: {out}");
+    let bad = models.join("aaa-not-a-model.gguf");
+    let (code, out) = run_fresh(&home, &["run", bad.to_str().unwrap(), "-p", "hi"], "", &[]);
+    assert_eq!(code, 1);
+    assert!(out.contains("not a GGUF model"), "{out}");
+
+    // Port already used by another program: fails at once with a hint, before loading a model.
+    let blocker = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = blocker.local_addr().unwrap().port().to_string();
+    let t0 = Instant::now();
+    let (code, out) = run_fresh(&home, &["serve", "--port", &port], "", &[]);
+    assert_eq!(code, 1);
+    assert!(out.contains("already used by another program"), "{out}");
+    assert!(t0.elapsed() < Duration::from_secs(10));
+    drop(blocker);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 fn mcp_session(lines: &[&str]) -> Vec<String> {
     let mut child = Command::new(BIN)
         .arg("mcp")

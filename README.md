@@ -30,7 +30,7 @@ Run local LLMs (0.5B–8B & BitNet 1.58-bit) with a built-in **Desktop App**, **
 
 ## Why BeeBit?
 
-| | BeeBit (`v0.9.1`) | Typical Local LLM Stack |
+| | BeeBit (`v0.9.2`) | Typical Local LLM Stack |
 | --- | --- | --- |
 | **Executable size** | **~1.7 MB** single binary (Windows `.exe`, static Linux `musl`, macOS ARM64) | 100 MB – 2+ GB runtime & libraries |
 | **External dependencies** | **0 crates** (pure Rust `std` + runtime-dispatched SIMD) | CMake, C++ toolchain, Go/Python/Electron |

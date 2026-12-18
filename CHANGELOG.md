@@ -2,6 +2,26 @@
 
 All notable changes to BeeBit are documented in this file.
 
+## [0.9.2] - 2026-12-19
+
+### Added
+- **Context length control:** `-c` on every command, a context picker in the web UI (shows KV RAM per size), and Ollama `num_ctx` in `/api/chat` and `/api/generate` (reloads the model, like Ollama). The context is capped at the model's trained length and at 60% of free RAM, with a clear message.
+- **q8 KV cache (`--kv-type q8`):** 8-bit K/V with one scale per 32 values, 44% less KV RAM than f16. Off by default. WikiText-2 PPL change vs f16: +0.07% to +2.6% (Llama, BitNet near zero), decode speed equal or faster at long context ([kaggle_v0.9.2_check.md](bench_results/kaggle_v0.9.2_check.md)).
+- **Embeddings API:** `/v1/embeddings`, `/api/embed`, `/api/embeddings`.
+- **Tool calling and JSON mode** for the OpenAI and Ollama APIs.
+- **End-to-end tests** (`tests/e2e.rs`) for CLI, HTTP API, MCP, C API, first run on a clean PC, and deterministic output.
+
+### Fixed
+- **First run without models:** clear messages on every command, starter model offer, models kept in `~/.beebit/models` (or a `models` folder next to the exe), broken or partial `.gguf` files detected, a model name works without `.gguf`.
+- **Busy port:** checked before the model loads; a second double-click opens the running BeeBit.
+- **Network errors** while downloading now say what went wrong (no internet, timeout, disk full).
+- Special tokens are always scored exactly in the fast LM head (fixes rare missed end-of-turn tokens).
+- BitNet output is the same on every run (fixed-order FFN reduction).
+- Streaming `/v1/completions`, `finish_reason: length`, 404 in `/api/show`, JSON mode for R1, MCP batch requests, long chats drop the oldest messages instead of failing.
+
+### Verified
+- f16 WikiText-2 PPL bit-identical to v0.9.1 on Qwen3-0.6B, Llama-3.2-1B, DeepSeek-R1-1.5B and BitNet-2B; speed equal to v0.9.1 on the same Kaggle machine (A/B, ±1%).
+
 ## [0.9.1] - 2026-12-16
 
 ### Security

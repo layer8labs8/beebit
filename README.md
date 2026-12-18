@@ -302,6 +302,8 @@ Samples: [C](examples/c/main.c) · [Python `ctypes`](examples/python/ctypes_dll.
 - **Prefill gaps on specific formats:** `Q5_K` `pp512` (`-16%` to `-25%` vs `llama.cpp`) and BitNet `I2_S` `pp512` (`-20%` vs `bitnet.cpp`) trail their decode gains (`+24%` to `+67%`).
 - **Model families:** Gemma, Phi, Mistral, and MoE architectures are planned for `v1.0+` (see [ROADMAP.md](ROADMAP.md)).
 - **Embeddings:** last-token pooled and L2-normalised (the method used by `Qwen3-Embedding`). Chat models also return vectors, but use a dedicated embedding model for search/RAG quality.
+- **Tool calling & JSON mode:** OpenAI `tools` → `tool_calls` and Ollama `tools`; `response_format` (`json_object` / `json_schema`) and Ollama `format`. JSON is requested through the prompt and cleaned up (first valid JSON value is returned); it is not grammar-constrained decoding yet. Tool calling needs a model trained for it: `qwen3-1.7b` and larger work well, `0.6B` sometimes answers in text instead.
+- **Model names:** a request whose `model` is not found locally is answered by the loaded model (like `llama-server`), so OpenAI SDK defaults such as `gpt-4o-mini` work; the server log notes it once per name.
 - **Long chats:** when a conversation no longer fits the context window (`-c`, default 2048), the oldest messages are dropped automatically (system prompt and latest message are kept).
 - **Full-precision weights:** `F16`/`BF16`/`F32` GGUF models load cleanly and pack into 8-bit `Q8` tiles in RAM (negligible PPL difference, 2–4× smaller RAM); native unquantized float matmul kernels are not implemented.
 

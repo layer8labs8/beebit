@@ -797,7 +797,11 @@ fn inspect_gguf_info(path: &Path) -> Result<String, String> {
     };
     Ok(format!(
         "file: {}\nfile_size_mib: {:.2}\narch: {}\nlayers: {}\nhidden_size: {}\nintermediate_size: {}\nheads: {} (kv_heads: {}, head_dim: {})\nvocab_size: {}\nactivation: {}\nlm_head: {}\nquants: {}",
-        path.display(),
+        {
+            // Windows `canonicalize` adds the verbatim `\\?\` prefix; hide it from users.
+            let shown = path.display().to_string();
+            shown.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(shown)
+        },
         file_len as f64 / (1024.0 * 1024.0),
         cfg.arch,
         cfg.num_layers,
@@ -866,6 +870,18 @@ fn handle_jsonrpc_message(raw: &str, target: &mut dyn McpTarget) -> Option<Strin
         Ok(v) => v,
         Err(err) => return Some(jsonrpc_error("null", -32700, &format!("Parse error: {err}"))),
     };
+    // JSON-RPC batch: answer every request in one array (notifications produce no entry).
+    if let JsonValue::Array(items) = &root {
+        if items.is_empty() {
+            return Some(jsonrpc_error("null", -32600, "Invalid Request: empty batch"));
+        }
+        let replies: Vec<String> = items.iter().filter_map(|m| handle_jsonrpc_value(m, target)).collect();
+        return (!replies.is_empty()).then(|| format!("[{}]", replies.join(",")));
+    }
+    handle_jsonrpc_value(&root, target)
+}
+
+fn handle_jsonrpc_value(root: &JsonValue, target: &mut dyn McpTarget) -> Option<String> {
     let raw_id = root.get("id").and_then(JsonValue::to_raw_id);
     let method = match root.get("method").and_then(JsonValue::as_str) {
         Some(m) => m,

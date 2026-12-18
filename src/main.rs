@@ -557,7 +557,15 @@ impl CliOpts {
                     threads_explicit = true;
                 }
                 "--mode" => {
-                    opts.mode_str = next_arg(args, &mut i, "--mode").to_string();
+                    let m = next_arg(args, &mut i, "--mode");
+                    const MODES: [&str; 7] =
+                        ["turbo-dense", "dense", "certified", "exact", "turbo-q4", "speculative", "turbo"];
+                    if !MODES.contains(&m) && m != "turbo-q3" {
+                        die(&format!(
+                            "invalid value '{m}' for --mode (expected turbo-dense|dense|turbo-q4|speculative)"
+                        ));
+                    }
+                    opts.mode_str = m.to_string();
                 }
                 "--head-topk" => {
                     opts.topk_head = parse_arg(args, &mut i, "--head-topk");
@@ -593,6 +601,27 @@ impl CliOpts {
 
         if let Some(raw) = raw_model_spec {
             opts.model_path = resolve_model_spec(&raw, opts.models_dir.as_deref());
+            if !std::path::Path::new(&opts.model_path).exists() {
+                let mut msg = format!("model '{raw}' not found.");
+                let local = discover_local_models(opts.models_dir.as_deref());
+                if !local.is_empty() {
+                    let names: Vec<String> = local
+                        .iter()
+                        .map(|(short, _, p)| {
+                            short.map(str::to_string).unwrap_or_else(|| {
+                                p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+                            })
+                        })
+                        .collect();
+                    msg.push_str(&format!("\n  Local models: {}", names.join(", ")));
+                }
+                if beebit::pull::lookup_catalog(&raw).is_some() {
+                    msg.push_str(&format!("\n  It is not downloaded yet: run `beebit pull {raw}`."));
+                } else {
+                    msg.push_str("\n  Pass a path to a .gguf file, or see `beebit pull --list` for downloadable models.");
+                }
+                die(&msg);
+            }
         }
         if let Some(raw) = raw_draft_spec {
             opts.draft_path = Some(resolve_model_spec(&raw, opts.models_dir.as_deref()));

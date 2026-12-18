@@ -50,6 +50,8 @@ pub enum TuiCommand {
     SetTemp(Option<f32>),
     SetMaxTokens(Option<usize>),
     Unknown(String),
+    /// A recognised command with a bad argument (message shown as-is).
+    Invalid(String),
 }
 
 pub fn parse_tui_command(line: &str) -> Option<TuiCommand> {
@@ -61,6 +63,8 @@ pub fn parse_tui_command(line: &str) -> Option<TuiCommand> {
     let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
     let arg = parts.next().map(str::trim).unwrap_or("");
     match cmd.as_str() {
+        // Qwen3 soft switches are part of the message, not TUI commands.
+        "/think" | "/no_think" => None,
         "/quit" | "/exit" | "/q" => Some(TuiCommand::Quit),
         "/clear" | "/new" | "/reset" => Some(TuiCommand::Clear),
         "/help" | "/?" => Some(TuiCommand::Help),
@@ -91,7 +95,7 @@ pub fn parse_tui_command(line: &str) -> Option<TuiCommand> {
             } else {
                 match arg.parse::<f32>() {
                     Ok(v) if v.is_finite() && v >= 0.0 => Some(TuiCommand::SetTemp(Some(v))),
-                    _ => Some(TuiCommand::Unknown(format!("invalid temperature '{arg}'"))),
+                    _ => Some(TuiCommand::Invalid(format!("invalid temperature '{arg}' (use 0.0..2.0)"))),
                 }
             }
         }
@@ -101,7 +105,7 @@ pub fn parse_tui_command(line: &str) -> Option<TuiCommand> {
             } else {
                 match arg.parse::<usize>() {
                     Ok(v) if v > 0 => Some(TuiCommand::SetMaxTokens(Some(v))),
-                    _ => Some(TuiCommand::Unknown(format!("invalid max tokens '{arg}'"))),
+                    _ => Some(TuiCommand::Invalid(format!("invalid max tokens '{arg}'"))),
                 }
             }
         }
@@ -561,6 +565,9 @@ pub fn run_tui(cfg: TuiConfig) -> io::Result<()> {
                         max_tokens = n;
                     }
                     writeln!(out, "{FG_DIM}max_tokens = {max_tokens}{RESET}\n")?;
+                }
+                TuiCommand::Invalid(msg) => {
+                    writeln!(out, "{FG_MUTED}{msg}{RESET}\n")?;
                 }
                 TuiCommand::Unknown(u) => {
                     writeln!(out, "{FG_MUTED}unknown command '{u}' — type /help{RESET}\n")?;

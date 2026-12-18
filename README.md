@@ -309,6 +309,16 @@ Samples: [C](examples/c/main.c) · [Python `ctypes`](examples/python/ctypes_dll.
 
 ---
 
+## Testing
+
+`cargo test --release` runs the kernel, tokenizer and protocol tests (no model needed).
+Point `BEEBIT_TEST_MODEL` at a small chat GGUF to also run the end-to-end tests of the real binary
+(CLI, every HTTP endpoint, streaming, tools, JSON mode, embeddings, MCP, C API, determinism):
+
+```powershell
+$env:BEEBIT_TEST_MODEL = "D:\models\Qwen3-0.6B-Q4_0.gguf"; cargo test --release --test e2e -- --nocapture
+```
+
 ## Feedback & Bug Reports
 
 BeeBit is young and moves fast. If something breaks, looks wrong or is slower than expected on your machine, please [open an issue](https://github.com/layer8labs8/beebit/issues/new/choose) with your OS, CPU, model file and the command you ran — bugs are fixed quickly.

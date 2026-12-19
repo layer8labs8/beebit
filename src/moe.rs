@@ -217,11 +217,12 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
 /// Experts read from the GGUF on demand and kept in RAM up to a byte budget. Shared by all MoE
 /// layers of one engine.
 ///
-/// Eviction keeps the most used experts and, among equally used ones, the oldest: a prefill
-/// batch walks every layer's experts in a cycle, and plain LRU would evict exactly the experts
-/// the next pass needs. With this rule a stable part of the model stays cached across passes,
-/// while experts that many tokens pick (what decode mostly touches) win over time. Counts are
-/// halved every `AGE_EVERY` fetches so old popularity fades.
+/// Eviction: experts brought in by a large batch enter on probation and go first, newest first:
+/// a prefill walks every layer's experts in a cycle, where plain LRU would evict exactly what
+/// the next pass needs, so this keeps a stable part of the model cached across passes. A hit
+/// promotes an expert; promoted experts (and those decode brings in) are evicted least recently
+/// used first, which suits decode best. Counts are halved every `AGE_EVERY` fetches, which can
+/// demote a promoted expert that is no longer used.
 ///
 /// For large batches the next streamed layer's experts are read ahead on a background thread
 /// into a one-layer staging area (outside the cache budget) while the current layer computes.
@@ -317,9 +318,10 @@ impl ExpertStore {
     }
 
     /// Inserts `tiles` and evicts down to the budget, never touching entries used at `tick`.
-    fn insert(g: &mut StoreInner, key: (u32, u32), tiles: Arc<ExpertTiles>, tick: u64, budget: usize) {
+    fn insert(g: &mut StoreInner, key: (u32, u32), tiles: Arc<ExpertTiles>, tick: u64, scan: bool, budget: usize) {
         g.used += tiles.byte_len();
-        if let Some(old) = g.map.insert(key, CacheEntry { tiles, tick, count: 1 }) {
+        let count = if scan { 0 } else { 1 };
+        if let Some(old) = g.map.insert(key, CacheEntry { tiles, tick, count }) {
             g.used -= old.tiles.byte_len();
         }
         if g.used <= budget {
@@ -327,8 +329,11 @@ impl ExpertStore {
         }
         let mut cands: Vec<((u32, u32), u32, u64)> =
             g.map.iter().filter(|(_, v)| v.tick != tick).map(|(k, v)| (*k, v.count, v.tick)).collect();
-        // Least used first; among equals the newest first (keeps a stable set under cyclic scans).
-        cands.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(b.2.cmp(&a.2)));
+        // Probation entries first, newest first; then the others, least recently used first.
+        cands.sort_unstable_by(|a, b| {
+            let (pa, pb) = (a.1 == 0, b.1 == 0);
+            pb.cmp(&pa).then(if pa { b.2.cmp(&a.2) } else { a.2.cmp(&b.2) })
+        });
         for (k, _, _) in cands {
             if g.used <= budget {
                 break;
@@ -346,6 +351,7 @@ impl ExpertStore {
         layer: u32,
         wanted: &[u32],
         src: &StreamSource,
+        scan: bool,
         pool: &SubCorePool,
     ) -> io::Result<Vec<Arc<ExpertTiles>>> {
         let mut out: Vec<Option<Arc<ExpertTiles>>> = vec![None; wanted.len()];
@@ -378,7 +384,7 @@ impl ExpertStore {
                         out[i] = Some(entry.tiles.clone());
                         self.hits.fetch_add(1, Ordering::Relaxed);
                     } else if let Some(t) = g.staged.remove(&key) {
-                        Self::insert(&mut g, key, t.clone(), tick, self.budget);
+                        Self::insert(&mut g, key, t.clone(), tick, scan, self.budget);
                         out[i] = Some(t);
                         self.staged_hits.fetch_add(1, Ordering::Relaxed);
                     } else if g.loading.contains(&key) {
@@ -411,7 +417,7 @@ impl ExpertStore {
                 match cell.into_inner().unwrap_or_else(|p| p.into_inner()) {
                     Some(Ok(t)) => {
                         let t = Arc::new(t);
-                        Self::insert(&mut g, key, t.clone(), tick, self.budget);
+                        Self::insert(&mut g, key, t.clone(), tick, scan, self.budget);
                         out[mine[m]] = Some(t);
                     }
                     Some(Err(e)) => err = Some(e),
@@ -434,7 +440,7 @@ impl ExpertStore {
                     }
                     let key = (layer, e);
                     if let Some(t) = g.staged.remove(&key) {
-                        Self::insert(&mut g, key, t.clone(), tick, self.budget);
+                        Self::insert(&mut g, key, t.clone(), tick, scan, self.budget);
                         out[i] = Some(t);
                         self.staged_hits.fetch_add(1, Ordering::Relaxed);
                     } else if let Some(entry) = g.map.get(&key) {
@@ -448,7 +454,7 @@ impl ExpertStore {
                         let t = Arc::new(self.load_one(src, e as usize)?);
                         self.misses.fetch_add(1, Ordering::Relaxed);
                         g = self.lock();
-                        Self::insert(&mut g, key, t.clone(), tick, self.budget);
+                        Self::insert(&mut g, key, t.clone(), tick, scan, self.budget);
                         out[i] = Some(t);
                     }
                 }
@@ -712,7 +718,7 @@ impl ExpertBank {
     ) -> io::Result<Self> {
         let src = Arc::new(Self::source(gguf, l, n, n_ff, prefer_q4)?);
         store.register(l as u32, src.clone());
-        let first = store.fetch(l as u32, &[0], &src, pool)?;
+        let first = store.fetch(l as u32, &[0], &src, false, pool)?;
         Self::check_expert(&first[0], l, n_ff, d)?;
         let (need_in, need_mid) = (first[0].need_in(), first[0].need_mid());
         Ok(Self {
@@ -1235,7 +1241,7 @@ fn run_bank(
             let wanted: Vec<u32> =
                 cnt.iter().enumerate().filter(|(_, &c)| c > 0).map(|(g, _)| g as u32).collect();
             fetched = store
-                .fetch(layer, &wanted, src, pool)
+                .fetch(layer, &wanted, src, n_slots >= PREFETCH_MIN_SLOTS, pool)
                 .unwrap_or_else(|e| panic!("reading MoE experts of layer {layer} from the GGUF: {e}"));
             // Big batches touch most experts of every layer: read the next layer meanwhile.
             if n_slots >= PREFETCH_MIN_SLOTS {

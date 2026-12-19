@@ -3974,8 +3974,8 @@ fn moe_expert_store(
     let min_cache = per_layer_max / p.n_expert.max(1) as u64 * p.n_used.max(1) as u64 * 2;
     let cache = match std::env::var("BEEBIT_MOE_CACHE_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
         Some(mb) => mb * MB,
-        // Minus one layer being computed and one layer read ahead (both outside the cache).
-        None => budget.saturating_sub(rest + rest / 20 + 256 * MB + 2 * per_layer_max).min(expert_bytes),
+        // Minus one layer of read-ahead staging (outside the cache).
+        None => budget.saturating_sub(rest + rest / 20 + 256 * MB + per_layer_max).min(expert_bytes),
     }
     .max(min_cache);
     crate::memory::return_large_frees_to_os();

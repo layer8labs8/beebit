@@ -605,6 +605,47 @@ fn moe_streamed_cache_keeps_experts_across_prefill_passes() {
     assert!(last > 0.3, "expert cache hit rate after warm-up is {last:.2}");
 }
 
+#[test]
+fn moe_streamed_cache_serves_decode_after_prefill() {
+    // A prefill fills the cache with experts on probation; decode must still be able to bring
+    // its own experts in and keep them (a regression once evicted each new expert right away).
+    let c = Synth { experts: ExpertType::F16, seed: 41, n_expert: 16, k: 2, n_layer: 4, ..Synth::small() };
+    let mut w = make_weights(&c);
+    let path = tmp_model_path("cache_decode");
+    write_model(&c, &mut w, &path, None);
+    let prompt = test_tokens(64, c.vocab);
+
+    let gguf = GgufFile::open(&path).unwrap();
+    let pool = SubCorePool::new(4);
+    let eng = Qwen3Engine::load_with_moe_cache(&gguf, &pool, EngineMode::Exact, 256, 0.15).unwrap();
+    let st = eng.moe_store.clone().expect("streamed");
+    let mut sc = eng.new_scratch(&pool);
+    let mut lg = Vec::new();
+    let mut nlls = Vec::new();
+    let mut kv = eng.new_kv_cache();
+    eng.eval_chunk_nlls(&prompt, None, 0, &mut kv, &mut sc, &pool, EngineMode::Exact, &mut lg, &mut nlls);
+    // Decode a skewed token stream: mostly a few hot tokens, sometimes a random one. The hot
+    // tokens' experts must stay cached while the random ones come and go.
+    let (h0, m0) = st.stats();
+    let mut kv = eng.new_kv_cache();
+    let mut r = 0x9e37_79b9_7f4a_7c15u64;
+    for pos in 0..200 {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        let t = if r % 10 < 7 { [7u32, 11, 13][(r >> 8) as usize % 3] } else { (r >> 16) as u32 % c.vocab as u32 };
+        eng.forward_token_logits(t, pos, &mut kv, &mut sc, &pool, EngineMode::Exact, &mut lg);
+    }
+    let (h1, m1) = st.stats();
+    let rate = (h1 - h0) as f64 / ((h1 - h0) + (m1 - m0)).max(1) as f64;
+    eprintln!("decode hit rate after prefill: {rate:.3}; {}", st.summary());
+    drop(eng);
+    drop(gguf);
+    let _ = std::fs::remove_file(&path);
+    // ~0.56 here (same as plain LRU); the regression gave ~0.26.
+    assert!(rate > 0.4, "decode hit rate after prefill is {rate:.3}");
+}
+
 /// Writes llama.cpp comparison fixtures (needs a Qwen3 GGUF for the tokenizer).
 #[test]
 #[ignore]

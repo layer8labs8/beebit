@@ -907,7 +907,13 @@ fn cmd_run(args: &[String]) {
         engine.cfg.head_dim,
         engine.cfg.vocab_size,
         match engine.moe_experts {
-            Some((n, k)) => format!(", MoE {n} experts, {k} active"),
+            Some((n, k)) => match engine.moe_store {
+                Some(ref st) => format!(
+                    ", MoE {n} experts, {k} active, experts streamed from disk with a {:.1} GiB cache",
+                    st.budget_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
+                ),
+                None => format!(", MoE {n} experts, {k} active"),
+            },
             None => String::new(),
         },
         load_ms,

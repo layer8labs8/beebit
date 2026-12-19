@@ -11,15 +11,19 @@
 //! (counting sort), every token is quantized once and copied into its experts' groups, and each
 //! expert's weights are read once per batch. Results do not depend on thread count.
 
-use crate::gguf::{GgufFile, MetadataValue};
+use crate::gguf::{GgmlType, GgufFile, MetadataValue};
 use crate::simd::{
     dot_f32, quantize_f32_to_q8_0, quantize_f32_to_q8k, silu_mul_inplace_f32,
     transpose_q8k_subblocks, Q8KBlock, Q8_0SuperBlock, TiledMatrix,
 };
 use crate::threadpool::SubCorePool;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Gate and up rows are interleaved in strips of this many 4-row groups (as the dense FFN does).
 const STRIP_GROUPS: usize = 8;
@@ -99,16 +103,251 @@ impl MoeParams {
     }
 }
 
-/// `n` experts stored back to back: expert `e` owns gate/up rows `e*n_ff .. (e+1)*n_ff` and
-/// down rows `e*d .. (e+1)*d` (exactly how GGUF stacks `[d, n_ff, n_expert]` tensors).
-pub struct ExpertBank {
-    n_ff: usize,
-    d: usize,
+/// Weights of one or more experts stacked back to back: expert `i` owns gate/up row groups
+/// `i*g_ff ..` (or `i*2*g_ff ..` when interleaved) and down row groups `i*g_d ..`, exactly how
+/// GGUF stacks `[d, n_ff, n_expert]` tensors.
+pub struct ExpertTiles {
     /// Gate and up interleaved per expert in strips of `STRIP_GROUPS` row groups.
     gate_up: Option<TiledMatrix>,
     gate: TiledMatrix,
     up: TiledMatrix,
     down: TiledMatrix,
+}
+
+impl ExpertTiles {
+    fn pack(gate: TiledMatrix, up: TiledMatrix, down: TiledMatrix, n_ff: usize) -> Self {
+        if gate.same_tile_kind(&up) && (n_ff / 4) % STRIP_GROUPS == 0 {
+            let gu = TiledMatrix::interleave_strips_same(&gate, &up, STRIP_GROUPS);
+            Self { gate_up: Some(gu), gate: TiledMatrix::empty(), up: TiledMatrix::empty(), down }
+        } else {
+            Self { gate_up: None, gate, up, down }
+        }
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.gate_up.as_ref().map_or(0, TiledMatrix::byte_len)
+            + self.gate.byte_len()
+            + self.up.byte_len()
+            + self.down.byte_len()
+    }
+
+    fn need_in(&self) -> ActNeed {
+        match self.gate_up {
+            Some(ref gu) => ActNeed::of(gu),
+            None => ActNeed::of(&self.gate).union(ActNeed::of(&self.up)),
+        }
+    }
+
+    fn need_mid(&self) -> ActNeed {
+        ActNeed::of(&self.down)
+    }
+}
+
+/// Where one expert's slice of a stacked `*_exps` tensor lives in the GGUF file.
+#[derive(Clone, Copy)]
+struct ExpertSlice {
+    /// Absolute file offset of expert 0.
+    offset: u64,
+    ggml_type: GgmlType,
+    rows: usize,
+    cols: usize,
+    /// Bytes per expert (`rows` rows).
+    bytes: usize,
+}
+
+impl ExpertSlice {
+    fn of(gguf: &GgufFile, name: &str, n_expert: usize) -> io::Result<Self> {
+        let info = gguf
+            .tensors
+            .get(name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("Missing {name}")))?;
+        if info.cols() % 32 != 0 || info.rows() % n_expert != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{name}: [{} x {}] cannot be split into {n_expert} experts", info.rows(), info.cols()),
+            ));
+        }
+        let rows = info.rows() / n_expert;
+        Ok(Self {
+            offset: gguf.data_offset + info.rel_offset,
+            ggml_type: info.ggml_type,
+            rows,
+            cols: info.cols(),
+            bytes: info.byte_len / n_expert,
+        })
+    }
+
+    fn read(&self, file: &File, e: usize, prefer_q4: bool) -> io::Result<TiledMatrix> {
+        let mut raw = vec![0u8; self.bytes];
+        read_exact_at(file, &mut raw, self.offset + (e * self.bytes) as u64)?;
+        Ok(TiledMatrix::from_gguf_raw(&raw, self.ggml_type, self.rows, self.cols, prefer_q4))
+    }
+}
+
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = file.seek_read(&mut buf[done..], offset + done as u64)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read in GGUF"));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = file.try_clone()?;
+        f.seek(SeekFrom::Start(offset))?;
+        f.read_exact(buf)
+    }
+}
+
+/// Experts read from the GGUF on demand, with the most recently used ones kept in RAM up to a
+/// byte budget. Shared by all MoE layers of one engine.
+pub struct ExpertStore {
+    file: File,
+    budget: usize,
+    inner: Mutex<StoreInner>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+#[derive(Default)]
+struct StoreInner {
+    map: HashMap<(u32, u32), (Arc<ExpertTiles>, u64)>,
+    used: usize,
+    tick: u64,
+}
+
+impl ExpertStore {
+    pub fn open(path: &Path, budget_bytes: usize) -> io::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            file: File::open(path)?,
+            budget: budget_bytes,
+            inner: Mutex::new(StoreInner::default()),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }))
+    }
+
+    pub fn budget_bytes(&self) -> usize {
+        self.budget
+    }
+
+    /// `(cache hits, cache misses)` since load.
+    pub fn stats(&self) -> (u64, u64) {
+        (self.hits.load(Ordering::Relaxed), self.misses.load(Ordering::Relaxed))
+    }
+
+    /// Returns experts `wanted` of `layer`, reading the missing ones in parallel.
+    fn fetch(
+        &self,
+        layer: u32,
+        wanted: &[u32],
+        src: &StreamSource,
+        pool: &SubCorePool,
+    ) -> io::Result<Vec<Arc<ExpertTiles>>> {
+        let mut out: Vec<Option<Arc<ExpertTiles>>> = vec![None; wanted.len()];
+        let mut missing = Vec::new();
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.tick += 1;
+            let tick = g.tick;
+            for (i, &e) in wanted.iter().enumerate() {
+                if let Some(entry) = g.map.get_mut(&(layer, e)) {
+                    entry.1 = tick;
+                    out[i] = Some(entry.0.clone());
+                } else {
+                    missing.push(i);
+                }
+            }
+        }
+        self.hits.fetch_add((wanted.len() - missing.len()) as u64, Ordering::Relaxed);
+        self.misses.fetch_add(missing.len() as u64, Ordering::Relaxed);
+        if !missing.is_empty() {
+            let loaded: Vec<Mutex<Option<io::Result<ExpertTiles>>>> =
+                missing.iter().map(|_| Mutex::new(None)).collect();
+            pool.parallel_for(missing.len(), |_tid, m| {
+                let e = wanted[missing[m]] as usize;
+                let r = src.load(&self.file, e);
+                *loaded[m].lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
+            });
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let tick = g.tick;
+            for (m, cell) in loaded.into_iter().enumerate() {
+                let tiles = match cell.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                    Some(r) => Arc::new(r?),
+                    None => return Err(io::Error::other("expert load did not run")),
+                };
+                g.used += tiles.byte_len();
+                g.map.insert((layer, wanted[missing[m]]), (tiles.clone(), tick));
+                out[missing[m]] = Some(tiles);
+            }
+            // Evict least recently used experts (never the ones this call returns: they carry
+            // the current tick, and the caller holds its own references anyway).
+            while g.used > self.budget {
+                let victim = g
+                    .map
+                    .iter()
+                    .filter(|(_, v)| v.1 != tick)
+                    .min_by_key(|(_, v)| v.1)
+                    .map(|(k, _)| *k);
+                match victim {
+                    Some(k) => {
+                        if let Some((t, _)) = g.map.remove(&k) {
+                            g.used -= t.byte_len();
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+        Ok(out.into_iter().map(|t| t.expect("every expert fetched")).collect())
+    }
+}
+
+/// How a streamed bank reads one expert.
+struct StreamSource {
+    gate: ExpertSlice,
+    up: ExpertSlice,
+    down: ExpertSlice,
+    n_ff: usize,
+    prefer_q4: bool,
+}
+
+impl StreamSource {
+    fn load(&self, file: &File, e: usize) -> io::Result<ExpertTiles> {
+        let g = self.gate.read(file, e, self.prefer_q4)?;
+        let u = self.up.read(file, e, self.prefer_q4)?;
+        let d = self.down.read(file, e, self.prefer_q4)?;
+        Ok(ExpertTiles::pack(g, u, d, self.n_ff))
+    }
+}
+
+enum Storage {
+    /// All experts packed in RAM.
+    Resident(ExpertTiles),
+    /// Experts read from the GGUF on demand through a shared cache.
+    Streamed { layer: u32, src: StreamSource, store: Arc<ExpertStore> },
+}
+
+/// `n` experts of one layer (or the single shared expert).
+pub struct ExpertBank {
+    n_ff: usize,
+    d: usize,
+    need_in: ActNeed,
+    need_mid: ActNeed,
+    storage: Storage,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -137,7 +376,35 @@ impl ActNeed {
     }
 }
 
+fn check_shapes(gate: &TiledMatrix, up: &TiledMatrix, down: &TiledMatrix, n: usize, n_ff: usize, d: usize) -> io::Result<()> {
+    let ok = n > 0
+        && n_ff % 4 == 0
+        && d % 4 == 0
+        && gate.rows() == n * n_ff
+        && up.rows() == n * n_ff
+        && gate.cols() == d
+        && up.cols() == d
+        && down.rows() == n * d
+        && down.cols() == n_ff;
+    if ok {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "MoE expert shapes do not match: n={n} n_ff={n_ff} d={d}, gate {}x{}, up {}x{}, down {}x{}",
+            gate.rows(),
+            gate.cols(),
+            up.rows(),
+            up.cols(),
+            down.rows(),
+            down.cols()
+        ),
+    ))
+}
+
 impl ExpertBank {
+    /// All `n` experts in RAM.
     pub fn new(
         gate: TiledMatrix,
         up: TiledMatrix,
@@ -146,55 +413,58 @@ impl ExpertBank {
         n_ff: usize,
         d: usize,
     ) -> io::Result<Self> {
-        let ok = n > 0
-            && n_ff % 4 == 0
-            && d % 4 == 0
-            && gate.rows() == n * n_ff
-            && up.rows() == n * n_ff
-            && gate.cols() == d
-            && up.cols() == d
-            && down.rows() == n * d
-            && down.cols() == n_ff;
-        if !ok {
+        check_shapes(&gate, &up, &down, n, n_ff, d)?;
+        let tiles = ExpertTiles::pack(gate, up, down, n_ff);
+        Ok(Self { n_ff, d, need_in: tiles.need_in(), need_mid: tiles.need_mid(), storage: Storage::Resident(tiles) })
+    }
+
+    /// Experts stay in the GGUF; expert 0 is read now to check shapes and formats.
+    #[allow(clippy::too_many_arguments)]
+    fn streamed(
+        gguf: &GgufFile,
+        l: usize,
+        n: usize,
+        n_ff: usize,
+        d: usize,
+        prefer_q4: bool,
+        store: &Arc<ExpertStore>,
+        pool: &SubCorePool,
+    ) -> io::Result<Self> {
+        let src = StreamSource {
+            gate: ExpertSlice::of(gguf, &format!("blk.{l}.ffn_gate_exps.weight"), n)?,
+            up: ExpertSlice::of(gguf, &format!("blk.{l}.ffn_up_exps.weight"), n)?,
+            down: ExpertSlice::of(gguf, &format!("blk.{l}.ffn_down_exps.weight"), n)?,
+            n_ff,
+            prefer_q4,
+        };
+        let first = store.fetch(l as u32, &[0], &src, pool)?;
+        let t = &first[0];
+        let (g_rows, g_cols) = match t.gate_up {
+            Some(ref gu) => (gu.rows() / 2, gu.cols()),
+            None => (t.gate.rows(), t.gate.cols()),
+        };
+        if g_rows != n_ff || g_cols != d || t.down.rows() != d || t.down.cols() != n_ff {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "MoE expert shapes do not match: n={n} n_ff={n_ff} d={d}, gate {}x{}, up {}x{}, down {}x{}",
-                    gate.rows(),
-                    gate.cols(),
-                    up.rows(),
-                    up.cols(),
-                    down.rows(),
-                    down.cols()
-                ),
+                format!("blk.{l}: expert shapes do not match n_ff={n_ff}, d={d}"),
             ));
         }
-        let (gate_up, gate, up) =
-            if gate.same_tile_kind(&up) && (n_ff / 4) % STRIP_GROUPS == 0 {
-                let gu = TiledMatrix::interleave_strips_same(&gate, &up, STRIP_GROUPS);
-                (Some(gu), TiledMatrix::empty(), TiledMatrix::empty())
-            } else {
-                (None, gate, up)
-            };
-        Ok(Self { n_ff, d, gate_up, gate, up, down })
+        let (need_in, need_mid) = (t.need_in(), t.need_mid());
+        Ok(Self {
+            n_ff,
+            d,
+            need_in,
+            need_mid,
+            storage: Storage::Streamed { layer: l as u32, src, store: store.clone() },
+        })
     }
 
+    /// Bytes this bank keeps resident (streamed experts live in the shared cache).
     pub fn byte_len(&self) -> usize {
-        self.gate_up.as_ref().map_or(0, TiledMatrix::byte_len)
-            + self.gate.byte_len()
-            + self.up.byte_len()
-            + self.down.byte_len()
-    }
-
-    fn need_in(&self) -> ActNeed {
-        match self.gate_up {
-            Some(ref gu) => ActNeed::of(gu),
-            None => ActNeed::of(&self.gate).union(ActNeed::of(&self.up)),
+        match self.storage {
+            Storage::Resident(ref t) => t.byte_len(),
+            Storage::Streamed { .. } => 0,
         }
-    }
-
-    fn need_mid(&self) -> ActNeed {
-        ActNeed::of(&self.down)
     }
 }
 
@@ -234,6 +504,9 @@ impl MoeFfn {
         gguf.tensors.contains_key(&format!("blk.{l}.ffn_gate_inp.weight"))
     }
 
+    /// Loads layer `l`'s MoE FFN. With `store`, routed experts stay in the GGUF and are read
+    /// on demand; router and shared expert are always in RAM.
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         gguf: &GgufFile,
         file: &mut File,
@@ -241,6 +514,8 @@ impl MoeFfn {
         d: usize,
         p: &MoeParams,
         prefer_q4: bool,
+        store: Option<&Arc<ExpertStore>>,
+        pool: &SubCorePool,
     ) -> io::Result<Self> {
         let router_name = format!("blk.{l}.ffn_gate_inp.weight");
         let router_info = gguf.tensors.get(&router_name).ok_or_else(|| {
@@ -259,11 +534,22 @@ impl MoeFfn {
         }
         let router = gguf.read_tensor_f32(file, &router_name)?;
 
-        let gate = load_matrix(gguf, file, &format!("blk.{l}.ffn_gate_exps.weight"), prefer_q4)?;
-        let up = load_matrix(gguf, file, &format!("blk.{l}.ffn_up_exps.weight"), prefer_q4)?;
-        let down = load_matrix(gguf, file, &format!("blk.{l}.ffn_down_exps.weight"), prefer_q4)?;
-        let n_ff = if p.n_ff > 0 { p.n_ff } else { gate.rows() / p.n_expert };
-        let experts = ExpertBank::new(gate, up, down, p.n_expert, n_ff, d)?;
+        let n_ff = if p.n_ff > 0 {
+            p.n_ff
+        } else {
+            gguf.tensors
+                .get(&format!("blk.{l}.ffn_gate_exps.weight"))
+                .map_or(0, |t| t.rows() / p.n_expert)
+        };
+        let experts = match store {
+            Some(st) => ExpertBank::streamed(gguf, l, p.n_expert, n_ff, d, prefer_q4, st, pool)?,
+            None => {
+                let gate = load_matrix(gguf, file, &format!("blk.{l}.ffn_gate_exps.weight"), prefer_q4)?;
+                let up = load_matrix(gguf, file, &format!("blk.{l}.ffn_up_exps.weight"), prefer_q4)?;
+                let down = load_matrix(gguf, file, &format!("blk.{l}.ffn_down_exps.weight"), prefer_q4)?;
+                ExpertBank::new(gate, up, down, p.n_expert, n_ff, d)?
+            }
+        };
 
         let sh_gate_name = format!("blk.{l}.ffn_gate_shexp.weight");
         let shared = if gguf.tensors.contains_key(&sh_gate_name) {
@@ -671,8 +957,33 @@ fn run_bank(
     let n_ff = bank.n_ff;
     let bpr_d = d.div_ceil(256);
     let bpr_f = n_ff.div_ceil(256);
-    let need_in = bank.need_in();
-    let need_mid = bank.need_mid();
+    let need_in = bank.need_in;
+    let need_mid = bank.need_mid;
+
+    // Tiles and expert index inside them for every group with rows. Streamed experts are
+    // fetched (and held) for the duration of this call.
+    let fetched: Vec<Arc<ExpertTiles>>;
+    let mut view: Vec<Option<(&ExpertTiles, usize)>> = vec![None; cnt.len()];
+    match bank.storage {
+        Storage::Resident(ref t) => {
+            for (g, &c) in cnt.iter().enumerate() {
+                if c > 0 {
+                    view[g] = Some((t, g));
+                }
+            }
+        }
+        Storage::Streamed { layer, ref src, ref store } => {
+            let wanted: Vec<u32> =
+                cnt.iter().enumerate().filter(|(_, &c)| c > 0).map(|(g, _)| g as u32).collect();
+            fetched = store
+                .fetch(layer, &wanted, src, pool)
+                .unwrap_or_else(|e| panic!("reading MoE experts of layer {layer} from the GGUF: {e}"));
+            for (i, &g) in wanted.iter().enumerate() {
+                view[g as usize] = Some((&*fetched[i], 0));
+            }
+        }
+    }
+    let view = &view;
 
     let n_in = n_slots * bpr_d;
     let n_mid = n_slots * bpr_f;
@@ -748,13 +1059,14 @@ fn run_bank(
                 if both.len() < need {
                     both.resize(need, [0.0; 4]);
                 }
-                if let Some(ref gu) = bank.gate_up {
-                    let rg0 = g * 2 * g_ff + st * 2 * STRIP_GROUPS;
+                let (tiles, e) = view[g].expect("group has rows");
+                if let Some(ref gu) = tiles.gate_up {
+                    let rg0 = e * 2 * g_ff + st * 2 * STRIP_GROUPS;
                     mat_rows(gu, rg0, 2 * n, c, pl, tr, q0, &mut both[..need]);
                 } else {
                     let (vg, vu) = both[..need].split_at_mut(n * c);
-                    mat_rows(&bank.gate, g * g_ff + gs, n, c, pl, tr, q0, vg);
-                    mat_rows(&bank.up, g * g_ff + gs, n, c, pl, tr, q0, vu);
+                    mat_rows(&tiles.gate, e * g_ff + gs, n, c, pl, tr, q0, vg);
+                    mat_rows(&tiles.up, e * g_ff + gs, n, c, pl, tr, q0, vu);
                 }
                 let half = n * c;
                 unsafe {
@@ -825,7 +1137,8 @@ fn run_bank(
                 if out.len() < need {
                     out.resize(need, [0.0; 4]);
                 }
-                mat_rows(&bank.down, g * g_d + gs, n, c, pl, tr, q0, &mut out[..need]);
+                let (tiles, e) = view[g].expect("group has rows");
+                mat_rows(&tiles.down, e * g_d + gs, n, c, pl, tr, q0, &mut out[..need]);
                 for bi in 0..c {
                     let row = unsafe { y.get().add((off[g] + bi) * d + gs * 4) };
                     for j in 0..n {

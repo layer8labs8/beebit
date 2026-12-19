@@ -12,7 +12,7 @@ use crate::fast_head::{FastLmHead, LmHeadStrategy};
 use crate::gguf::{f16_to_f32, f32_to_f16, GgufFile};
 use crate::gpu::{GpuEngine, GpuLayersMode};
 use crate::memory::{ChunkDescriptor, MiniChunkRing};
-use crate::moe::{MoeFfn, MoeParams, MoeScratch};
+use crate::moe::{ExpertStore, MoeFfn, MoeParams, MoeScratch};
 use crate::simd::{
     attn_multi8_f16, attn_multi8_q8, axpy_f16_to_f32, axpy_q8_to_f32, dot_f32_f16, dot_f32_q8,
     f32_slice_to_f16, gemv_raw_q4_bytes, quantize_kv_q8, KV_Q8_GROUP,
@@ -852,6 +852,8 @@ pub struct Qwen3Engine {
     pub streamed_layer_bytes_per_token: usize,
     /// `(experts, active per token)` for mixture-of-experts models.
     pub moe_experts: Option<(usize, usize)>,
+    /// Set when routed experts are read from the GGUF on demand instead of kept in RAM.
+    pub moe_store: Option<Arc<ExpertStore>>,
 }
 
 /// Fixed column ranges per thread for BitNet's sparse `W_down` (deterministic, load-balanced).
@@ -990,6 +992,10 @@ impl Qwen3Engine {
         let use_streaming = gpu_opt.is_none()
             && moe_params.is_none()
             && ram_budget_mb.is_some_and(|mb| mb < est_layer_mb + 64);
+        let moe_store = match moe_params {
+            Some(ref p) => moe_expert_store(gguf, p, num_layers, ram_budget_mb)?,
+            None => None,
+        };
 
         if use_streaming {
             let head_ref = lm_head_q8.as_ref().unwrap_or(&token_embd_q8);
@@ -1023,7 +1029,16 @@ impl Qwen3Engine {
 
                 let moe = match moe_params {
                     Some(ref p) if MoeFfn::layer_is_moe(gguf, l) => {
-                        Some(MoeFfn::load(gguf, &mut file, l, cfg.hidden_size, p, prefer_q4)?)
+                        Some(MoeFfn::load(
+                            gguf,
+                            &mut file,
+                            l,
+                            cfg.hidden_size,
+                            p,
+                            prefer_q4,
+                            moe_store.as_ref(),
+                            pool,
+                        )?)
                     }
                     _ => None,
                 };
@@ -1218,6 +1233,7 @@ impl Qwen3Engine {
                 resident_layer_bytes,
                 streamed_layer_bytes_per_token: 0,
                 moe_experts: moe_params.as_ref().map(|p| (p.n_expert, p.n_used)),
+                moe_store,
             })
         }
     }
@@ -1340,6 +1356,7 @@ impl Qwen3Engine {
             resident_layer_bytes,
             streamed_layer_bytes_per_token,
             moe_experts: None,
+            moe_store: None,
         })
     }
 
@@ -3871,4 +3888,61 @@ fn verify_beestream_cache(
         return false;
     }
     &on_disk == expected_header
+}
+
+/// Decides whether a MoE model keeps its routed experts in RAM (the default, unchanged path)
+/// or reads them from the GGUF on demand through an LRU cache.
+///
+/// The budget is `--ram-budget-mb` when given, otherwise the free RAM minus a reserve. Experts
+/// are streamed only when the whole model would not fit; `BEEBIT_MOE_STREAM=1` forces it and
+/// `BEEBIT_MOE_CACHE_MB` sets the cache size.
+fn moe_expert_store(
+    gguf: &GgufFile,
+    p: &MoeParams,
+    num_layers: usize,
+    ram_budget_mb: Option<usize>,
+) -> io::Result<Option<Arc<ExpertStore>>> {
+    const MB: u64 = 1024 * 1024;
+    let mut expert_bytes = 0u64;
+    let mut per_layer_max = 0u64;
+    for l in 0..num_layers {
+        let mut layer = 0u64;
+        for part in ["gate", "up", "down"] {
+            if let Some(t) = gguf.tensors.get(&format!("blk.{l}.ffn_{part}_exps.weight")) {
+                layer += t.byte_len as u64;
+            }
+        }
+        expert_bytes += layer;
+        per_layer_max = per_layer_max.max(layer);
+    }
+    if expert_bytes == 0 {
+        return Ok(None);
+    }
+    let total_bytes: u64 = gguf.tensors.values().map(|t| t.byte_len as u64).sum();
+    let rest = total_bytes.saturating_sub(expert_bytes);
+    let budget = match ram_budget_mb {
+        Some(mb) => mb as u64 * MB,
+        None => {
+            let free = crate::memory::available_ram_bytes();
+            if free == 0 {
+                u64::MAX
+            } else {
+                free.saturating_sub((free / 10).max(1024 * MB))
+            }
+        }
+    };
+    let forced = std::env::var("BEEBIT_MOE_STREAM").is_ok_and(|v| v == "1");
+    // Tiles are about the GGUF size; keep 5% headroom for repacking and scratch.
+    let fits = total_bytes + total_bytes / 20 <= budget;
+    if fits && !forced {
+        return Ok(None);
+    }
+    // One layer's worth of experts at minimum, so a batch never evicts what it is using.
+    let min_cache = per_layer_max / p.n_expert.max(1) as u64 * p.n_used.max(1) as u64 * 2;
+    let cache = match std::env::var("BEEBIT_MOE_CACHE_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
+        Some(mb) => mb * MB,
+        None => budget.saturating_sub(rest + rest / 20 + 256 * MB).min(expert_bytes),
+    }
+    .max(min_cache);
+    Ok(Some(ExpertStore::open(&gguf.path, cache as usize)?))
 }

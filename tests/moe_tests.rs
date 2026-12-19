@@ -514,6 +514,58 @@ fn moe_batch_prefill_matches_decode() {
     }
 }
 
+/// Decode logits and batched NLLs, with routed experts in RAM (`budget_mb` None) or streamed.
+fn engine_run(path: &Path, tokens: &[u32], budget_mb: Option<usize>) -> (Vec<Vec<f32>>, Vec<f64>, bool) {
+    let gguf = GgufFile::open(path).unwrap();
+    let pool = SubCorePool::new(4);
+    let eng = Qwen3Engine::load(&gguf, &pool, EngineMode::Exact, 256, budget_mb).unwrap();
+    let streamed = eng.moe_store.is_some();
+    let mut kv = eng.new_kv_cache();
+    let mut sc = eng.new_scratch(&pool);
+    let mut logits = Vec::new();
+    for (pos, &t) in tokens.iter().enumerate() {
+        let mut lg = Vec::new();
+        eng.forward_token_logits(t, pos, &mut kv, &mut sc, &pool, EngineMode::Exact, &mut lg);
+        logits.push(lg);
+    }
+    let mut kv = eng.new_kv_cache();
+    let mut lg = Vec::new();
+    let mut nlls = Vec::new();
+    eng.eval_chunk_nlls(tokens, None, 0, &mut kv, &mut sc, &pool, EngineMode::Exact, &mut lg, &mut nlls);
+    if let Some(ref st) = eng.moe_store {
+        let (hits, misses) = st.stats();
+        eprintln!("streamed: {hits} cache hits, {misses} misses, cache {} bytes", st.budget_bytes());
+        assert!(misses > 0);
+    }
+    (logits, nlls, streamed)
+}
+
+#[test]
+fn moe_streamed_experts_match_resident_bit_for_bit() {
+    for (experts, tag) in [
+        (ExpertType::F16, "stream_f16"),
+        (ExpertType::Q8_0, "stream_q8_0"),
+        (ExpertType::Q4_0, "stream_q4_0"),
+    ] {
+        let c = Synth { experts, seed: 31, n_expert: 16, k: 4, n_layer: 3, ..Synth::small() };
+        let mut w = make_weights(&c);
+        let path = tmp_model_path(tag);
+        write_model(&c, &mut w, &path, None);
+        let tokens = test_tokens(40, c.vocab);
+
+        let (dec_ram, nll_ram, s0) = engine_run(&path, &tokens, None);
+        // A 1 MB budget cannot hold the model: experts are streamed through the smallest
+        // cache (a few experts), so the batch path also exercises eviction.
+        let (dec_disk, nll_disk, s1) = engine_run(&path, &tokens, Some(1));
+        let _ = std::fs::remove_file(&path);
+
+        assert!(!s0, "{tag}: a small model must stay in RAM without a budget");
+        assert!(s1, "{tag}: a 1 MB budget must stream the experts");
+        assert_eq!(dec_ram, dec_disk, "{tag}: streamed decode logits differ");
+        assert_eq!(nll_ram, nll_disk, "{tag}: streamed batch NLLs differ");
+    }
+}
+
 /// Writes llama.cpp comparison fixtures (needs a Qwen3 GGUF for the tokenizer).
 #[test]
 #[ignore]

@@ -18,17 +18,19 @@ use crate::simd::{
 };
 use crate::threadpool::SubCorePool;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 /// Gate and up rows are interleaved in strips of this many 4-row groups (as the dense FFN does).
 const STRIP_GROUPS: usize = 8;
 /// Output row groups per down-projection task.
 const DOWN_GROUPS: usize = 16;
+/// Batches with at least this many (token, expert) slots read the next layer's experts ahead.
+const PREFETCH_MIN_SLOTS: usize = 128;
 
 thread_local! {
     static OUT_TMP: RefCell<Vec<[f32; 4]>> = const { RefCell::new(Vec::new()) };
@@ -212,21 +214,49 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     }
 }
 
-/// Experts read from the GGUF on demand, with the most recently used ones kept in RAM up to a
-/// byte budget. Shared by all MoE layers of one engine.
+/// Experts read from the GGUF on demand and kept in RAM up to a byte budget. Shared by all MoE
+/// layers of one engine.
+///
+/// Eviction keeps the most used experts and, among equally used ones, the oldest: a prefill
+/// batch walks every layer's experts in a cycle, and plain LRU would evict exactly the experts
+/// the next pass needs. With this rule a stable part of the model stays cached across passes,
+/// while experts that many tokens pick (what decode mostly touches) win over time. Counts are
+/// halved every `AGE_EVERY` fetches so old popularity fades.
+///
+/// For large batches the next streamed layer's experts are read ahead on a background thread
+/// into a one-layer staging area (outside the cache budget) while the current layer computes.
 pub struct ExpertStore {
     file: File,
     budget: usize,
     inner: Mutex<StoreInner>,
+    ready: Condvar,
+    sources: Mutex<Vec<(u32, Arc<StreamSource>)>>,
+    prefetch_tx: Mutex<Option<mpsc::Sender<u32>>>,
     hits: AtomicU64,
+    staged_hits: AtomicU64,
     misses: AtomicU64,
+    bytes_read: AtomicU64,
+}
+
+const AGE_EVERY: u64 = 4096;
+
+struct CacheEntry {
+    tiles: Arc<ExpertTiles>,
+    tick: u64,
+    count: u32,
 }
 
 #[derive(Default)]
 struct StoreInner {
-    map: HashMap<(u32, u32), (Arc<ExpertTiles>, u64)>,
+    map: HashMap<(u32, u32), CacheEntry>,
     used: usize,
     tick: u64,
+    /// Read ahead for the next layer; taken by `fetch`.
+    staged: HashMap<(u32, u32), Arc<ExpertTiles>>,
+    /// Experts being read right now (by the prefetcher or a `fetch`).
+    loading: HashSet<(u32, u32)>,
+    /// Layer of the latest `fetch`.
+    last_layer: Option<u32>,
 }
 
 impl ExpertStore {
@@ -235,8 +265,13 @@ impl ExpertStore {
             file: File::open(path)?,
             budget: budget_bytes,
             inner: Mutex::new(StoreInner::default()),
+            ready: Condvar::new(),
+            sources: Mutex::new(Vec::new()),
+            prefetch_tx: Mutex::new(None),
             hits: AtomicU64::new(0),
+            staged_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
         }))
     }
 
@@ -244,12 +279,68 @@ impl ExpertStore {
         self.budget
     }
 
-    /// `(cache hits, cache misses)` since load.
+    /// `(cache hits, misses)` since load; read-ahead experts count as misses.
     pub fn stats(&self) -> (u64, u64) {
-        (self.hits.load(Ordering::Relaxed), self.misses.load(Ordering::Relaxed))
+        let staged = self.staged_hits.load(Ordering::Relaxed);
+        (self.hits.load(Ordering::Relaxed), self.misses.load(Ordering::Relaxed) + staged)
     }
 
-    /// Returns experts `wanted` of `layer`, reading the missing ones in parallel.
+    /// One-line summary: hits, read-ahead, on-demand reads, bytes read from disk.
+    pub fn summary(&self) -> String {
+        let h = self.hits.load(Ordering::Relaxed);
+        let s = self.staged_hits.load(Ordering::Relaxed);
+        let m = self.misses.load(Ordering::Relaxed);
+        let total = (h + s + m).max(1);
+        format!(
+            "MoE expert cache: {:.1}% hits, {:.1}% read ahead, {:.1}% read on demand, {:.2} GB read from disk",
+            100.0 * h as f64 / total as f64,
+            100.0 * s as f64 / total as f64,
+            100.0 * m as f64 / total as f64,
+            self.bytes_read.load(Ordering::Relaxed) as f64 / 1e9
+        )
+    }
+
+    fn register(&self, layer: u32, src: Arc<StreamSource>) {
+        let mut v = self.sources.lock().unwrap_or_else(|e| e.into_inner());
+        v.push((layer, src));
+        v.sort_by_key(|x| x.0);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, StoreInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn load_one(&self, src: &StreamSource, e: usize) -> io::Result<ExpertTiles> {
+        let t = src.load(&self.file, e)?;
+        self.bytes_read.fetch_add(src.bytes() as u64, Ordering::Relaxed);
+        Ok(t)
+    }
+
+    /// Inserts `tiles` and evicts down to the budget, never touching entries used at `tick`.
+    fn insert(g: &mut StoreInner, key: (u32, u32), tiles: Arc<ExpertTiles>, tick: u64, budget: usize) {
+        g.used += tiles.byte_len();
+        if let Some(old) = g.map.insert(key, CacheEntry { tiles, tick, count: 1 }) {
+            g.used -= old.tiles.byte_len();
+        }
+        if g.used <= budget {
+            return;
+        }
+        let mut cands: Vec<((u32, u32), u32, u64)> =
+            g.map.iter().filter(|(_, v)| v.tick != tick).map(|(k, v)| (*k, v.count, v.tick)).collect();
+        // Least used first; among equals the newest first (keeps a stable set under cyclic scans).
+        cands.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(b.2.cmp(&a.2)));
+        for (k, _, _) in cands {
+            if g.used <= budget {
+                break;
+            }
+            if let Some(v) = g.map.remove(&k) {
+                g.used -= v.tiles.byte_len();
+            }
+        }
+    }
+
+    /// Returns experts `wanted` of `layer`: from the cache, the read-ahead area, or the GGUF
+    /// (missing ones are read in parallel).
     fn fetch(
         &self,
         layer: u32,
@@ -258,61 +349,193 @@ impl ExpertStore {
         pool: &SubCorePool,
     ) -> io::Result<Vec<Arc<ExpertTiles>>> {
         let mut out: Vec<Option<Arc<ExpertTiles>>> = vec![None; wanted.len()];
-        let mut missing = Vec::new();
+        let mut mine = Vec::new();
+        let tick;
         {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = self.lock();
             g.tick += 1;
-            let tick = g.tick;
-            for (i, &e) in wanted.iter().enumerate() {
-                if let Some(entry) = g.map.get_mut(&(layer, e)) {
-                    entry.1 = tick;
-                    out[i] = Some(entry.0.clone());
-                } else {
-                    missing.push(i);
+            tick = g.tick;
+            if tick % AGE_EVERY == 0 {
+                for v in g.map.values_mut() {
+                    v.count /= 2;
                 }
             }
+            // Read-ahead of earlier layers (or of the previous pass) is stale now.
+            let wrapped = g.last_layer.is_some_and(|l| layer < l);
+            g.staged.retain(|k, _| k.0 == layer || (!wrapped && k.0 > layer));
+            g.last_layer = Some(layer);
+            loop {
+                let mut waiting = false;
+                mine.clear();
+                for (i, &e) in wanted.iter().enumerate() {
+                    if out[i].is_some() {
+                        continue;
+                    }
+                    let key = (layer, e);
+                    if let Some(entry) = g.map.get_mut(&key) {
+                        entry.tick = tick;
+                        entry.count = entry.count.saturating_add(1);
+                        out[i] = Some(entry.tiles.clone());
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                    } else if let Some(t) = g.staged.remove(&key) {
+                        Self::insert(&mut g, key, t.clone(), tick, self.budget);
+                        out[i] = Some(t);
+                        self.staged_hits.fetch_add(1, Ordering::Relaxed);
+                    } else if g.loading.contains(&key) {
+                        waiting = true;
+                    } else {
+                        mine.push(i);
+                    }
+                }
+                if !waiting || !mine.is_empty() {
+                    break;
+                }
+                g = self.ready.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            for &i in &mine {
+                g.loading.insert((layer, wanted[i]));
+            }
         }
-        self.hits.fetch_add((wanted.len() - missing.len()) as u64, Ordering::Relaxed);
-        self.misses.fetch_add(missing.len() as u64, Ordering::Relaxed);
-        if !missing.is_empty() {
-            let loaded: Vec<Mutex<Option<io::Result<ExpertTiles>>>> =
-                missing.iter().map(|_| Mutex::new(None)).collect();
-            pool.parallel_for(missing.len(), |_tid, m| {
-                let e = wanted[missing[m]] as usize;
-                let r = src.load(&self.file, e);
+        if !mine.is_empty() {
+            self.misses.fetch_add(mine.len() as u64, Ordering::Relaxed);
+            let loaded: Vec<Mutex<Option<io::Result<ExpertTiles>>>> = mine.iter().map(|_| Mutex::new(None)).collect();
+            pool.parallel_for(mine.len(), |_tid, m| {
+                let r = self.load_one(src, wanted[mine[m]] as usize);
                 *loaded[m].lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
             });
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let tick = g.tick;
+            let mut g = self.lock();
+            let mut err = None;
             for (m, cell) in loaded.into_iter().enumerate() {
-                let tiles = match cell.into_inner().unwrap_or_else(|p| p.into_inner()) {
-                    Some(r) => Arc::new(r?),
-                    None => return Err(io::Error::other("expert load did not run")),
-                };
-                g.used += tiles.byte_len();
-                g.map.insert((layer, wanted[missing[m]]), (tiles.clone(), tick));
-                out[missing[m]] = Some(tiles);
-            }
-            // Evict least recently used experts (never the ones this call returns: they carry
-            // the current tick, and the caller holds its own references anyway).
-            while g.used > self.budget {
-                let victim = g
-                    .map
-                    .iter()
-                    .filter(|(_, v)| v.1 != tick)
-                    .min_by_key(|(_, v)| v.1)
-                    .map(|(k, _)| *k);
-                match victim {
-                    Some(k) => {
-                        if let Some((t, _)) = g.map.remove(&k) {
-                            g.used -= t.byte_len();
-                        }
+                let key = (layer, wanted[mine[m]]);
+                g.loading.remove(&key);
+                match cell.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                    Some(Ok(t)) => {
+                        let t = Arc::new(t);
+                        Self::insert(&mut g, key, t.clone(), tick, self.budget);
+                        out[mine[m]] = Some(t);
                     }
-                    None => break,
+                    Some(Err(e)) => err = Some(e),
+                    None => err = Some(io::Error::other("expert load did not run")),
                 }
             }
+            self.ready.notify_all();
+            if let Some(e) = err {
+                return Err(e);
+            }
         }
+        // Experts the prefetcher was reading arrive in `staged`: wait for any still missing.
+        if out.iter().any(Option::is_none) {
+            let mut g = self.lock();
+            loop {
+                let mut missing = false;
+                for (i, &e) in wanted.iter().enumerate() {
+                    if out[i].is_some() {
+                        continue;
+                    }
+                    let key = (layer, e);
+                    if let Some(t) = g.staged.remove(&key) {
+                        Self::insert(&mut g, key, t.clone(), tick, self.budget);
+                        out[i] = Some(t);
+                        self.staged_hits.fetch_add(1, Ordering::Relaxed);
+                    } else if let Some(entry) = g.map.get(&key) {
+                        out[i] = Some(entry.tiles.clone());
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                    } else if g.loading.contains(&key) {
+                        missing = true;
+                    } else {
+                        drop(g);
+                        // The read-ahead failed for this expert: read it here.
+                        let t = Arc::new(self.load_one(src, e as usize)?);
+                        self.misses.fetch_add(1, Ordering::Relaxed);
+                        g = self.lock();
+                        Self::insert(&mut g, key, t.clone(), tick, self.budget);
+                        out[i] = Some(t);
+                    }
+                }
+                if !missing {
+                    break;
+                }
+                g = self.ready.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        // Experts of this layer that no token picked will not be used: free them.
+        self.lock().staged.retain(|k, _| k.0 != layer);
         Ok(out.into_iter().map(|t| t.expect("every expert fetched")).collect())
+    }
+
+    /// Starts reading the experts of the streamed layer after `layer` in the background.
+    fn prefetch_after(self: &Arc<Self>, layer: u32) {
+        if std::env::var("BEEBIT_MOE_PREFETCH").is_ok_and(|v| v == "0") {
+            return;
+        }
+        let next = {
+            let v = self.sources.lock().unwrap_or_else(|e| e.into_inner());
+            v.iter().find(|x| x.0 > layer).map(|x| x.0)
+        };
+        let Some(next) = next else { return };
+        let mut tx = self.prefetch_tx.lock().unwrap_or_else(|e| e.into_inner());
+        if tx.is_none() {
+            let (s, r) = mpsc::channel::<u32>();
+            let weak = Arc::downgrade(self);
+            let spawned = std::thread::Builder::new()
+                .name("beebit-moe-prefetch".into())
+                .spawn(move || {
+                    while let Ok(l) = r.recv() {
+                        match weak.upgrade() {
+                            Some(st) => st.read_ahead(l),
+                            None => break,
+                        }
+                    }
+                });
+            if spawned.is_err() {
+                return;
+            }
+            *tx = Some(s);
+        }
+        if let Some(ref s) = *tx {
+            let _ = s.send(next);
+        }
+    }
+
+    /// Prefetcher body: reads every expert of `layer` that is not cached, staged or being read.
+    fn read_ahead(&self, layer: u32) {
+        let src = {
+            let v = self.sources.lock().unwrap_or_else(|e| e.into_inner());
+            match v.iter().find(|x| x.0 == layer) {
+                Some(x) => x.1.clone(),
+                None => return,
+            }
+        };
+        for e in 0..src.n_expert as u32 {
+            let key = (layer, e);
+            {
+                let mut g = self.lock();
+                if g.map.contains_key(&key) || g.staged.contains_key(&key) || g.loading.contains(&key) {
+                    continue;
+                }
+                // The engine already reached this layer (or passed it): stop reading ahead.
+                if g.last_layer.is_some_and(|l| l >= layer) {
+                    return;
+                }
+                g.loading.insert(key);
+            }
+            let r = self.load_one(&src, e as usize);
+            let mut g = self.lock();
+            g.loading.remove(&key);
+            if let Ok(t) = r {
+                g.staged.insert(key, Arc::new(t));
+            }
+            drop(g);
+            self.ready.notify_all();
+        }
+    }
+}
+
+impl Drop for ExpertStore {
+    fn drop(&mut self) {
+        if self.misses.load(Ordering::Relaxed) + self.staged_hits.load(Ordering::Relaxed) > 0 {
+            eprintln!("[BeeBit] {}", self.summary());
+        }
     }
 }
 
@@ -322,10 +545,15 @@ struct StreamSource {
     up: ExpertSlice,
     down: ExpertSlice,
     n_ff: usize,
+    n_expert: usize,
     prefer_q4: bool,
 }
 
 impl StreamSource {
+    fn bytes(&self) -> usize {
+        self.gate.bytes + self.up.bytes + self.down.bytes
+    }
+
     fn load(&self, file: &File, e: usize) -> io::Result<ExpertTiles> {
         let g = self.gate.read(file, e, self.prefer_q4)?;
         let u = self.up.read(file, e, self.prefer_q4)?;
@@ -338,7 +566,7 @@ enum Storage {
     /// All experts packed in RAM, one `ExpertTiles` per expert.
     Resident(Vec<ExpertTiles>),
     /// Experts read from the GGUF on demand through a shared cache.
-    Streamed { layer: u32, src: StreamSource, store: Arc<ExpertStore> },
+    Streamed { layer: u32, src: Arc<StreamSource>, store: Arc<ExpertStore> },
 }
 
 /// `n` experts of one layer (or the single shared expert).
@@ -418,6 +646,7 @@ impl ExpertBank {
             up: ExpertSlice::of(gguf, &format!("blk.{l}.ffn_up_exps.weight"), n)?,
             down: ExpertSlice::of(gguf, &format!("blk.{l}.ffn_down_exps.weight"), n)?,
             n_ff,
+            n_expert: n,
             prefer_q4,
         })
     }
@@ -481,7 +710,8 @@ impl ExpertBank {
         store: &Arc<ExpertStore>,
         pool: &SubCorePool,
     ) -> io::Result<Self> {
-        let src = Self::source(gguf, l, n, n_ff, prefer_q4)?;
+        let src = Arc::new(Self::source(gguf, l, n, n_ff, prefer_q4)?);
+        store.register(l as u32, src.clone());
         let first = store.fetch(l as u32, &[0], &src, pool)?;
         Self::check_expert(&first[0], l, n_ff, d)?;
         let (need_in, need_mid) = (first[0].need_in(), first[0].need_mid());
@@ -1007,6 +1237,10 @@ fn run_bank(
             fetched = store
                 .fetch(layer, &wanted, src, pool)
                 .unwrap_or_else(|e| panic!("reading MoE experts of layer {layer} from the GGUF: {e}"));
+            // Big batches touch most experts of every layer: read the next layer meanwhile.
+            if n_slots >= PREFETCH_MIN_SLOTS {
+                store.prefetch_after(layer);
+            }
             for (i, &g) in wanted.iter().enumerate() {
                 view[g as usize] = Some((&*fetched[i], 0));
             }

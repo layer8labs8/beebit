@@ -876,6 +876,21 @@ fn special_token_ids(gguf: &GgufFile) -> Vec<u32> {
 
 impl Qwen3Engine {
     /// Loads the model in pure CPU mode (backwards-compatible default for tests/CPU callers).
+    /// Loads a MoE model with its experts streamed through a cache of `fraction` of the expert
+    /// bytes, whatever the free RAM (for tests and experiments).
+    pub fn load_with_moe_cache(
+        gguf: &GgufFile,
+        pool: &SubCorePool,
+        mode: EngineMode,
+        max_seq_len: usize,
+        fraction: f64,
+    ) -> io::Result<Self> {
+        MOE_CACHE_FRACTION.with(|c| c.set(Some(fraction)));
+        let r = Self::load(gguf, pool, mode, max_seq_len, None);
+        MOE_CACHE_FRACTION.with(|c| c.set(None));
+        r
+    }
+
     pub fn load(
         gguf: &GgufFile,
         pool: &SubCorePool,
@@ -3943,6 +3958,11 @@ fn moe_expert_store(
             }
         }
     };
+    if let Some(f) = MOE_CACHE_FRACTION.with(|c| c.get()) {
+        crate::memory::return_large_frees_to_os();
+        let cache = ((expert_bytes as f64 * f) as u64).max(1);
+        return Ok(Some(ExpertStore::open(&gguf.path, cache as usize)?));
+    }
     let forced = std::env::var("BEEBIT_MOE_STREAM").is_ok_and(|v| v == "1");
     // Tiles are about the GGUF size; keep 5% headroom for repacking and scratch.
     let need = expert_bytes + rest;
@@ -3954,9 +3974,15 @@ fn moe_expert_store(
     let min_cache = per_layer_max / p.n_expert.max(1) as u64 * p.n_used.max(1) as u64 * 2;
     let cache = match std::env::var("BEEBIT_MOE_CACHE_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
         Some(mb) => mb * MB,
-        None => budget.saturating_sub(rest + rest / 20 + 256 * MB).min(expert_bytes),
+        // Minus one layer being computed and one layer read ahead (both outside the cache).
+        None => budget.saturating_sub(rest + rest / 20 + 256 * MB + 2 * per_layer_max).min(expert_bytes),
     }
     .max(min_cache);
     crate::memory::return_large_frees_to_os();
     Ok(Some(ExpertStore::open(&gguf.path, cache as usize)?))
+}
+
+thread_local! {
+    /// Set by `Qwen3Engine::load_with_moe_cache` for the duration of one load.
+    static MOE_CACHE_FRACTION: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }

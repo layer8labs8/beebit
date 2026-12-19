@@ -566,6 +566,45 @@ fn moe_streamed_experts_match_resident_bit_for_bit() {
     }
 }
 
+#[test]
+fn moe_streamed_cache_keeps_experts_across_prefill_passes() {
+    // Cache of about half the experts. Repeated prefill passes walk every layer's experts in a
+    // cycle; plain LRU would get no hits here.
+    let c = Synth { experts: ExpertType::F16, seed: 37, n_expert: 16, k: 4, n_layer: 4, ..Synth::small() };
+    let mut w = make_weights(&c);
+    let path = tmp_model_path("cache_cycle");
+    write_model(&c, &mut w, &path, None);
+    let tokens = test_tokens(64, c.vocab);
+
+    let gguf = GgufFile::open(&path).unwrap();
+    let pool = SubCorePool::new(4);
+    let ram = Qwen3Engine::load(&gguf, &pool, EngineMode::Exact, 256, None).unwrap();
+    let mut sc = ram.new_scratch(&pool);
+    let mut lg = Vec::new();
+    let mut want = Vec::new();
+    ram.eval_chunk_nlls(&tokens, None, 0, &mut ram.new_kv_cache(), &mut sc, &pool, EngineMode::Exact, &mut lg, &mut want);
+    drop(ram);
+
+    let eng = Qwen3Engine::load_with_moe_cache(&gguf, &pool, EngineMode::Exact, 256, 0.5).unwrap();
+    let st = eng.moe_store.clone().expect("streamed");
+    let mut sc = eng.new_scratch(&pool);
+    let mut passes = Vec::new();
+    for _ in 0..4 {
+        let (h0, m0) = st.stats();
+        let mut nlls = Vec::new();
+        eng.eval_chunk_nlls(&tokens, None, 0, &mut eng.new_kv_cache(), &mut sc, &pool, EngineMode::Exact, &mut lg, &mut nlls);
+        assert_eq!(nlls, want, "streamed NLLs differ from the in-RAM engine");
+        let (h1, m1) = st.stats();
+        passes.push((h1 - h0) as f64 / ((h1 - h0) + (m1 - m0)).max(1) as f64);
+    }
+    eprintln!("hit rate per pass: {passes:?}; {}", st.summary());
+    drop(eng);
+    drop(gguf);
+    let _ = std::fs::remove_file(&path);
+    let last = *passes.last().unwrap();
+    assert!(last > 0.3, "expert cache hit rate after warm-up is {last:.2}");
+}
+
 /// Writes llama.cpp comparison fixtures (needs a Qwen3 GGUF for the tokenizer).
 #[test]
 #[ignore]

@@ -102,17 +102,44 @@ def run(cmd, env=None, cwd=None, timeout=STEP_TIMEOUT, check=False, peak=None, e
     return out, round(time.time() - t0, 1), status
 
 
-def download(url, dest):
+def download(url, dest, attempts=8):
+    """Downloads with resume (HTTP Range) and checks the size against Content-Length."""
     if dest.exists() and dest.stat().st_size > 0:
         return dest
     log(f"download {url}")
     t0 = time.time()
     tmp = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "beebit-check"})
-    with urllib.request.urlopen(req, timeout=600) as r, open(tmp, "wb") as f:
-        shutil.copyfileobj(r, f, 8 << 20)
+    expected = None
+    for attempt in range(attempts):
+        have = tmp.stat().st_size if tmp.exists() else 0
+        headers = {"User-Agent": "beebit-check"}
+        if have:
+            headers["Range"] = f"bytes={have}-"
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=600) as r:
+                if r.status == 206:
+                    m = re.search(r"/(\d+)$", r.headers.get("Content-Range", ""))
+                    expected = int(m.group(1)) if m else expected
+                    mode = "ab"
+                else:
+                    cl = r.headers.get("Content-Length")
+                    expected = int(cl) if cl else expected
+                    mode = "wb"
+                with open(tmp, mode) as f:
+                    shutil.copyfileobj(r, f, 8 << 20)
+        except Exception as e:
+            log(f"download attempt {attempt + 1} failed: {e}")
+        size = tmp.stat().st_size if tmp.exists() else 0
+        if expected is not None and size == expected:
+            break
+        log(f"download incomplete: {size} of {expected} bytes, resuming")
+        time.sleep(5)
+    size = tmp.stat().st_size if tmp.exists() else 0
+    if expected is None or size != expected:
+        raise RuntimeError(f"download of {url} incomplete: {size} of {expected} bytes")
     tmp.rename(dest)
-    log(f"downloaded {dest.name}: {dest.stat().st_size / 1e9:.2f} GB in {time.time() - t0:.0f} s")
+    log(f"downloaded {dest.name}: {size / 1e9:.2f} GB in {time.time() - t0:.0f} s")
     return dest
 
 

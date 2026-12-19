@@ -144,13 +144,23 @@ def cargo_env():
 
 def unpack(name, dest):
     tars = list(pathlib.Path("/kaggle/input").rglob(name))
-    if not tars:
-        raise FileNotFoundError(f"{name} not found under /kaggle/input")
     if dest.exists():
         shutil.rmtree(dest)
-    dest.mkdir(parents=True)
-    with tarfile.open(tars[0], "r:gz") as tf:
-        tf.extractall(dest)
+    if tars:
+        dest.mkdir(parents=True)
+        with tarfile.open(tars[0], "r:gz") as tf:
+            tf.extractall(dest)
+    else:
+        # Kaggle may unpack archives into a folder named after them.
+        stem = name.split(".")[0]
+        want_old = stem.endswith("_old")
+        cargos = [c for c in pathlib.Path("/kaggle/input").rglob("Cargo.toml")
+                  if "crates" not in c.parts
+                  and any(stem in part for part in c.parts)
+                  and (want_old or not any(part.startswith(stem + "_old") for part in c.parts))]
+        if not cargos:
+            raise FileNotFoundError(f"{name} not found under /kaggle/input")
+        shutil.copytree(cargos[0].parent, dest)
     for bad in [dest / "rust-toolchain.toml", dest / "kaggle api.txt"]:
         if bad.exists():
             bad.unlink()

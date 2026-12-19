@@ -215,3 +215,15 @@ machine, never on the throttling laptop):
    too small for LLMs).
 8. Grammar-constrained JSON, vision models, signed Windows binary, winget/scoop, Python package.
 9. ~~Rename `src/qwen3.rs` to `src/engine.rs`~~ Done (`beebit::qwen3::Qwen3Engine` still compiles).
+10. Desktop app first-run tests (clean PC, exe downloaded from GitHub). Automate what can be
+    automated (e2e with `BEEBIT_SIMULATE_DOUBLE_CLICK`, the web UI over HTTP), keep the rest as a
+    short manual checklist run before every release:
+    - Where the models folder goes when none is chosen (next to the exe or in the user profile),
+      that it is created, and that a model put there shows up in the model list without a restart.
+    - Opening with no model: the screen explains what to do; starter-model download with progress,
+      a broken connection, and a resumed download.
+    - Settings persist across restarts and take effect (threads, context, KV type, thermal mode).
+    - Every button and menu works; status text at the bottom does not flicker or loop; the window
+      does not close by itself; no high CPU while idle; exe starts without SmartScreen surprises
+      beyond the documented one.
+    - Long session soak (ties to item 3: hours of chat, memory flat).

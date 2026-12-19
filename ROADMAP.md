@@ -196,10 +196,10 @@ Speed and quality claims are always checked with `scripts/compare.ps1`.
 Order of work after v0.9.2 (every step PPL-checked against llama.cpp and A/B-timed on one Kaggle
 machine, never on the throttling laptop):
 
-1. **MoE** (`qwen3moe` first: Qwen3-30B-A3B, Qwen3-Coder-30B-A3B; then `olmoe`, `qwen2moe`
-   shared experts, Mixtral, Granite MoE). Router top-k, per-expert slices of the 3D expert
-   tensors, batched prefill grouped by expert. Later: stream cold experts from SSD so a 30B-A3B
-   runs on a 16 GB PC.
+1. **MoE:** `qwen3moe` and `qwen2moe` done (PPL within 0.3% of llama.cpp, prefill +75..88%,
+   decode +15..32% on Kaggle), with automatic expert streaming when the model does not fit in
+   RAM. Next: measure streaming on a 16 GB budget, prefetch the next layer's experts, then
+   `olmoe`, Mixtral, Granite MoE, and automatic hybrid streaming for dense models.
 2. **Missing quant formats:** `Q3_K`, `Q2_K`, `Q5_1`, `IQ4_XS`, `IQ4_NL` (what 8 GB-RAM users
    download; the parser knows them, the kernels don't).
 3. **Server:** parallel requests (one engine lock today), context shift when the window fills,

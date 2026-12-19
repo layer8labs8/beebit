@@ -2,6 +2,13 @@
 
 All notable changes to BeeBit are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Mixture-of-experts models:** `qwen3moe` (Qwen3-30B-A3B) and `qwen2moe` (Qwen1.5-MoE, shared expert with sigmoid gate). Router in f32, top-k with llama.cpp's renormalization rules, tokens grouped by expert so each expert's weights are read once per batch. On Kaggle (4 vCPU Xeon, Q4_K_M, WikiText-2 20x512): PPL within -0.3%..+0.0% of llama.cpp, prefill +75..88%, decode +15..32%, peak RAM 30% lower ([kaggle_moe_check.md](bench_results/kaggle_moe_check.md)).
+- **Expert streaming:** when a MoE model does not fit in free RAM (or `--ram-budget-mb`), routed experts stay in the GGUF and are read on demand through an LRU cache; attention, router and shared expert stay in RAM. Output is bit-identical to the in-RAM path. Models that fit load exactly as before.
+- Rust GGUF writer (`GgufWriter`) and synthetic MoE tests against an f32 reference.
+
 ## [0.9.2] - 2026-12-19
 
 ### Added

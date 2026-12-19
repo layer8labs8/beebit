@@ -206,6 +206,11 @@ Speed and quality claims are always checked with `scripts/compare.ps1`.
 Order of work after v0.9.3 (every step PPL-checked against llama.cpp and A/B-timed on one Kaggle
 machine, never on the throttling laptop):
 
+0. **v0.9.4, first:** the MoE memory plan (`moe_expert_store` in `src/engine.rs`) ignores the KV
+   cache. Subtract `max_seq x KV bytes per token` (Qwen3-30B-A3B: ~96 KB/token f16, 3 GB at 32K)
+   from the budget in both the fits-in-RAM decision and the expert cache size; synthetic test; then
+   Kaggle 16 GB check at ctx 8K and 32K plus MoE perplexity at 2048/4096 (only 512 tested so far).
+
 1. **MoE:** `qwen3moe` and `qwen2moe` done (PPL within 0.3% of llama.cpp, prefill +75..88%,
    decode +15..32% on Kaggle), with automatic expert streaming when the model does not fit in
    RAM. Next: measure streaming on a 16 GB budget, prefetch the next layer's experts, then

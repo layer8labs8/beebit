@@ -335,8 +335,8 @@ impl StreamSource {
 }
 
 enum Storage {
-    /// All experts packed in RAM.
-    Resident(ExpertTiles),
+    /// All experts packed in RAM, one `ExpertTiles` per expert.
+    Resident(Vec<ExpertTiles>),
     /// Experts read from the GGUF on demand through a shared cache.
     Streamed { layer: u32, src: StreamSource, store: Arc<ExpertStore> },
 }
@@ -404,18 +404,69 @@ fn check_shapes(gate: &TiledMatrix, up: &TiledMatrix, down: &TiledMatrix, n: usi
 }
 
 impl ExpertBank {
-    /// All `n` experts in RAM.
-    pub fn new(
-        gate: TiledMatrix,
-        up: TiledMatrix,
-        down: TiledMatrix,
+    /// One expert (the shared expert) from whole matrices.
+    pub fn single(gate: TiledMatrix, up: TiledMatrix, down: TiledMatrix, d: usize) -> io::Result<Self> {
+        let n_ff = gate.rows();
+        check_shapes(&gate, &up, &down, 1, n_ff, d)?;
+        let tiles = ExpertTiles::pack(gate, up, down, n_ff);
+        Ok(Self { n_ff, d, need_in: tiles.need_in(), need_mid: tiles.need_mid(), storage: Storage::Resident(vec![tiles]) })
+    }
+
+    fn source(gguf: &GgufFile, l: usize, n: usize, n_ff: usize, prefer_q4: bool) -> io::Result<StreamSource> {
+        Ok(StreamSource {
+            gate: ExpertSlice::of(gguf, &format!("blk.{l}.ffn_gate_exps.weight"), n)?,
+            up: ExpertSlice::of(gguf, &format!("blk.{l}.ffn_up_exps.weight"), n)?,
+            down: ExpertSlice::of(gguf, &format!("blk.{l}.ffn_down_exps.weight"), n)?,
+            n_ff,
+            prefer_q4,
+        })
+    }
+
+    fn check_expert(t: &ExpertTiles, l: usize, n_ff: usize, d: usize) -> io::Result<()> {
+        let (g_rows, g_cols) = match t.gate_up {
+            Some(ref gu) => (gu.rows() / 2, gu.cols()),
+            None => (t.gate.rows(), t.gate.cols()),
+        };
+        let up_ok = t.gate_up.is_some() || (t.up.rows() == n_ff && t.up.cols() == d);
+        if n_ff % 4 != 0 || d % 4 != 0 || g_rows != n_ff || g_cols != d || !up_ok || t.down.rows() != d || t.down.cols() != n_ff {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("blk.{l}: expert shapes do not match n_ff={n_ff}, d={d}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// All `n` routed experts of layer `l` in RAM, read and packed one expert per task.
+    #[allow(clippy::too_many_arguments)]
+    fn resident(
+        gguf: &GgufFile,
+        file: &File,
+        l: usize,
         n: usize,
         n_ff: usize,
         d: usize,
+        prefer_q4: bool,
+        pool: &SubCorePool,
     ) -> io::Result<Self> {
-        check_shapes(&gate, &up, &down, n, n_ff, d)?;
-        let tiles = ExpertTiles::pack(gate, up, down, n_ff);
-        Ok(Self { n_ff, d, need_in: tiles.need_in(), need_mid: tiles.need_mid(), storage: Storage::Resident(tiles) })
+        let src = Self::source(gguf, l, n, n_ff, prefer_q4)?;
+        let cells: Vec<Mutex<Option<io::Result<ExpertTiles>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+        pool.parallel_for(n, |_tid, e| {
+            let r = src.load(file, e);
+            *cells[e].lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
+        });
+        let mut experts = Vec::with_capacity(n);
+        for cell in cells {
+            match cell.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                Some(r) => experts.push(r?),
+                None => return Err(io::Error::other("expert load did not run")),
+            }
+        }
+        for t in &experts {
+            Self::check_expert(t, l, n_ff, d)?;
+        }
+        let (need_in, need_mid) = (experts[0].need_in(), experts[0].need_mid());
+        Ok(Self { n_ff, d, need_in, need_mid, storage: Storage::Resident(experts) })
     }
 
     /// Experts stay in the GGUF; expert 0 is read now to check shapes and formats.
@@ -430,26 +481,10 @@ impl ExpertBank {
         store: &Arc<ExpertStore>,
         pool: &SubCorePool,
     ) -> io::Result<Self> {
-        let src = StreamSource {
-            gate: ExpertSlice::of(gguf, &format!("blk.{l}.ffn_gate_exps.weight"), n)?,
-            up: ExpertSlice::of(gguf, &format!("blk.{l}.ffn_up_exps.weight"), n)?,
-            down: ExpertSlice::of(gguf, &format!("blk.{l}.ffn_down_exps.weight"), n)?,
-            n_ff,
-            prefer_q4,
-        };
+        let src = Self::source(gguf, l, n, n_ff, prefer_q4)?;
         let first = store.fetch(l as u32, &[0], &src, pool)?;
-        let t = &first[0];
-        let (g_rows, g_cols) = match t.gate_up {
-            Some(ref gu) => (gu.rows() / 2, gu.cols()),
-            None => (t.gate.rows(), t.gate.cols()),
-        };
-        if g_rows != n_ff || g_cols != d || t.down.rows() != d || t.down.cols() != n_ff {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("blk.{l}: expert shapes do not match n_ff={n_ff}, d={d}"),
-            ));
-        }
-        let (need_in, need_mid) = (t.need_in(), t.need_mid());
+        Self::check_expert(&first[0], l, n_ff, d)?;
+        let (need_in, need_mid) = (first[0].need_in(), first[0].need_mid());
         Ok(Self {
             n_ff,
             d,
@@ -462,7 +497,7 @@ impl ExpertBank {
     /// Bytes this bank keeps resident (streamed experts live in the shared cache).
     pub fn byte_len(&self) -> usize {
         match self.storage {
-            Storage::Resident(ref t) => t.byte_len(),
+            Storage::Resident(ref t) => t.iter().map(ExpertTiles::byte_len).sum(),
             Storage::Streamed { .. } => 0,
         }
     }
@@ -543,12 +578,7 @@ impl MoeFfn {
         };
         let experts = match store {
             Some(st) => ExpertBank::streamed(gguf, l, p.n_expert, n_ff, d, prefer_q4, st, pool)?,
-            None => {
-                let gate = load_matrix(gguf, file, &format!("blk.{l}.ffn_gate_exps.weight"), prefer_q4)?;
-                let up = load_matrix(gguf, file, &format!("blk.{l}.ffn_up_exps.weight"), prefer_q4)?;
-                let down = load_matrix(gguf, file, &format!("blk.{l}.ffn_down_exps.weight"), prefer_q4)?;
-                ExpertBank::new(gate, up, down, p.n_expert, n_ff, d)?
-            }
+            None => ExpertBank::resident(gguf, file, l, p.n_expert, n_ff, d, prefer_q4, pool)?,
         };
 
         let sh_gate_name = format!("blk.{l}.ffn_gate_shexp.weight");
@@ -556,8 +586,7 @@ impl MoeFfn {
             let g = load_matrix(gguf, file, &sh_gate_name, prefer_q4)?;
             let u = load_matrix(gguf, file, &format!("blk.{l}.ffn_up_shexp.weight"), prefer_q4)?;
             let dn = load_matrix(gguf, file, &format!("blk.{l}.ffn_down_shexp.weight"), prefer_q4)?;
-            let n_ff_sh = g.rows();
-            Some(ExpertBank::new(g, u, dn, 1, n_ff_sh, d)?)
+            Some(ExpertBank::single(g, u, dn, d)?)
         } else {
             None
         };
@@ -968,7 +997,7 @@ fn run_bank(
         Storage::Resident(ref t) => {
             for (g, &c) in cnt.iter().enumerate() {
                 if c > 0 {
-                    view[g] = Some((t, g));
+                    view[g] = Some((&t[g], 0));
                 }
             }
         }

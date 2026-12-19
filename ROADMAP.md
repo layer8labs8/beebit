@@ -191,5 +191,22 @@ Speed and quality claims are always checked with `scripts/compare.ps1`.
 - ~~**T21.** Q8 KV cache (halves KV RAM for long contexts), PPL-checked.~~ Done in v0.9.2.
 - **T22.** More families: Gemma, Phi, Mistral (chat template + tokenizer + PPL check each).
 - **T23.** macOS binaries (after T17).
-- **T24.** Launch: r/LocalLLaMA + Hacker News post with the honest benchmark table and the
-  reproduce command.
+- **T24.** Launch: Hacker News post with the honest benchmark table and the reproduce command.
+
+Order of work after v0.9.2 (every step PPL-checked against llama.cpp and A/B-timed on one Kaggle
+machine, never on the throttling laptop):
+
+1. **MoE** (`qwen3moe` first: Qwen3-30B-A3B, Qwen3-Coder-30B-A3B; then `olmoe`, `qwen2moe`
+   shared experts, Mixtral, Granite MoE). Router top-k, per-expert slices of the 3D expert
+   tensors, batched prefill grouped by expert. Later: stream cold experts from SSD so a 30B-A3B
+   runs on a 16 GB PC.
+2. **Missing quant formats:** `Q3_K`, `Q2_K`, `Q5_1`, `IQ4_XS`, `IQ4_NL` (what 8 GB-RAM users
+   download; the parser knows them, the kernels don't).
+3. **Server:** parallel requests (one engine lock today), context shift when the window fills,
+   YaRN RoPE scaling for >32K.
+4. **Families:** Gemma 2/3, Phi-3/4, Mistral.
+5. **q8 KV for Qwen:** f16 K + q8 V (Qwen keys have outliers; q8 K costs up to +2.6% PPL).
+6. **Vulkan GPU backend** (loaded at runtime like `OpenCL.dll`, SPIR-V embedded; 0 crates).
+7. **Metal, ARM64 builds, NPU research** (DirectML ships with Windows; TPUs are cloud-only or
+   too small for LLMs).
+8. Grammar-constrained JSON, vision models, signed Windows binary, winget/scoop, Python package.

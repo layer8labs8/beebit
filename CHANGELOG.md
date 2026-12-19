@@ -6,7 +6,8 @@ All notable changes to BeeBit are documented in this file.
 
 ### Added
 - **Mixture-of-experts models:** `qwen3moe` (Qwen3-30B-A3B) and `qwen2moe` (Qwen1.5-MoE, shared expert with sigmoid gate). Router in f32, top-k with llama.cpp's renormalization rules, tokens grouped by expert so each expert's weights are read once per batch. On Kaggle (4 vCPU Xeon, Q4_K_M, WikiText-2 20x512): PPL within -0.3%..+0.0% of llama.cpp, prefill +75..88%, decode +15..32%, peak RAM 30% lower ([kaggle_moe_check.md](bench_results/kaggle_moe_check.md)).
-- **Expert streaming:** when a MoE model does not fit in free RAM (or `--ram-budget-mb`), routed experts stay in the GGUF and are read on demand through an LRU cache; attention, router and shared expert stay in RAM. Output is bit-identical to the in-RAM path. Models that fit load exactly as before.
+- **Expert streaming:** when a MoE model does not fit in free RAM (or `--ram-budget-mb`), routed experts stay in the GGUF and are read on demand through an LRU cache; attention, router and shared expert stay in RAM. Output is bit-identical to the in-RAM path. Models that fit load exactly as before. Qwen3-30B-A3B with `--ram-budget-mb 12000` on Kaggle: ready in 15 s instead of 65-80 s, same PPL, peak RSS 13.9 GB instead of 18.5 GB, pp512 7.1 and tg128 5.1 tok/s (in RAM: 23.7 / 8.5) ([kaggle_moe_load.md](bench_results/kaggle_moe_load.md)).
+- **Faster MoE load:** experts are read and packed in parallel, one expert per task (Qwen3-30B-A3B: 95-101 s -> 63-78 s, same weights, same PPL).
 - Rust GGUF writer (`GgufWriter`) and synthetic MoE tests against an f32 reference.
 
 ## [0.9.2] - 2026-12-19

@@ -3919,7 +3919,19 @@ fn moe_expert_store(
         return Ok(None);
     }
     let total_bytes: u64 = gguf.tensors.values().map(|t| t.byte_len as u64).sum();
-    let rest = total_bytes.saturating_sub(expert_bytes);
+    // Embedding and output head are kept as Q8 rows (34 bytes per 32 values), plus the 2-bit
+    // fast head (280 bytes per 4 x 256 tile): count them at those sizes, not the GGUF sizes.
+    let mut head_extra = 0u64;
+    let mut vocab_elems = 0u64;
+    for name in ["token_embd.weight", "output.weight"] {
+        if let Some(t) = gguf.tensors.get(name) {
+            let n = t.n_elements() as u64;
+            head_extra += (n * 34 / 32).saturating_sub(t.byte_len as u64);
+            vocab_elems = n;
+        }
+    }
+    head_extra += vocab_elems * 280 / 1024;
+    let rest = total_bytes.saturating_sub(expert_bytes) + head_extra;
     let budget = match ram_budget_mb {
         Some(mb) => mb as u64 * MB,
         None => {
@@ -3933,7 +3945,8 @@ fn moe_expert_store(
     };
     let forced = std::env::var("BEEBIT_MOE_STREAM").is_ok_and(|v| v == "1");
     // Tiles are about the GGUF size; keep 5% headroom for repacking and scratch.
-    let fits = total_bytes + total_bytes / 20 <= budget;
+    let need = expert_bytes + rest;
+    let fits = need + need / 20 <= budget;
     if fits && !forced {
         return Ok(None);
     }
@@ -3944,5 +3957,6 @@ fn moe_expert_store(
         None => budget.saturating_sub(rest + rest / 20 + 256 * MB).min(expert_bytes),
     }
     .max(min_cache);
+    crate::memory::return_large_frees_to_os();
     Ok(Some(ExpertStore::open(&gguf.path, cache as usize)?))
 }

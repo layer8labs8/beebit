@@ -169,6 +169,25 @@ pub fn process_rss_bytes() -> u64 {
     }
 }
 
+/// Makes freed buffers of 256 KiB or more go straight back to the OS. glibc otherwise raises its
+/// mmap threshold after the first large free and keeps later frees in its heaps, so a cache that
+/// keeps replacing megabyte-sized buffers (streamed MoE experts) grows past its budget. Windows
+/// and macOS already return such blocks to the OS.
+pub fn return_large_frees_to_os() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        const M_MMAP_THRESHOLD: i32 = -3;
+        // SAFETY: plain glibc call with a valid parameter; setting it once is thread-safe enough
+        // at load time (before worker threads allocate expert buffers).
+        unsafe {
+            mallopt(M_MMAP_THRESHOLD, 256 * 1024);
+        }
+    }
+}
+
 /// Contiguous byte buffer guaranteed to be aligned to a 64-byte cache-line boundary.
 pub struct AlignedBytes {
     ptr: NonNull<u8>,

@@ -1,13 +1,20 @@
-//! Regression check on real models: a baseline `beebit` build and this build must give the same
-//! WikiText-style perplexity (bit-identical text) and the same greedy answer on every GGUF in a
-//! folder. Runs locally, no downloads.
+//! Regression check on real models, local only (no downloads, no Kaggle). For every GGUF in a
+//! folder it takes the perplexity line and a greedy chat answer of this build and compares them,
+//! text for text, with either a known-good snapshot or a baseline `beebit` build.
+//!
+//! Snapshot (the usual way): the first run records `.beebit_regress/snapshot.txt` (gitignored);
+//! later runs must give the same text. After a change that is meant to change output, look at the
+//! differences, then record again with `BEEBIT_REGRESS_UPDATE=1`.
 //!
 //! ```text
-//! BEEBIT_REGRESS_MODELS=D:\models  BEEBIT_BASELINE_EXE=<old beebit.exe>
-//! cargo test --release --test regress_models -- --ignored --nocapture
+//! BEEBIT_REGRESS_MODELS=D:\models  cargo test --release --test regress_models -- --ignored --nocapture
 //! ```
-//! Optional: `BEEBIT_REGRESS_CHUNKS` (default 3), `BEEBIT_REGRESS_THREADS` (default 4).
+//!
+//! Baseline build instead of the snapshot: `BEEBIT_BASELINE_EXE=<old beebit.exe>`.
+//! Optional: `BEEBIT_REGRESS_SNAPSHOT=<file>`, `BEEBIT_REGRESS_CHUNKS` (default 3),
+//! `BEEBIT_REGRESS_THREADS` (default 4). Models neither build can load are listed and skipped.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -41,19 +48,54 @@ fn answer(out: &str) -> String {
         .join("\n")
 }
 
+struct Setup {
+    text: String,
+    chunks: String,
+    threads: String,
+}
+
+/// One line per model: `PPL = x +/- y` and the answer, both as quoted strings.
+fn outputs(exe: &Path, model: &Path, s: &Setup) -> Option<String> {
+    let ms = model.to_string_lossy().into_owned();
+    let ppl_args = ["ppl", "-m", &ms, "-f", &s.text, "-c", "512", "--chunks", &s.chunks, "-t", &s.threads, "--gpu-layers", "0"];
+    let (ok, out) = run(exe, &ppl_args);
+    let ppl = ppl_line(&out).filter(|_| ok)?;
+    let run_args = ["run", "-m", &ms, "--chat", "-p", "Name three primary colors.", "-n", "24", "--temp", "0", "-t", &s.threads, "--gpu-layers", "0"];
+    let (_, gen) = run(exe, &run_args);
+    Some(format!("{ppl:?} {:?}", answer(&gen)))
+}
+
+fn read_snapshot(path: &Path) -> BTreeMap<String, String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
 #[test]
 #[ignore]
-fn real_models_match_baseline() {
-    let (Ok(dir), Ok(base)) = (std::env::var("BEEBIT_REGRESS_MODELS"), std::env::var("BEEBIT_BASELINE_EXE")) else {
-        eprintln!("SKIPPED: set BEEBIT_REGRESS_MODELS and BEEBIT_BASELINE_EXE");
+fn real_models_match_snapshot_or_baseline() {
+    let Ok(dir) = std::env::var("BEEBIT_REGRESS_MODELS") else {
+        eprintln!("SKIPPED: set BEEBIT_REGRESS_MODELS=<folder with .gguf files>");
         return;
     };
-    let base = PathBuf::from(base);
-    let new = PathBuf::from(BIN);
-    let chunks = std::env::var("BEEBIT_REGRESS_CHUNKS").unwrap_or_else(|_| "3".into());
-    let threads = std::env::var("BEEBIT_REGRESS_THREADS").unwrap_or_else(|_| "4".into());
-    let text = Path::new(env!("CARGO_MANIFEST_DIR")).join("bench_data").join("eval_rustbook.txt");
-    let text = text.to_string_lossy().into_owned();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let setup = Setup {
+        text: root.join("bench_data").join("eval_rustbook.txt").to_string_lossy().into_owned(),
+        chunks: std::env::var("BEEBIT_REGRESS_CHUNKS").unwrap_or_else(|_| "3".into()),
+        threads: std::env::var("BEEBIT_REGRESS_THREADS").unwrap_or_else(|_| "4".into()),
+    };
+    let baseline = std::env::var("BEEBIT_BASELINE_EXE").ok().map(PathBuf::from);
+    let snap_path = std::env::var("BEEBIT_REGRESS_SNAPSHOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root.join(".beebit_regress").join("snapshot.txt"));
+    let update = std::env::var("BEEBIT_REGRESS_UPDATE").is_ok_and(|v| v == "1");
+    let mut snap = if update { BTreeMap::new() } else { read_snapshot(&snap_path) };
+    let had_snapshot = !snap.is_empty();
+    // A snapshot only means something for the same settings.
+    let key_prefix = format!("chunks={} threads={} | ", setup.chunks, setup.threads);
 
     let mut models: Vec<PathBuf> = std::fs::read_dir(&dir)
         .expect("BEEBIT_REGRESS_MODELS is not a folder")
@@ -63,39 +105,54 @@ fn real_models_match_baseline() {
     models.sort();
     assert!(!models.is_empty(), "no .gguf files in {dir}");
 
-    let mut failures = Vec::new();
-    let mut checked = 0;
+    let new = PathBuf::from(BIN);
+    let (mut failures, mut checked, mut recorded) = (Vec::new(), 0, 0);
     for m in &models {
-        let ms = m.to_string_lossy().into_owned();
         let name = m.file_name().unwrap().to_string_lossy().into_owned();
-        let ppl_args = ["ppl", "-m", &ms, "-f", &text, "-c", "512", "--chunks", &chunks, "-t", &threads, "--gpu-layers", "0"];
-        let (ok_b, out_b) = run(&base, &ppl_args);
-        let (ok_n, out_n) = run(&new, &ppl_args);
-        if !ok_b && !ok_n {
-            eprintln!("{name}: not supported by either build (skipped)");
-            continue;
-        }
-        let (pb, pn) = (ppl_line(&out_b), ppl_line(&out_n));
-        let run_args = ["run", "-m", &ms, "--chat", "-p", "Name three primary colors.", "-n", "24", "--temp", "0", "-t", &threads, "--gpu-layers", "0"];
-        let (_, gen_b) = run(&base, &run_args);
-        let (_, gen_n) = run(&new, &run_args);
-        let (ab, an) = (answer(&gen_b), answer(&gen_n));
-        checked += 1;
-        let same = pb.is_some() && pb == pn && ab == an;
-        eprintln!(
-            "{name}: {} | base {} | new {}",
-            if same { "SAME" } else { "DIFFERENT" },
-            pb.as_deref().unwrap_or("no PPL"),
-            pn.as_deref().unwrap_or("no PPL")
-        );
-        if !same {
-            if ab != an {
-                eprintln!("  answer base: {ab:?}\n  answer new:  {an:?}");
+        let key = format!("{key_prefix}{name}");
+        let now = outputs(&new, m, &setup);
+        let expected = match &baseline {
+            Some(b) => outputs(b, m, &setup),
+            None => snap.get(&key).cloned(),
+        };
+        match (&expected, &now) {
+            (None, None) => {
+                eprintln!("{name}: not supported (skipped)");
+                continue;
             }
+            (None, Some(n)) if baseline.is_none() => {
+                eprintln!("{name}: RECORDED {n}");
+                snap.insert(key, n.clone());
+                recorded += 1;
+                continue;
+            }
+            (None, Some(n)) => {
+                eprintln!("{name}: NEW (the baseline cannot load it) {n}");
+                continue;
+            }
+            _ => {}
+        }
+        checked += 1;
+        if expected == now {
+            eprintln!("{name}: SAME {}", now.as_deref().unwrap_or(""));
+        } else {
+            eprintln!("{name}: DIFFERENT");
+            eprintln!("  expected: {}", expected.as_deref().unwrap_or("no output"));
+            eprintln!("  now:      {}", now.as_deref().unwrap_or("no output (failed to load or run)"));
             failures.push(name);
         }
     }
-    eprintln!("{checked} models checked, {} different", failures.len());
-    assert!(checked > 0, "no model could be checked");
+    if recorded > 0 {
+        std::fs::create_dir_all(snap_path.parent().unwrap()).unwrap();
+        let body: String = snap.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect();
+        std::fs::write(&snap_path, body).unwrap();
+        eprintln!("{recorded} models recorded in {}", snap_path.display());
+    }
+    eprintln!("{checked} models compared, {} different", failures.len());
+    if baseline.is_none() && !had_snapshot {
+        eprintln!("first run: snapshot recorded, nothing to compare yet");
+    } else {
+        assert!(checked > 0, "no model could be compared");
+    }
     assert!(failures.is_empty(), "output changed on: {failures:?}");
 }

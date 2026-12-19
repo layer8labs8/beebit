@@ -25,10 +25,28 @@ cargo test --release -- --skip test_opencl_gpu
 BEEBIT_SCALAR=1 cargo test --release -- --skip test_opencl_gpu
 ```
 
+Tests that need a real model look in `BEEBIT_MODELS_DIR` (or `D:\models`, `models`) and print
+`SKIPPED` when it is missing; `BEEBIT_REQUIRE_MODELS=1` turns those skips into failures.
+
+Local release check (no Kaggle, no downloads): release build, all tests with models required, and
+a real-model regression that compares the perplexity and a greedy answer of every GGUF in the
+model folder with a recorded snapshot:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\check_local.ps1 -Models D:\models
+powershell -ExecutionPolicy Bypass -File scripts\check_local.ps1 -Quick   # skip the model regression
+```
+
+The first run records `.beebit_regress/snapshot.txt`. A change that is meant to change output
+(a numerics fix, a new kernel) records again after the differences are checked, with
+`BEEBIT_REGRESS_UPDATE=1`. To compare against an older build instead, set
+`BEEBIT_BASELINE_EXE=<old beebit.exe>`.
+
 ## Pull Request Checklist
 
 - [ ] Code builds with zero warnings (`cargo build --release`).
 - [ ] Both SIMD and scalar (`BEEBIT_SCALAR=1`) test suites pass.
+- [ ] Engine changes: `scripts/check_local.ps1` passes (or the PR explains each output change).
 - [ ] No new external crate dependencies added to `Cargo.toml`.
 - [ ] You have read and agreed to the [Contributor License Agreement](CLA.md) by including the confirmation line in your first PR description.
 

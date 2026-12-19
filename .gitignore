@@ -17,3 +17,6 @@
 kaggle api.txt
 /docs/
 *.beekv
+
+# Local regression snapshot (machine-specific outputs)
+.beebit_regress/

@@ -224,12 +224,17 @@ def setup():
     return bee, bins, lenv, model, wiki
 
 
-def bench_beebit(bee, model):
+def bench_beebit(bee, model, prefetch=True):
     drop_cache(model)
     peak = {}
+    env = os.environ.copy()
+    if not prefetch:
+        env["BEEBIT_MOE_PREFETCH"] = "0"
     out, secs, status = run([str(bee), "bench", "-m", str(model), "-p", "512", "-n", "128", "-t",
-                             str(THREADS), "-r", "1", "--gpu-layers", "0"], peak=peak, engine=True)
-    row = {"engine": "BeeBit (auto)", "status": status, "wall_s": secs, "rss_mb": round(peak["mb"])}
+                             str(THREADS), "-r", "1", "--gpu-layers", "0"], env=env, peak=peak, engine=True)
+    name = "BeeBit (auto)" if prefetch else "BeeBit (auto, no read-ahead)"
+    row = {"engine": name, "status": status, "wall_s": secs, "rss_mb": round(peak["mb"])}
+    row["cache"] = next((l.strip() for l in out.splitlines() if "MoE expert cache" in l), "")
     for line in out.splitlines():
         m = re.search(r"\|\s*(pp\d+|tg\d+)\s*\|\s*([0-9.]+)", line)
         if m:
@@ -270,6 +275,7 @@ def ppl_pair(bee, bins, lenv, model, wiki):
                              "-t", str(THREADS), "--gpu-layers", "0"], engine=True)
     m = re.search(r"PPL\s*=\s*([0-9.]+)\s*\+/-\s*([0-9.]+)", out)
     R["ppl"]["BeeBit"] = {"ppl": m.group(1) if m else None, "secs": secs, "status": status}
+    R["ppl_cache"] = next((l.strip() for l in out.splitlines() if "MoE expert cache" in l), "")
     log(f"ppl {R['ppl']}")
 
 
@@ -290,8 +296,13 @@ def write_report():
     L += ["", "WikiText-2 PPL, 3 x 512:", "", "| Engine | PPL | Time | Status |", "| --- | ---: | ---: | --- |"]
     for k, v in R["ppl"].items():
         L.append(f"| {k} | {v['ppl']} | {v['secs']} s | {v['status']} |")
-    load = next((r.get("loaded") for r in R["runs"] if r.get("loaded")), "")
-    L += ["", f"BeeBit load line: `{load}`", "",
+    L += ["", "BeeBit expert cache:", ""]
+    for r in R["runs"]:
+        if r.get("cache"):
+            L.append(f"- {r['engine']} bench: {r['cache']}")
+    if R.get("ppl_cache"):
+        L.append(f"- PPL run: {R['ppl_cache']}")
+    L += ["",
           "llama.cpp RSS counts the model pages it has mapped in; BeeBit RSS is its own memory."]
     (OUTDIR / "beebit_moe_pressure.md").write_text("\n".join(L) + "\n")
     print("\n".join(L))
@@ -304,6 +315,7 @@ def main():
     try:
         bench_llama(bins, lenv, model)
         bench_beebit(bee, model)
+        bench_beebit(bee, model, prefetch=False)
         bench_beebit(bee, model)
         bench_llama(bins, lenv, model)
         ppl_pair(bee, bins, lenv, model, wiki)

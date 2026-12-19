@@ -1,8 +1,9 @@
 //! End-to-end tests of the real `beebit` binary: CLI, HTTP server (OpenAI + Ollama APIs),
 //! MCP over stdio and the C API. Pure Rust, standard library only.
 //!
-//! Tests that need no model always run. Tests that load a model run only when
-//! `BEEBIT_TEST_MODEL` points to a small chat GGUF (Qwen3-0.6B recommended):
+//! Tests that need no model always run. Tests that load a model use `BEEBIT_TEST_MODEL`, or
+//! `Qwen3-0.6B-Q4_0.gguf` from `BEEBIT_MODELS_DIR`, `D:\models` or `models`. Without a model
+//! they print "SKIPPED"; with `BEEBIT_REQUIRE_MODELS=1` (release checks) they fail instead.
 //!
 //! ```powershell
 //! $env:BEEBIT_TEST_MODEL = "D:\models\Qwen3-0.6B-Q4_0.gguf"
@@ -18,13 +19,25 @@ use std::time::{Duration, Instant};
 const BIN: &str = env!("CARGO_BIN_EXE_beebit");
 
 fn test_model() -> Option<String> {
-    match std::env::var("BEEBIT_TEST_MODEL") {
-        Ok(p) if std::path::Path::new(&p).exists() => Some(p),
-        _ => {
-            eprintln!("skipped: set BEEBIT_TEST_MODEL=<path to a small chat .gguf> to run");
-            None
+    if let Ok(p) = std::env::var("BEEBIT_TEST_MODEL") {
+        if std::path::Path::new(&p).exists() {
+            return Some(p);
         }
     }
+    let mut dirs: Vec<String> = std::env::var("BEEBIT_MODELS_DIR").into_iter().collect();
+    dirs.extend([r"D:\models".to_string(), "models".to_string()]);
+    for d in dirs {
+        let p = std::path::Path::new(&d).join("Qwen3-0.6B-Q4_0.gguf");
+        if p.exists() {
+            return Some(p.to_string_lossy().into_owned());
+        }
+    }
+    assert!(
+        !std::env::var("BEEBIT_REQUIRE_MODELS").is_ok_and(|v| v == "1"),
+        "BEEBIT_REQUIRE_MODELS=1 but no test model: set BEEBIT_TEST_MODEL or BEEBIT_MODELS_DIR"
+    );
+    eprintln!("SKIPPED: no test model (set BEEBIT_TEST_MODEL=<small chat .gguf>)");
+    None
 }
 
 fn run_cli(args: &[&str]) -> (i32, String) {

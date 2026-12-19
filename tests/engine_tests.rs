@@ -297,7 +297,11 @@ fn find_test_model(name: &str) -> Option<std::path::PathBuf> {
             return Some(p);
         }
     }
-    eprintln!("skipped: model not found ({name})");
+    assert!(
+        !std::env::var("BEEBIT_REQUIRE_MODELS").is_ok_and(|v| v == "1"),
+        "BEEBIT_REQUIRE_MODELS=1 but {name} was not found (set BEEBIT_MODELS_DIR)"
+    );
+    eprintln!("SKIPPED: model not found ({name})");
     None
 }
 

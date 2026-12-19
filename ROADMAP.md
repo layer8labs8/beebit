@@ -1,7 +1,8 @@
 # BeeBit Roadmap
 
-State: **v0.9.1**, verified on Windows x86-64 (i7-8565U, 8T) and Cloud Linux x86-64 (Xeon, 2C/4T,
-[bench_results/kaggle_v0.9.1_linux_cpu.md](bench_results/kaggle_v0.9.1_linux_cpu.md)).
+State: **v0.9.2**, verified on Windows x86-64 (i7-8565U, 8T) and Cloud Linux x86-64 (Xeon, 2C/4T,
+[bench_results/kaggle_v0.9.1_linux_cpu.md](bench_results/kaggle_v0.9.1_linux_cpu.md); v0.9.2 regression check:
+[bench_results/kaggle_v0.9.2_check.md](bench_results/kaggle_v0.9.2_check.md)).
 
 | model (turbo-dense / dense) | pp512 vs llama.cpp | tg128 vs llama.cpp | PPL vs llama.cpp |
 | --- | ---: | ---: | ---: |
@@ -174,10 +175,20 @@ Speed and quality claims are always checked with `scripts/compare.ps1`.
 
 ---
 
+## v0.9.2 — Context Control, q8 KV Cache, Embeddings, Tools & Clean-PC First Run [DONE]
+
+- **Context length:** `-c` on every command, web UI `ctx` picker with RAM per size, Ollama `num_ctx`; capped at the trained length and 60% of free RAM.
+- **q8 KV cache (`--kv-type q8`):** 44% less KV RAM; WikiText-2 PPL +0.07%…+2.6% vs f16 (`20×512` and `4×2048`, 4 models), decode speed equal or faster.
+- **Embeddings API, tool calling, JSON mode** for the OpenAI and Ollama APIs.
+- **Clean-PC first run:** starter-model offer, `~/.beebit/models`, broken/partial GGUF detection, busy-port check before load, plain network-error messages.
+- **Verified on Kaggle:** f16 PPL bit-identical to v0.9.1, same-machine speed A/B within noise, `tests/e2e.rs` 6/6 per model ([kaggle_v0.9.2_speed_ab.md](bench_results/kaggle_v0.9.2_speed_ab.md)).
+
+---
+
 ## v1.0 — complete product
 
-- **T20.** `/api/embeddings` and `/v1/embeddings` (needed for RAG).
-- **T21.** Q8 KV cache (halves KV RAM for long contexts), PPL-checked.
+- ~~**T20.** `/api/embeddings` and `/v1/embeddings` (needed for RAG).~~ Done in v0.9.2.
+- ~~**T21.** Q8 KV cache (halves KV RAM for long contexts), PPL-checked.~~ Done in v0.9.2.
 - **T22.** More families: Gemma, Phi, Mistral (chat template + tokenizer + PPL check each).
 - **T23.** macOS binaries (after T17).
 - **T24.** Launch: r/LocalLLaMA + Hacker News post with the honest benchmark table and the

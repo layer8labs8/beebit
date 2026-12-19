@@ -4,7 +4,7 @@
 
 # BeeBit
 
-**A ~1.7 MB single-file, zero-dependency GGUF LLM inference engine in pure Rust.**
+**A ~1.8 MB single-file, zero-dependency GGUF LLM inference engine in pure Rust.**
 
 Run local LLMs (0.5B–8B & BitNet 1.58-bit) with a built-in **Desktop App**, **Terminal UI**, **OpenAI/Ollama HTTP API**, **MCP Server**, and **C Shared Library** — with **0 external crates** and no runtime installation.
 
@@ -14,7 +14,7 @@ Run local LLMs (0.5B–8B & BitNet 1.58-bit) with a built-in **Desktop App**, **
 [![Downloads](https://img.shields.io/github/downloads/layer8labs8/beebit/total?style=flat&color=2c2c33&label=downloads)](https://github.com/layer8labs8/beebit/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Commercial-2c2c33?style=flat)](LICENSE)
 [![Dependencies: 0](https://img.shields.io/badge/crates-0%20dependencies-1f1f23?style=flat)](#architecture--simd-backends)
-[![Binary Size](https://img.shields.io/badge/binary-~1.7%20MB-1f1f23?style=flat)](#quick-start)
+[![Binary Size](https://img.shields.io/badge/binary-~1.8%20MB-1f1f23?style=flat)](#quick-start)
 
 [Quick Start](#quick-start) · [Benchmarks](#benchmarks) · [Desktop App & TUI](#desktop-app-tui--thermal-control) · [HTTP API & MCP](#http-server-security--mcp) · [C API](#c-api-shared-library) · [Limitations](#limitations) · [Report a bug](#feedback--bug-reports)
 
@@ -32,11 +32,19 @@ Run local LLMs (0.5B–8B & BitNet 1.58-bit) with a built-in **Desktop App**, **
 
 | | BeeBit (`v0.9.2`) | Typical Local LLM Stack |
 | --- | --- | --- |
-| **Executable size** | **~1.7 MB** single binary (Windows `.exe`, static Linux `musl`, macOS ARM64) | 100 MB – 2+ GB runtime & libraries |
+| **Executable size** | **~1.8 MB** single binary (Windows `.exe`, static Linux `musl`, macOS ARM64) | 100 MB – 2+ GB runtime & libraries |
 | **External dependencies** | **0 crates** (pure Rust `std` + runtime-dispatched SIMD) | CMake, C++ toolchain, Go/Python/Electron |
 | **Built-in interfaces** | **Desktop App** (`beebit app` or double-click `.exe`), **TUI** (`beebit tui`), **CLI**, **OpenAI/Ollama API**, **MCP**, **C DLL** | Separate daemon + separate Web UI + separate MCP bridge |
 | **Native quantization** | `Q4_0`, `Q4_1`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, **BitNet `I2_S` (1.58-bit)** | BitNet typically requires a separate `bitnet.cpp` fork |
 | **x86-64 CPU throughput** | On a 4-vCPU Xeon (Kaggle): **+35%…+59%** prefill & **+8%…+32%** decode vs `llama.cpp` (`0.6B–8B`), **+1%…+23%** vs `Ollama` (`0.6B–4B`), **+67%** decode vs `bitnet.cpp`. Results vary by CPU: on a 4C/8T laptop (i7-8565U) decode is ahead but `Q4_K_M` prefill trails `llama.cpp` by 13–25% | Reference baselines (see [Benchmarks](#benchmarks); macOS is CPU-only NEON, no Metal yet) |
+
+### What's new in v0.9.2
+
+- **Context length you can change:** `-c 8192` on any command, a `ctx` picker in the Desktop App (shows the RAM each size needs), or Ollama `num_ctx` per request. Capped at the model's trained length and at free RAM, with a clear message.
+- **`--kv-type q8`:** 8-bit context memory, **44% less KV RAM**, same speed (faster at long context). Off by default.
+- **Embeddings API** (`/v1/embeddings`, `/api/embed`), **tool calling** and **JSON mode** for the OpenAI and Ollama APIs.
+- **First run on a clean PC:** starter-model offer, one models folder (`~/.beebit/models`), clear messages for a missing, broken or half-downloaded model, a busy port, or no internet.
+- **Same quality, same speed:** f16 perplexity is bit-identical to v0.9.1 on 4 models, speed equal on the same machine ([check](#4-v092-regression-check-same-quality-same-speed)). Full list in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -66,7 +74,7 @@ gh attestation verify beebit-windows-x64.zip --repo layer8labs8/beebit
 git clone https://github.com/layer8labs8/beebit.git
 cd beebit
 cargo build --release
-# Output: target/release/beebit.exe (~1.7 MB) or target/release/beebit (~1.6 MB)
+# Output: target/release/beebit.exe (~1.8 MB) or target/release/beebit (~1.7 MB)
 ```
 
 ### Run your first offline model in 30 seconds
@@ -86,6 +94,9 @@ beebit run qwen3-0.6b -p "The capital of France is" -n 32
 
 # 5. Or start the OpenAI + Ollama + MCP HTTP server (http://127.0.0.1:11434)
 beebit serve qwen3-0.6b --thermal balanced
+
+# 6. Longer context with less RAM (8192 tokens, 8-bit context memory)
+beebit app qwen3-0.6b -c 8192 --kv-type q8
 ```
 
 You can also browse any HuggingFace GGUF repo directly from CLI or inside `beebit app`:
@@ -138,6 +149,19 @@ Built from official `microsoft/BitNet` (Clang 18.1.3) on the same 4-vCPU runner 
 | `pp512` (tok/s) | **34.96** | 27.98 (-20.0%) | 28.12 (-19.6%) |
 | `tg128` (tok/s) | 12.90 | **21.57 (+67.2%)** | **15.69 (+21.6%)** |
 | WikiText-2 PPL (`20×512`) | *(unsupported upstream)* | **16.8362 ± 0.7034** | — |
+
+### 4. v0.9.2 regression check: same quality, same speed
+
+Every release is checked against the previous one on Kaggle (`Intel Xeon @ 2.20 GHz`, 4 vCPUs, `-t 4`): all Rust tests with SIMD and scalar, end-to-end tests per model, WikiText-2 PPL, and a same-machine speed A/B with versions interleaved (`v0.9.1 → … → v0.9.2 → … → v0.9.1`, 2 passes). Reports: [kaggle_v0.9.2_check.md](bench_results/kaggle_v0.9.2_check.md), [kaggle_v0.9.2_speed_ab.md](bench_results/kaggle_v0.9.2_speed_ab.md).
+
+| Model | PPL `20×512` v0.9.1 → v0.9.2 | Speed v0.9.2 vs v0.9.1 (`pp512` / `tg128`) | PPL q8 KV vs f16 (`20×512` / `4×2048`) | KV RAM @ 4096, f16 → q8 |
+| --- | ---: | ---: | ---: | ---: |
+| **Qwen3-0.6B-Q4_0** | `25.4947` → `25.4947` | +1.1% / +3.3% | +1.47% / +0.65% | 448 → **252 MiB** |
+| **Llama-3.2-1B-Q4_K_M** | `16.2172` → `16.2172` | +0.7% / −0.9% | +0.18% / +0.07% | 128 → **72 MiB** |
+| **DeepSeek-R1-Distill-1.5B** | `44.8417` → `44.8417` | −0.2% / −0.7% | +0.81% / +2.56% | 112 → **63 MiB** |
+| **BitNet-b1.58-2B-4T** | `16.8362` → `16.8362` | +0.2% / +1.3% | +0.17% / −0.03% | 300 → **169 MiB** |
+
+<sub><i>Speed differences are within run-to-run noise. q8 KV decode speed equals f16, and is faster deep into a long prompt (Qwen3-0.6B after ~1700 tokens: 13.3 → 16.7 tok/s). q8 costs most on Qwen-family models, whose keys have large outliers; f16 stays the default.</i></sub>
 
 <details>
 <summary><b>Expand full 8-model laptop CPU matrix (Intel Core i7-8565U), GPU & Scalar benchmarks</b></summary>

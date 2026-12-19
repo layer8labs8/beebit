@@ -5,6 +5,7 @@ pub mod gpu;
 pub mod gui;
 pub mod mcp;
 pub mod memory;
+pub mod moe;
 pub mod pull;
 pub mod qwen3;
 pub mod radix_kv;

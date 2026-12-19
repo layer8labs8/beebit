@@ -746,3 +746,204 @@ fn read_metadata_value<R: Read>(r: &mut R, vtype: u32, depth: usize) -> io::Resu
         )),
     }
 }
+
+/// Minimal GGUF v3 writer: metadata plus raw tensor payloads (already in their GGML layout).
+/// Used by tests and fixture tools to build small synthetic models without Python.
+pub struct GgufWriter {
+    alignment: usize,
+    kv: Vec<(String, MetadataValue)>,
+    tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)>,
+}
+
+impl Default for GgufWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GgufWriter {
+    pub fn new() -> Self {
+        Self {
+            alignment: 32,
+            kv: Vec::new(),
+            tensors: Vec::new(),
+        }
+    }
+
+    /// Adds (or replaces) a metadata key.
+    pub fn add_kv(&mut self, key: &str, value: MetadataValue) {
+        if let Some(slot) = self.kv.iter_mut().find(|(k, _)| k == key) {
+            slot.1 = value;
+        } else {
+            self.kv.push((key.to_string(), value));
+        }
+    }
+
+    /// Adds a tensor. `dims` are GGML order (`dims[0]` = columns); `data` must be the exact
+    /// payload for `ggml_type` (`ggml_type.byte_size(product of dims)` bytes).
+    pub fn add_tensor(
+        &mut self,
+        name: &str,
+        dims: &[u64],
+        ggml_type: GgmlType,
+        data: Vec<u8>,
+    ) -> io::Result<()> {
+        let n: u64 = dims.iter().product();
+        let expected = ggml_type.checked_byte_size(n as usize)?;
+        if data.len() != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("tensor {name}: {} bytes given, {expected} expected", data.len()),
+            ));
+        }
+        self.tensors.push((name.to_string(), dims.to_vec(), ggml_type, data));
+        Ok(())
+    }
+
+    pub fn add_tensor_f32(&mut self, name: &str, dims: &[u64], values: &[f32]) -> io::Result<()> {
+        let data = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.add_tensor(name, dims, GgmlType::F32, data)
+    }
+
+    pub fn add_tensor_f16(&mut self, name: &str, dims: &[u64], values: &[f32]) -> io::Result<()> {
+        let data = values.iter().flat_map(|&v| f32_to_f16(v).to_le_bytes()).collect();
+        self.add_tensor(name, dims, GgmlType::F16, data)
+    }
+
+    pub fn write_to<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
+        use std::io::Write;
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(self.kv.len() as u64).to_le_bytes());
+        for (key, value) in &self.kv {
+            write_string(&mut out, key);
+            write_metadata_value(&mut out, key, value)?;
+        }
+        let align = self.alignment as u64;
+        let mut offset = 0u64;
+        for (name, dims, ty, data) in &self.tensors {
+            write_string(&mut out, name);
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&(*ty as u32).to_le_bytes());
+            out.extend_from_slice(&offset.to_le_bytes());
+            offset = (offset + data.len() as u64 + align - 1) / align * align;
+        }
+        while out.len() % self.alignment != 0 {
+            out.push(0);
+        }
+        for (_, _, _, data) in &self.tensors {
+            out.extend_from_slice(data);
+            while out.len() % self.alignment != 0 {
+                out.push(0);
+            }
+        }
+        let mut f = File::create(path)?;
+        f.write_all(&out)?;
+        f.flush()
+    }
+}
+
+fn write_string(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn write_metadata_value(out: &mut Vec<u8>, key: &str, v: &MetadataValue) -> io::Result<()> {
+    fn tag(out: &mut Vec<u8>, t: u32) {
+        out.extend_from_slice(&t.to_le_bytes());
+    }
+    match v {
+        MetadataValue::U8(x) => {
+            tag(out, 0);
+            out.push(*x);
+        }
+        MetadataValue::I8(x) => {
+            tag(out, 1);
+            out.push(*x as u8);
+        }
+        MetadataValue::U16(x) => {
+            tag(out, 2);
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        MetadataValue::I16(x) => {
+            tag(out, 3);
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        MetadataValue::U32(x) => {
+            tag(out, 4);
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        MetadataValue::I32(x) => {
+            tag(out, 5);
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        MetadataValue::F32(x) => {
+            tag(out, 6);
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        MetadataValue::Bool(x) => {
+            tag(out, 7);
+            out.push(u8::from(*x));
+        }
+        MetadataValue::String(s) => {
+            tag(out, 8);
+            write_string(out, s);
+        }
+        MetadataValue::U64(x) => {
+            tag(out, 10);
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        MetadataValue::I64(x) => {
+            tag(out, 11);
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        MetadataValue::F64(x) => {
+            tag(out, 12);
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        MetadataValue::ArrayString(a) => {
+            tag(out, 9);
+            out.extend_from_slice(&8u32.to_le_bytes());
+            out.extend_from_slice(&(a.len() as u64).to_le_bytes());
+            for s in a {
+                write_string(out, s);
+            }
+        }
+        MetadataValue::ArrayF32(a) => {
+            tag(out, 9);
+            out.extend_from_slice(&6u32.to_le_bytes());
+            out.extend_from_slice(&(a.len() as u64).to_le_bytes());
+            for x in a {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        MetadataValue::ArrayI32(a) => {
+            tag(out, 9);
+            out.extend_from_slice(&5u32.to_le_bytes());
+            out.extend_from_slice(&(a.len() as u64).to_le_bytes());
+            for x in a {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        MetadataValue::ArrayU32(a) => {
+            tag(out, 9);
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&(a.len() as u64).to_le_bytes());
+            for x in a {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        MetadataValue::ArrayOther(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("metadata key {key}: array contents were not kept by the reader"),
+            ));
+        }
+    }
+    Ok(())
+}

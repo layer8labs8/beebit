@@ -231,7 +231,7 @@ impl BpeTokenizer {
                 return ChatTemplateFamily::Phi3;
             }
             if tpl.contains("<|im_start|>") {
-                if arch == "qwen3" || tpl.contains("<think>") {
+                if arch.starts_with("qwen3") || tpl.contains("<think>") {
                     return ChatTemplateFamily::Qwen3;
                 }
                 return ChatTemplateFamily::ChatMl;
@@ -243,7 +243,7 @@ impl BpeTokenizer {
         // Fallback by vocabulary & architecture when `tokenizer.chat_template` is absent
         if self.token_to_id.contains_key("<｜User｜>") {
             ChatTemplateFamily::DeepSeekR1
-        } else if arch == "qwen3" {
+        } else if arch.starts_with("qwen3") {
             ChatTemplateFamily::Qwen3
         } else if arch.starts_with("qwen") || self.token_to_id.contains_key("<|im_start|>") {
             ChatTemplateFamily::ChatMl

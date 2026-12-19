@@ -1,0 +1,558 @@
+//! Mixture-of-experts tests on small synthetic `qwen3moe` models written in Rust.
+//!
+//! * The engine is checked against a plain f32 reference forward pass (same weights).
+//! * Batched prefill must agree with token-by-token decode.
+//! * Output must not depend on the thread count.
+//!
+//! `write_moe_fixtures` (ignored) writes larger fixtures with a real tokenizer for comparing
+//! against llama.cpp (`llama-perplexity`, `llama-completion`):
+//! `BEEBIT_TOKENIZER_GGUF=<Qwen3 GGUF> BEEBIT_MOE_FIXTURE_DIR=<dir> cargo test --release --test moe_tests -- --ignored`
+
+use beebit::gguf::{f16_to_f32, f32_to_f16, GgmlType, GgufFile, GgufWriter, MetadataValue};
+use beebit::qwen3::{EngineMode, Qwen3Engine};
+use beebit::simd::quantize_row_q8_0;
+use beebit::threadpool::SubCorePool;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, PartialEq)]
+enum ExpertType {
+    F16,
+    Q8_0,
+    Q4_0,
+}
+
+#[derive(Clone)]
+struct Synth {
+    d: usize,
+    n_head: usize,
+    n_kv: usize,
+    hd: usize,
+    n_layer: usize,
+    n_expert: usize,
+    k: usize,
+    n_ff: usize,
+    vocab: usize,
+    /// Written as `qwen3moe.expert_weights_norm` when set (BeeBit reads it; llama.cpp does not).
+    norm_meta: Option<bool>,
+    experts: ExpertType,
+    /// Router logit spread; small values make the top-k weights sum far below 1.
+    router_std: f32,
+    /// Embedding spread (tied output head): larger values give sharper next-token logits.
+    emb_std: f32,
+    seed: u64,
+}
+
+impl Synth {
+    fn small() -> Self {
+        Self {
+            d: 256,
+            n_head: 4,
+            n_kv: 2,
+            hd: 64,
+            n_layer: 2,
+            n_expert: 8,
+            k: 2,
+            n_ff: 256,
+            vocab: 512,
+            norm_meta: None,
+            experts: ExpertType::F16,
+            router_std: 1.5,
+            emb_std: 0.15,
+            seed: 7,
+        }
+    }
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next_f32(&mut self) -> f32 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        let u = (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / (1u32 << 24) as f32;
+        u * 2.0 - 1.0
+    }
+    /// Uniform values with standard deviation `std`, rounded through f16 so the reference uses
+    /// exactly what the file stores.
+    fn vec(&mut self, n: usize, std: f32) -> Vec<f32> {
+        let a = std * 3f32.sqrt();
+        (0..n).map(|_| f16_to_f32(f32_to_f16(self.next_f32() * a))).collect()
+    }
+}
+
+struct Layer {
+    attn_norm: Vec<f32>,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    wq: Vec<f32>,
+    wk: Vec<f32>,
+    wv: Vec<f32>,
+    wo: Vec<f32>,
+    ffn_norm: Vec<f32>,
+    router: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    down: Vec<f32>,
+}
+
+struct Weights {
+    emb: Vec<f32>,
+    out_norm: Vec<f32>,
+    layers: Vec<Layer>,
+}
+
+fn make_weights(c: &Synth) -> Weights {
+    let mut r = Rng(c.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let (d, qd, kvd) = (c.d, c.n_head * c.hd, c.n_kv * c.hd);
+    let norm = |r: &mut Rng, n: usize| -> Vec<f32> { r.vec(n, 0.1).iter().map(|v| 1.0 + v).collect() };
+    let emb = r.vec(c.vocab * d, c.emb_std);
+    let out_norm = norm(&mut r, d);
+    let layers = (0..c.n_layer)
+        .map(|_| Layer {
+            attn_norm: norm(&mut r, d),
+            q_norm: norm(&mut r, c.hd),
+            k_norm: norm(&mut r, c.hd),
+            wq: r.vec(qd * d, 1.0 / (d as f32).sqrt()),
+            wk: r.vec(kvd * d, 1.0 / (d as f32).sqrt()),
+            wv: r.vec(kvd * d, 1.0 / (d as f32).sqrt()),
+            wo: r.vec(d * qd, 1.0 / (qd as f32).sqrt()),
+            ffn_norm: norm(&mut r, d),
+            router: r.vec(c.n_expert * d, c.router_std / (d as f32).sqrt()),
+            gate: r.vec(c.n_expert * c.n_ff * d, 1.0 / (d as f32).sqrt()),
+            up: r.vec(c.n_expert * c.n_ff * d, 1.0 / (d as f32).sqrt()),
+            down: r.vec(c.n_expert * d * c.n_ff, 3.0 / (c.n_ff as f32).sqrt()),
+        })
+        .collect();
+    Weights { emb, out_norm, layers }
+}
+
+/// llama.cpp reference `Q4_0` quantization (and the values it decodes to).
+fn quantize_q4_0(x: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    let mut bytes = Vec::with_capacity(x.len() / 32 * 18);
+    let mut deq = Vec::with_capacity(x.len());
+    for blk in x.chunks_exact(32) {
+        let mut amax = 0.0f32;
+        let mut max = 0.0f32;
+        for &v in blk {
+            if v.abs() > amax {
+                amax = v.abs();
+                max = v;
+            }
+        }
+        let d = max / -8.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let dh = f32_to_f16(d);
+        bytes.extend_from_slice(&dh.to_le_bytes());
+        let mut q = [0u8; 32];
+        for (j, &v) in blk.iter().enumerate() {
+            q[j] = ((v * id + 8.5) as i32).clamp(0, 15) as u8;
+        }
+        for j in 0..16 {
+            bytes.push(q[j] | (q[j + 16] << 4));
+        }
+        let df = f16_to_f32(dh);
+        deq.extend(q.iter().map(|&v| (v as f32 - 8.0) * df));
+    }
+    (bytes, deq)
+}
+
+fn quantize_q8_0(x: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    let mut bytes = vec![0u8; x.len() / 32 * 34];
+    quantize_row_q8_0(x, &mut bytes);
+    let mut deq = vec![0.0f32; x.len()];
+    beebit::gguf::try_dequantize_row_slice(&bytes, GgmlType::Q8_0, &mut deq).unwrap();
+    (bytes, deq)
+}
+
+/// Writes the model; expert tensors in `c.experts` format (the reference weights are replaced by
+/// their dequantized values so both sides see the same numbers).
+fn write_model(c: &Synth, w: &mut Weights, path: &Path, tokenizer: Option<&GgufFile>) {
+    let (d, qd, kvd) = (c.d as u64, (c.n_head * c.hd) as u64, (c.n_kv * c.hd) as u64);
+    let mut g = GgufWriter::new();
+    let a = "qwen3moe";
+    let u32v = |v: usize| MetadataValue::U32(v as u32);
+    g.add_kv("general.architecture", MetadataValue::String(a.into()));
+    g.add_kv("general.name", MetadataValue::String("beebit-synthetic-moe".into()));
+    g.add_kv(&format!("{a}.block_count"), u32v(c.n_layer));
+    g.add_kv(&format!("{a}.context_length"), u32v(4096));
+    g.add_kv(&format!("{a}.embedding_length"), u32v(c.d));
+    g.add_kv(&format!("{a}.feed_forward_length"), u32v(c.n_ff * 2));
+    g.add_kv(&format!("{a}.attention.head_count"), u32v(c.n_head));
+    g.add_kv(&format!("{a}.attention.head_count_kv"), u32v(c.n_kv));
+    g.add_kv(&format!("{a}.attention.key_length"), u32v(c.hd));
+    g.add_kv(&format!("{a}.attention.value_length"), u32v(c.hd));
+    g.add_kv(&format!("{a}.rope.freq_base"), MetadataValue::F32(1_000_000.0));
+    g.add_kv(&format!("{a}.attention.layer_norm_rms_epsilon"), MetadataValue::F32(1e-6));
+    g.add_kv(&format!("{a}.expert_count"), u32v(c.n_expert));
+    g.add_kv(&format!("{a}.expert_used_count"), u32v(c.k));
+    g.add_kv(&format!("{a}.expert_feed_forward_length"), u32v(c.n_ff));
+    if let Some(n) = c.norm_meta {
+        g.add_kv(&format!("{a}.expert_weights_norm"), MetadataValue::Bool(n));
+    }
+    if let Some(t) = tokenizer {
+        let mut keys: Vec<&String> = t.metadata.keys().filter(|k| k.starts_with("tokenizer.")).collect();
+        keys.sort();
+        for k in keys {
+            g.add_kv(k, t.metadata[k].clone());
+        }
+    }
+
+    g.add_tensor_f16("token_embd.weight", &[d, c.vocab as u64], &w.emb).unwrap();
+    g.add_tensor_f32("output_norm.weight", &[d], &w.out_norm).unwrap();
+    let (ne, nff) = (c.n_expert as u64, c.n_ff as u64);
+    for (l, ly) in w.layers.iter_mut().enumerate() {
+        let n = |s: &str| format!("blk.{l}.{s}");
+        g.add_tensor_f32(&n("attn_norm.weight"), &[d], &ly.attn_norm).unwrap();
+        g.add_tensor_f32(&n("attn_q_norm.weight"), &[c.hd as u64], &ly.q_norm).unwrap();
+        g.add_tensor_f32(&n("attn_k_norm.weight"), &[c.hd as u64], &ly.k_norm).unwrap();
+        g.add_tensor_f16(&n("attn_q.weight"), &[d, qd], &ly.wq).unwrap();
+        g.add_tensor_f16(&n("attn_k.weight"), &[d, kvd], &ly.wk).unwrap();
+        g.add_tensor_f16(&n("attn_v.weight"), &[d, kvd], &ly.wv).unwrap();
+        g.add_tensor_f16(&n("attn_output.weight"), &[qd, d], &ly.wo).unwrap();
+        g.add_tensor_f32(&n("ffn_norm.weight"), &[d], &ly.ffn_norm).unwrap();
+        g.add_tensor_f32(&n("ffn_gate_inp.weight"), &[d, ne], &ly.router).unwrap();
+        for (name, dims, vals) in [
+            ("ffn_gate_exps.weight", [d, nff, ne], &mut ly.gate),
+            ("ffn_up_exps.weight", [d, nff, ne], &mut ly.up),
+            ("ffn_down_exps.weight", [nff, d, ne], &mut ly.down),
+        ] {
+            match c.experts {
+                ExpertType::F16 => g.add_tensor_f16(&n(name), &dims, vals).unwrap(),
+                ExpertType::Q8_0 => {
+                    let (bytes, deq) = quantize_q8_0(vals);
+                    *vals = deq;
+                    g.add_tensor(&n(name), &dims, GgmlType::Q8_0, bytes).unwrap();
+                }
+                ExpertType::Q4_0 => {
+                    let (bytes, deq) = quantize_q4_0(vals);
+                    *vals = deq;
+                    g.add_tensor(&n(name), &dims, GgmlType::Q4_0, bytes).unwrap();
+                }
+            }
+        }
+    }
+    g.write_to(path).unwrap();
+}
+
+fn matvec(w: &[f32], x: &[f32], rows: usize) -> Vec<f32> {
+    let cols = x.len();
+    (0..rows)
+        .map(|r| w[r * cols..(r + 1) * cols].iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
+}
+
+fn rms(x: &[f32], w: &[f32]) -> Vec<f32> {
+    let ss = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let inv = 1.0 / (ss + 1e-6).sqrt();
+    x.iter().zip(w).map(|(a, b)| a * inv * b).collect()
+}
+
+fn rope_neox(h: &mut [f32], pos: usize) {
+    let half = h.len() / 2;
+    for i in 0..half {
+        let inv = 1.0 / 1_000_000f32.powf((2 * i) as f32 / h.len() as f32);
+        let (s, c) = (pos as f32 * inv).sin_cos();
+        let (a, b) = (h[i], h[i + half]);
+        h[i] = a * c - b * s;
+        h[i + half] = a * s + b * c;
+    }
+}
+
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+/// Plain f32 forward pass; returns the logits after every token.
+fn reference_logits(c: &Synth, w: &Weights, tokens: &[u32], norm_topk: bool) -> Vec<Vec<f32>> {
+    reference_logits_margin(c, w, tokens, norm_topk).0
+}
+
+/// Also returns the smallest router-logit gap between the k-th and (k+1)-th expert seen
+/// (small gaps let activation rounding flip the choice, which no engine can match exactly).
+fn reference_logits_margin(c: &Synth, w: &Weights, tokens: &[u32], norm_topk: bool) -> (Vec<Vec<f32>>, f32) {
+    let mut margin = f32::INFINITY;
+    let (d, hd) = (c.d, c.hd);
+    let (qd, kvd) = (c.n_head * hd, c.n_kv * hd);
+    let mut kc: Vec<Vec<Vec<f32>>> = vec![Vec::new(); c.n_layer];
+    let mut vc: Vec<Vec<Vec<f32>>> = vec![Vec::new(); c.n_layer];
+    let mut all = Vec::new();
+    for (pos, &t) in tokens.iter().enumerate() {
+        let mut x = w.emb[t as usize * d..(t as usize + 1) * d].to_vec();
+        for (l, ly) in w.layers.iter().enumerate() {
+            let xn = rms(&x, &ly.attn_norm);
+            let mut q = matvec(&ly.wq, &xn, qd);
+            let mut k = matvec(&ly.wk, &xn, kvd);
+            let v = matvec(&ly.wv, &xn, kvd);
+            for h in 0..c.n_head {
+                let qh = rms(&q[h * hd..(h + 1) * hd], &ly.q_norm);
+                q[h * hd..(h + 1) * hd].copy_from_slice(&qh);
+                rope_neox(&mut q[h * hd..(h + 1) * hd], pos);
+            }
+            for h in 0..c.n_kv {
+                let kh = rms(&k[h * hd..(h + 1) * hd], &ly.k_norm);
+                k[h * hd..(h + 1) * hd].copy_from_slice(&kh);
+                rope_neox(&mut k[h * hd..(h + 1) * hd], pos);
+            }
+            kc[l].push(k);
+            vc[l].push(v);
+            let mut att = vec![0.0f32; qd];
+            for h in 0..c.n_head {
+                let kvh = h / (c.n_head / c.n_kv);
+                let qh = &q[h * hd..(h + 1) * hd];
+                let scores: Vec<f32> = (0..=pos)
+                    .map(|p| {
+                        let kk = &kc[l][p][kvh * hd..(kvh + 1) * hd];
+                        qh.iter().zip(kk).map(|(a, b)| a * b).sum::<f32>() / (hd as f32).sqrt()
+                    })
+                    .collect();
+                let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let ex: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+                let sum: f32 = ex.iter().sum();
+                for p in 0..=pos {
+                    let vv = &vc[l][p][kvh * hd..(kvh + 1) * hd];
+                    for j in 0..hd {
+                        att[h * hd + j] += ex[p] / sum * vv[j];
+                    }
+                }
+            }
+            let o = matvec(&ly.wo, &att, d);
+            x.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
+
+            let xn = rms(&x, &ly.ffn_norm);
+            let logits = matvec(&ly.router, &xn, c.n_expert);
+            let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let ex: Vec<f32> = logits.iter().map(|v| (v - mx).exp()).collect();
+            let sum: f32 = ex.iter().sum();
+            let probs: Vec<f32> = ex.iter().map(|v| v / sum).collect();
+            let mut order: Vec<usize> = (0..c.n_expert).collect();
+            order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap().then(a.cmp(&b)));
+            margin = margin.min(logits[order[c.k - 1]] - logits[order[c.k]]);
+            let sel = &order[..c.k];
+            let wsum: f32 = sel.iter().map(|&e| probs[e]).sum();
+            let mut out = vec![0.0f32; d];
+            for &e in sel {
+                let we = if norm_topk { probs[e] / wsum } else { probs[e] };
+                let gw = &ly.gate[e * c.n_ff * d..(e + 1) * c.n_ff * d];
+                let uw = &ly.up[e * c.n_ff * d..(e + 1) * c.n_ff * d];
+                let dw = &ly.down[e * d * c.n_ff..(e + 1) * d * c.n_ff];
+                let gg = matvec(gw, &xn, c.n_ff);
+                let uu = matvec(uw, &xn, c.n_ff);
+                let h: Vec<f32> = gg.iter().zip(&uu).map(|(a, b)| silu(*a) * b).collect();
+                let y = matvec(dw, &h, d);
+                out.iter_mut().zip(&y).for_each(|(a, b)| *a += we * b);
+            }
+            x.iter_mut().zip(&out).for_each(|(a, b)| *a += b);
+        }
+        let xn = rms(&x, &w.out_norm);
+        all.push(matvec(&w.emb, &xn, c.vocab));
+    }
+    (all, margin)
+}
+
+fn tmp_model_path(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("beebit_moe_{tag}_{}.gguf", std::process::id()))
+}
+
+fn test_tokens(n: usize, vocab: usize) -> Vec<u32> {
+    (0..n).map(|i| ((i * 2_654_435_761usize) >> 7) as u32 % vocab as u32).collect()
+}
+
+fn engine_decode_logits(path: &Path, tokens: &[u32], threads: usize) -> Vec<Vec<f32>> {
+    let gguf = GgufFile::open(path).unwrap();
+    let pool = SubCorePool::new(threads);
+    let eng = Qwen3Engine::load(&gguf, &pool, EngineMode::Exact, 256, None).unwrap();
+    assert_eq!(eng.moe_experts.map(|m| m.0), gguf.metadata.get("qwen3moe.expert_count").and_then(|v| v.as_usize()));
+    let mut kv = eng.new_kv_cache();
+    let mut sc = eng.new_scratch(&pool);
+    let mut out = Vec::new();
+    for (pos, &t) in tokens.iter().enumerate() {
+        let mut lg = Vec::new();
+        eng.forward_token_logits(t, pos, &mut kv, &mut sc, &pool, EngineMode::Exact, &mut lg);
+        out.push(lg);
+    }
+    out
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
+    for (x, y) in a.iter().zip(b) {
+        ab += *x as f64 * *y as f64;
+        aa += *x as f64 * *x as f64;
+        bb += *y as f64 * *y as f64;
+    }
+    ab / (aa.sqrt() * bb.sqrt() + 1e-30)
+}
+
+fn argmax(v: &[f32]) -> usize {
+    v.iter().enumerate().fold(0, |m, (i, x)| if *x > v[m] { i } else { m })
+}
+
+fn check_against_reference(c: &Synth, tag: &str) {
+    let tokens = test_tokens(24, c.vocab);
+    // Pick the first seed whose routing has no near-ties.
+    let mut c = c.clone();
+    let (mut w, want) = loop {
+        let mut w = make_weights(&c);
+        if c.experts != ExpertType::F16 {
+            write_model(&c, &mut w, &tmp_model_path(tag), None);
+        }
+        let (want, margin) = reference_logits_margin(&c, &w, &tokens, c.norm_meta.unwrap_or(true));
+        if margin > 0.01 * c.router_std {
+            break (w, want);
+        }
+        eprintln!("{tag}: seed {} has a routing near-tie ({margin:.4}), trying the next", c.seed);
+        c.seed += 1000;
+    };
+    let path = tmp_model_path(tag);
+    write_model(&c, &mut w, &path, None);
+    let got = engine_decode_logits(&path, &tokens, 4);
+    let _ = std::fs::remove_file(&path);
+    let mut worst = 1.0f64;
+    let mut top1 = 0usize;
+    for (i, (g, r)) in got.iter().zip(&want).enumerate() {
+        if std::env::var("MOE_DEBUG").is_ok() {
+            eprintln!("  pos {i}: cosine {:.6}", cosine(g, r));
+        }
+        worst = worst.min(cosine(g, r));
+        top1 += usize::from(argmax(g) == argmax(r));
+    }
+    eprintln!("{tag}: worst cosine {worst:.5}, top-1 agreement {top1}/{}", tokens.len());
+    assert!(worst > 0.997, "{tag}: logits differ from the f32 reference (cosine {worst})");
+    assert!(top1 * 10 >= tokens.len() * 9, "{tag}: top-1 agreement {top1}/{}", tokens.len());
+}
+
+#[test]
+fn moe_f16_matches_f32_reference() {
+    check_against_reference(&Synth::small(), "f16");
+}
+
+#[test]
+fn moe_q8_0_experts_match_f32_reference() {
+    let c = Synth { experts: ExpertType::Q8_0, seed: 11, ..Synth::small() };
+    check_against_reference(&c, "q8_0");
+}
+
+#[test]
+fn moe_q4_0_experts_match_f32_reference() {
+    let c = Synth { experts: ExpertType::Q4_0, seed: 13, ..Synth::small() };
+    check_against_reference(&c, "q4_0");
+}
+
+/// Flatter router: the chosen weights sum well below 1, so skipping or applying the
+/// renormalization changes the output a lot.
+fn flat_router() -> Synth {
+    Synth { n_expert: 8, k: 2, router_std: 1.0, seed: 17, ..Synth::small() }
+}
+
+#[test]
+fn moe_without_renormalization_matches_reference() {
+    let c = Synth { norm_meta: Some(false), ..flat_router() };
+    check_against_reference(&c, "nonorm");
+}
+
+#[test]
+fn moe_renormalization_changes_output() {
+    // Guards the test above: with and without renormalization the outputs must differ far
+    // more than the engine-vs-reference tolerance.
+    let c = flat_router();
+    let w = make_weights(&c);
+    let tokens = test_tokens(8, c.vocab);
+    let a = reference_logits(&c, &w, &tokens, true);
+    let b = reference_logits(&c, &w, &tokens, false);
+    let worst = a.iter().zip(&b).map(|(x, y)| cosine(x, y)).fold(1.0, f64::min);
+    eprintln!("with vs without renormalization: worst cosine {worst:.4}");
+    assert!(worst < 0.98, "renormalization barely matters here (cosine {worst})");
+}
+
+#[test]
+fn moe_output_does_not_depend_on_threads() {
+    let c = Synth { seed: 19, ..Synth::small() };
+    let mut w = make_weights(&c);
+    let path = tmp_model_path("threads");
+    write_model(&c, &mut w, &path, None);
+    let tokens = test_tokens(12, c.vocab);
+    let one = engine_decode_logits(&path, &tokens, 1);
+    let four = engine_decode_logits(&path, &tokens, 4);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(one, four, "logits changed with the thread count");
+}
+
+#[test]
+fn moe_batch_prefill_matches_decode() {
+    for (experts, tag) in [(ExpertType::F16, "batch_f16"), (ExpertType::Q4_0, "batch_q4_0")] {
+        let c = Synth { experts, seed: 23, n_expert: 16, k: 4, ..Synth::small() };
+        let mut w = make_weights(&c);
+        let path = tmp_model_path(tag);
+        write_model(&c, &mut w, &path, None);
+        let tokens = test_tokens(40, c.vocab);
+
+        let decode = engine_decode_logits(&path, &tokens, 4);
+
+        let gguf = GgufFile::open(&path).unwrap();
+        let pool = SubCorePool::new(4);
+        let eng = Qwen3Engine::load(&gguf, &pool, EngineMode::Exact, 256, None).unwrap();
+        // Batched path: NLLs for every position from one chunk.
+        let mut kv = eng.new_kv_cache();
+        let mut sc = eng.new_scratch(&pool);
+        let mut lg = Vec::new();
+        let mut nlls = Vec::new();
+        eng.eval_chunk_nlls(&tokens, None, 0, &mut kv, &mut sc, &pool, EngineMode::Exact, &mut lg, &mut nlls);
+        drop(gguf);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(nlls.len(), tokens.len() - 1);
+        let mut max_diff = 0.0f64;
+        for (i, nll) in nlls.iter().enumerate() {
+            let l = &decode[i];
+            let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let lse = mx + l.iter().map(|v| (*v as f64 - mx).exp()).sum::<f64>().ln();
+            let want = lse - l[tokens[i + 1] as usize] as f64;
+            max_diff = max_diff.max((want - nll).abs());
+        }
+        eprintln!("{tag}: max |NLL(batch) - NLL(decode)| = {max_diff:.5}");
+        assert!(max_diff < 0.02, "{tag}: batched NLL differs from decode by {max_diff}");
+    }
+}
+
+/// Writes llama.cpp comparison fixtures (needs a Qwen3 GGUF for the tokenizer).
+#[test]
+#[ignore]
+fn write_moe_fixtures() {
+    let tok_path = std::env::var("BEEBIT_TOKENIZER_GGUF").expect("set BEEBIT_TOKENIZER_GGUF");
+    let dir = PathBuf::from(std::env::var("BEEBIT_MOE_FIXTURE_DIR").expect("set BEEBIT_MOE_FIXTURE_DIR"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tok = GgufFile::open(&tok_path).unwrap();
+    let vocab = match tok.metadata.get("tokenizer.ggml.tokens") {
+        Some(MetadataValue::ArrayString(t)) => t.len(),
+        _ => panic!("no tokenizer.ggml.tokens in {tok_path}"),
+    };
+    let base = Synth {
+        d: 256,
+        n_head: 4,
+        n_kv: 2,
+        hd: 64,
+        n_layer: 4,
+        n_expert: 16,
+        k: 4,
+        n_ff: 256,
+        vocab,
+        norm_meta: None,
+        experts: ExpertType::F16,
+        router_std: 1.5,
+        emb_std: 0.6,
+        seed: 29,
+    };
+    for (name, c) in [
+        ("moe-synth-f16.gguf", base.clone()),
+        ("moe-synth-nonorm-f16.gguf", Synth { norm_meta: Some(false), ..base.clone() }),
+    ] {
+        let mut w = make_weights(&c);
+        write_model(&c, &mut w, &dir.join(name), Some(&tok));
+        eprintln!("wrote {}", dir.join(name).display());
+    }
+}
+
+#[test]
+fn moe_flat_router_matches_reference() {
+    check_against_reference(&flat_router(), "flatnorm");
+}

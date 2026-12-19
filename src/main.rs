@@ -900,12 +900,16 @@ fn cmd_run(args: &[String]) {
         ));
     }
     eprintln!(
-        "[BeeBit] Loaded {} ({} layers, d={}, hd={}, vocab={}) in {:.1} ms | threads={} | mode={} | {}{}",
+        "[BeeBit] Loaded {} ({} layers, d={}, hd={}, vocab={}{}) in {:.1} ms | threads={} | mode={} | {}{}",
         engine.cfg.arch,
         engine.cfg.num_layers,
         engine.cfg.hidden_size,
         engine.cfg.head_dim,
         engine.cfg.vocab_size,
+        match engine.moe_experts {
+            Some((n, k)) => format!(", MoE {n} experts, {k} active"),
+            None => String::new(),
+        },
         load_ms,
         opts.threads,
         opts.mode_str,

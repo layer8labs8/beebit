@@ -12,6 +12,7 @@ use crate::fast_head::{FastLmHead, LmHeadStrategy};
 use crate::gguf::{f16_to_f32, f32_to_f16, GgufFile};
 use crate::gpu::{GpuEngine, GpuLayersMode};
 use crate::memory::{ChunkDescriptor, MiniChunkRing};
+use crate::moe::{MoeFfn, MoeParams, MoeScratch};
 use crate::simd::{
     attn_multi8_f16, attn_multi8_q8, axpy_f16_to_f32, axpy_q8_to_f32, dot_f32_f16, dot_f32_q8,
     f32_slice_to_f16, gemv_raw_q4_bytes, quantize_kv_q8, KV_Q8_GROUP,
@@ -100,7 +101,9 @@ impl ModelConfig {
         };
 
         let hidden_size = get_usize("embedding_length")?;
-        let intermediate_size = get_usize("feed_forward_length")?;
+        // MoE GGUFs may only state the per-expert width.
+        let intermediate_size = get_usize("feed_forward_length")
+            .or_else(|_| get_usize("expert_feed_forward_length"))?;
         let num_layers = get_usize("block_count")?;
         let num_heads = get_usize("attention.head_count")?;
         if hidden_size == 0
@@ -307,6 +310,8 @@ struct InMemoryLayer {
     w_down: TiledMatrix,
     /// Exact `ReLU^2` zero-skipping tables for native BitNet `I2_S` FFN (`gate <= 0.0` skips `w_up` & `w_down`).
     relu2_exact_ffn: Option<(RowMatrixI2S, ColumnMajorI2S)>,
+    /// Mixture-of-experts FFN (replaces the dense FFN matrices, which are then empty).
+    moe: Option<MoeFfn>,
 }
 
 impl InMemoryLayer {
@@ -573,6 +578,17 @@ impl SyncSliceF32 {
     }
 }
 
+/// Raw `f32` pointer shared with pool tasks that write disjoint ranges.
+#[derive(Clone, Copy)]
+struct SyncPtrF32(*mut f32);
+unsafe impl Sync for SyncPtrF32 {}
+impl SyncPtrF32 {
+    #[inline(always)]
+    fn get(&self) -> *mut f32 {
+        self.0
+    }
+}
+
 struct SyncSliceQ8K(UnsafeCell<Vec<Q8KBlock>>);
 unsafe impl Sync for SyncSliceQ8K {}
 impl SyncSliceQ8K {
@@ -782,6 +798,7 @@ pub struct DecodeScratch {
     active_ffn_idx: Vec<usize>,
     active_ffn_val: Vec<f32>,
     batch: BatchScratch,
+    moe: MoeScratch,
 }
 
 impl DecodeScratch {
@@ -813,6 +830,7 @@ impl DecodeScratch {
             active_ffn_idx: Vec::with_capacity(cfg.intermediate_size),
             active_ffn_val: Vec::with_capacity(cfg.intermediate_size),
             batch: BatchScratch::empty(),
+            moe: MoeScratch::default(),
         }
     }
 }
@@ -832,6 +850,8 @@ pub struct Qwen3Engine {
     pub gpu_device_name: Option<String>,
     pub resident_layer_bytes: usize,
     pub streamed_layer_bytes_per_token: usize,
+    /// `(experts, active per token)` for mixture-of-experts models.
+    pub moe_experts: Option<(usize, usize)>,
 }
 
 /// Fixed column ranges per thread for BitNet's sparse `W_down` (deterministic, load-balanced).
@@ -944,6 +964,9 @@ impl Qwen3Engine {
         );
 
         let prefer_q4 = matches!(mode, EngineMode::TurboQ4);
+        // Mixture-of-experts models run on the CPU with all layers in RAM (no GPU or streaming yet).
+        let moe_params = MoeParams::from_gguf(gguf, &cfg.arch, num_layers)?;
+        let gpu_mode = if moe_params.is_some() { GpuLayersMode::CpuOnly } else { gpu_mode };
 
         // Initialize universal OpenCL GPU backend if requested & available
         let mut gpu_opt = match GpuEngine::try_init(&cfg, &rope, gpu_mode, gpu_device, pool) {
@@ -964,7 +987,9 @@ impl Qwen3Engine {
             + cfg.q_dim * cfg.hidden_size
             + 3 * cfg.hidden_size * cfg.intermediate_size;
         let est_layer_mb = (num_layers * params_per_layer * 9) / (16 * 1024 * 1024);
-        let use_streaming = gpu_opt.is_none() && ram_budget_mb.is_some_and(|mb| mb < est_layer_mb + 64);
+        let use_streaming = gpu_opt.is_none()
+            && moe_params.is_none()
+            && ram_budget_mb.is_some_and(|mb| mb < est_layer_mb + 64);
 
         if use_streaming {
             let head_ref = lm_head_q8.as_ref().unwrap_or(&token_embd_q8);
@@ -996,7 +1021,17 @@ impl Qwen3Engine {
                 let up_name = format!("blk.{l}.ffn_up.weight");
                 let down_name = format!("blk.{l}.ffn_down.weight");
 
-                let mut w_gate = load_tiled(gguf, &mut file, &gate_name, prefer_q4)?;
+                let moe = match moe_params {
+                    Some(ref p) if MoeFfn::layer_is_moe(gguf, l) => {
+                        Some(MoeFfn::load(gguf, &mut file, l, cfg.hidden_size, p, prefer_q4)?)
+                    }
+                    _ => None,
+                };
+                let mut w_gate = if moe.is_some() {
+                    TiledMatrix::empty()
+                } else {
+                    load_tiled(gguf, &mut file, &gate_name, prefer_q4)?
+                };
 
                 // Try GPU offload first: if it fits in VRAM, upload directly and keep 0 bytes in CPU RAM!
                 if !gpu_full && l < max_gpu_layers {
@@ -1048,7 +1083,9 @@ impl Qwen3Engine {
                         .get(&down_name)
                         .is_some_and(|t| t.ggml_type == crate::gguf::GgmlType::I2S);
 
-                let (mut w_up, w_down, relu2_exact_ffn) = if is_bitnet_i2s_ffn {
+                let (mut w_up, w_down, relu2_exact_ffn) = if moe.is_some() {
+                    (TiledMatrix::empty(), TiledMatrix::empty(), None)
+                } else if is_bitnet_i2s_ffn {
                     let up_info = gguf.tensors.get(&up_name).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::NotFound, format!("Missing {up_name}"))
                     })?;
@@ -1087,7 +1124,7 @@ impl Qwen3Engine {
                     None
                 };
 
-                let w_gate_up_interleaved = if w_gate.same_tile_kind(&w_up) {
+                let w_gate_up_interleaved = if moe.is_none() && w_gate.same_tile_kind(&w_up) {
                     let merged = TiledMatrix::interleave_strips_same(&w_gate, &w_up, 8);
                     w_gate = TiledMatrix::empty();
                     w_up = TiledMatrix::empty();
@@ -1110,6 +1147,9 @@ impl Qwen3Engine {
                 if let Some((ref up_r, ref dn_c)) = relu2_exact_ffn {
                     resident_layer_bytes += up_r.data.len() + dn_c.data.len();
                 }
+                if let Some(ref m) = moe {
+                    resident_layer_bytes += m.byte_len();
+                }
 
                 layers.push(InMemoryLayer {
                     norms,
@@ -1123,6 +1163,7 @@ impl Qwen3Engine {
                     w_gate_up_interleaved,
                     w_down,
                     relu2_exact_ffn,
+                    moe,
                 });
             }
 
@@ -1176,6 +1217,7 @@ impl Qwen3Engine {
                 gpu_device_name,
                 resident_layer_bytes,
                 streamed_layer_bytes_per_token: 0,
+                moe_experts: moe_params.as_ref().map(|p| (p.n_expert, p.n_used)),
             })
         }
     }
@@ -1297,6 +1339,7 @@ impl Qwen3Engine {
             gpu_device_name: None,
             resident_layer_bytes,
             streamed_layer_bytes_per_token,
+            moe_experts: None,
         })
     }
 
@@ -2206,8 +2249,20 @@ impl Qwen3Engine {
             &mut scratch.x_norm,
         );
 
-        // 6. BitNet exact `ReLU^2` Zero-Skipping FFN vs Standard Dense SwiGLU FFN
-        if let Some((ref up_rows, ref down_cols)) = layer.relu2_exact_ffn {
+        // 6. Mixture-of-experts vs BitNet exact `ReLU^2` Zero-Skipping vs Standard Dense SwiGLU FFN
+        if let Some(ref moe) = layer.moe {
+            let d = cfg.hidden_size;
+            scratch.moe.ensure_input(1, d);
+            scratch.moe.xn[..d].copy_from_slice(&scratch.x_norm);
+            let proj = scratch.proj_tmp.get();
+            unsafe {
+                moe.forward(1, &mut scratch.moe, (*proj).as_mut_ptr(), d, pool);
+                let out = &*proj;
+                for i in 0..d {
+                    scratch.x[i] += out[i];
+                }
+            }
+        } else if let Some((ref up_rows, ref down_cols)) = layer.relu2_exact_ffn {
             scratch.act_d_i8.quantize_from_f32(&scratch.x_norm);
             let act_d_i8 = &scratch.act_d_i8;
             let gate_groups = cfg.intermediate_size / 4;
@@ -2767,8 +2822,14 @@ impl Qwen3Engine {
         let d_tasks = (d_groups + d_step - 1) / d_step;
         let m_groups = m / 4;
 
+        if layers.iter().any(|l| l.moe.is_some()) {
+            scratch.moe.ensure_input(b, d);
+        }
+        let moe_xn = SyncPtrF32(scratch.moe.xn.as_mut_ptr());
+
         for (l_local, layer) in layers.iter().enumerate() {
             let l = self.gpu_layers + l_local;
+            let is_moe = layer.moe.is_some();
             let use_q8_0_qkv = !use_w158a8 && layer.use_q8_0_qkv();
             let use_q8_0_wo = !use_w158a8 && layer.use_q8_0_wo();
             let use_q8_0_gu = !use_w158a8 && layer.use_q8_0_gu();
@@ -3169,6 +3230,11 @@ impl Qwen3Engine {
                     for i in 0..d {
                         x_mut[i] += p_src[i];
                     }
+                    if is_moe {
+                        let dst = unsafe { std::slice::from_raw_parts_mut(moe_xn.get().add(bi * d), d) };
+                        rmsnorm(x_mut, &layer.norms.ffn_norm, cfg.rms_eps, dst);
+                        return;
+                    }
                     rmsnorm(x_mut, &layer.norms.ffn_norm, cfg.rms_eps, &mut x_norm[..d]);
                     if use_w158a8 {
                         unsafe {
@@ -3205,8 +3271,10 @@ impl Qwen3Engine {
                 }
             }
 
-            // 6. Batched FFN: BitNet exact `ReLU^2` Zero-Skipping vs Standard Dense SwiGLU
-            if let Some((ref up_rows, ref down_cols)) = layer.relu2_exact_ffn {
+            // 6. Batched FFN: mixture of experts, BitNet exact `ReLU^2` Zero-Skipping, or Dense SwiGLU
+            if let Some(ref moe) = layer.moe {
+                unsafe { moe.forward(b, &mut scratch.moe, proj_batch.as_mut_ptr(), d_stride, pool) };
+            } else if let Some((ref up_rows, ref down_cols)) = layer.relu2_exact_ffn {
                 let m_step = 16usize;
                 let m_tasks = (m_groups + m_step - 1) / m_step;
                 let acts_i8 = unsafe { &batch.acts_d_i8.as_slice()[..b] };

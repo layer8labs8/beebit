@@ -29,17 +29,8 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 const STRIP_GROUPS: usize = 8;
 /// Output row groups per down-projection task.
 const DOWN_GROUPS: usize = 16;
-/// Batches with at least this many (token, expert) slots count as a scan for the expert cache
-/// (and may read the next layer's experts ahead, see `ExpertStore::prefetch_after`).
+/// Batches with at least this many (token, expert) slots read the next layer's experts ahead.
 const PREFETCH_MIN_SLOTS: usize = 128;
-
-/// Most adjacent experts read with one call (`BEEBIT_MOE_READ_RUN`, default 8).
-fn read_run_len() -> usize {
-    static RUN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *RUN.get_or_init(|| {
-        std::env::var("BEEBIT_MOE_READ_RUN").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(1)
-    })
-}
 
 thread_local! {
     static OUT_TMP: RefCell<Vec<[f32; 4]>> = const { RefCell::new(Vec::new()) };
@@ -188,14 +179,10 @@ impl ExpertSlice {
         })
     }
 
-    /// Experts `e0 .. e0 + n` (adjacent in the file) with one read.
-    fn read_run(&self, file: &File, e0: usize, n: usize, prefer_q4: bool) -> io::Result<Vec<TiledMatrix>> {
-        let mut raw = vec![0u8; self.bytes * n];
-        read_exact_at(file, &mut raw, self.offset + (e0 * self.bytes) as u64)?;
-        Ok(raw
-            .chunks_exact(self.bytes)
-            .map(|r| TiledMatrix::from_gguf_raw(r, self.ggml_type, self.rows, self.cols, prefer_q4))
-            .collect())
+    fn read(&self, file: &File, e: usize, prefer_q4: bool) -> io::Result<TiledMatrix> {
+        let mut raw = vec![0u8; self.bytes];
+        read_exact_at(file, &mut raw, self.offset + (e * self.bytes) as u64)?;
+        Ok(TiledMatrix::from_gguf_raw(&raw, self.ggml_type, self.rows, self.cols, prefer_q4))
     }
 }
 
@@ -237,8 +224,8 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
 /// used first, which suits decode best. Counts are halved every `AGE_EVERY` fetches, which can
 /// demote a promoted expert that is no longer used.
 ///
-/// Optionally (`BEEBIT_MOE_PREFETCH=1`) the next streamed layer's experts are read ahead on a
-/// background thread into a one-layer staging area (outside the cache budget) during large batches.
+/// For large batches the next streamed layer's experts are read ahead on a background thread
+/// into a one-layer staging area (outside the cache budget) while the current layer computes.
 pub struct ExpertStore {
     file: File,
     budget: usize,
@@ -330,12 +317,6 @@ impl ExpertStore {
         Ok(t)
     }
 
-    fn load_run(&self, src: &StreamSource, e0: usize, n: usize) -> io::Result<Vec<ExpertTiles>> {
-        let t = src.load_run(&self.file, e0, n)?;
-        self.bytes_read.fetch_add((src.bytes() * n) as u64, Ordering::Relaxed);
-        Ok(t)
-    }
-
     /// Inserts `tiles` and evicts down to the budget, never touching entries used at `tick`.
     fn insert(g: &mut StoreInner, key: (u32, u32), tiles: Arc<ExpertTiles>, tick: u64, scan: bool, budget: usize) {
         g.used += tiles.byte_len();
@@ -423,36 +404,10 @@ impl ExpertStore {
         }
         if !mine.is_empty() {
             self.misses.fetch_add(mine.len() as u64, Ordering::Relaxed);
-            // Adjacent expert ids are read together (fewer, larger reads); `wanted` is ascending.
-            let max_run = read_run_len();
-            let mut runs: Vec<(usize, usize)> = Vec::new(); // (first index in `mine`, length)
-            for m in 0..mine.len() {
-                match runs.last_mut() {
-                    Some((start, len))
-                        if *len < max_run && wanted[mine[*start + *len - 1]] + 1 == wanted[mine[m]] =>
-                    {
-                        *len += 1
-                    }
-                    _ => runs.push((m, 1)),
-                }
-            }
             let loaded: Vec<Mutex<Option<io::Result<ExpertTiles>>>> = mine.iter().map(|_| Mutex::new(None)).collect();
-            pool.parallel_for(runs.len(), |_tid, r| {
-                let (start, len) = runs[r];
-                match self.load_run(src, wanted[mine[start]] as usize, len) {
-                    Ok(v) => {
-                        for (j, t) in v.into_iter().enumerate() {
-                            *loaded[start + j].lock().unwrap_or_else(|p| p.into_inner()) = Some(Ok(t));
-                        }
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        for j in 0..len {
-                            *loaded[start + j].lock().unwrap_or_else(|p| p.into_inner()) =
-                                Some(Err(io::Error::new(e.kind(), msg.clone())));
-                        }
-                    }
-                }
+            pool.parallel_for(mine.len(), |_tid, m| {
+                let r = self.load_one(src, wanted[mine[m]] as usize);
+                *loaded[m].lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
             });
             let mut g = self.lock();
             let mut err = None;
@@ -515,10 +470,8 @@ impl ExpertStore {
     }
 
     /// Starts reading the experts of the streamed layer after `layer` in the background.
-    /// Off unless `BEEBIT_MOE_PREFETCH=1`: on a ~300 MB/s disk (Kaggle) it read experts that were
-    /// never used and slowed prefill by 10-15% and decode by ~8%; untested on fast NVMe.
     fn prefetch_after(self: &Arc<Self>, layer: u32) {
-        if !std::env::var("BEEBIT_MOE_PREFETCH").is_ok_and(|v| v == "1") {
+        if std::env::var("BEEBIT_MOE_PREFETCH").is_ok_and(|v| v == "0") {
             return;
         }
         let next = {
@@ -608,19 +561,10 @@ impl StreamSource {
     }
 
     fn load(&self, file: &File, e: usize) -> io::Result<ExpertTiles> {
-        Ok(self.load_run(file, e, 1)?.pop().expect("one expert"))
-    }
-
-    /// Experts `e0 .. e0 + n`: three reads (gate, up, down) instead of three per expert.
-    fn load_run(&self, file: &File, e0: usize, n: usize) -> io::Result<Vec<ExpertTiles>> {
-        let g = self.gate.read_run(file, e0, n, self.prefer_q4)?;
-        let u = self.up.read_run(file, e0, n, self.prefer_q4)?;
-        let d = self.down.read_run(file, e0, n, self.prefer_q4)?;
-        Ok(g.into_iter()
-            .zip(u)
-            .zip(d)
-            .map(|((g, u), d)| ExpertTiles::pack(g, u, d, self.n_ff))
-            .collect())
+        let g = self.gate.read(file, e, self.prefer_q4)?;
+        let u = self.up.read(file, e, self.prefer_q4)?;
+        let d = self.down.read(file, e, self.prefer_q4)?;
+        Ok(ExpertTiles::pack(g, u, d, self.n_ff))
     }
 }
 

@@ -208,6 +208,13 @@ machine, never on the throttling laptop):
    server under hours of mixed requests (long/short chats, parallel, model reloads) with RSS
    sampled every minute, it must stay flat. Terminal chat history saved with `--resume`, and a
    short summary of dropped messages so long chats keep their start.
+   **Workspace sessions** (TUI and desktop app): a session is tied to a folder
+   (`beebit tui --dir <folder>`, "Open folder" in the app). Its chats are kept in a small per-session
+   store in that folder (`.beebit/sessions/*.jsonl`, plain files, no database crate) and can be
+   resumed. When the model writes code or a file ("write main.rs"), BeeBit offers to save each
+   fenced block under its file name inside that folder only, showing the path and asking before
+   it writes or overwrites anything. Tool calling (read/list/write files in the folder) for models
+   that handle it (Qwen3-1.7B and larger); the 0.6B model gets the save-block flow only.
 4. **Families:** Gemma 2/3, Phi-3/4, Mistral.
 5. **q8 KV for Qwen:** f16 K + q8 V (Qwen keys have outliers; q8 K costs up to +2.6% PPL).
 6. **Vulkan GPU backend** (loaded at runtime like `OpenCL.dll`, SPIR-V embedded; 0 crates).

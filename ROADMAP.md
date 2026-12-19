@@ -1,8 +1,9 @@
 # BeeBit Roadmap
 
-State: **v0.9.2**, verified on Windows x86-64 (i7-8565U, 8T) and Cloud Linux x86-64 (Xeon, 2C/4T,
+State: **v0.9.3**, verified on Windows x86-64 (i7-8565U, 8T) and Cloud Linux x86-64 (Xeon, 2C/4T,
 [bench_results/kaggle_v0.9.1_linux_cpu.md](bench_results/kaggle_v0.9.1_linux_cpu.md); v0.9.2 regression check:
-[bench_results/kaggle_v0.9.2_check.md](bench_results/kaggle_v0.9.2_check.md)).
+[bench_results/kaggle_v0.9.2_check.md](bench_results/kaggle_v0.9.2_check.md); v0.9.3 MoE:
+[bench_results/kaggle_moe_compare.md](bench_results/kaggle_moe_compare.md)).
 
 | model (turbo-dense / dense) | pp512 vs llama.cpp | tg128 vs llama.cpp | PPL vs llama.cpp |
 | --- | ---: | ---: | ---: |
@@ -185,6 +186,15 @@ Speed and quality claims are always checked with `scripts/compare.ps1`.
 
 ---
 
+## v0.9.3 — Mixture-of-Experts, Expert Streaming & Local Release Check [DONE]
+
+- **MoE:** Qwen3-MoE and Qwen2-MoE in the one engine (`src/moe.rs`); Qwen3-30B-A3B ahead of ik_llama.cpp and llama.cpp on one 4-vCPU Xeon, same PPL ([kaggle_moe_compare.md](bench_results/kaggle_moe_compare.md)).
+- **Expert streaming** picked automatically when a MoE model does not fit RAM; 16 GB check 3.5-3.8x llama.cpp decode ([kaggle_moe_16gb.md](bench_results/kaggle_moe_16gb.md)).
+- **Engine file renamed** to `src/engine.rs` (old names kept as aliases); **TUI Tab completion**.
+- **Local release check** (`scripts/check_local.ps1`): all tests with models required plus a real-model output snapshot; dense outputs bit-identical to v0.9.2 on 10 models.
+
+---
+
 ## v1.0 — complete product
 
 - ~~**T20.** `/api/embeddings` and `/v1/embeddings` (needed for RAG).~~ Done in v0.9.2.
@@ -193,7 +203,7 @@ Speed and quality claims are always checked with `scripts/compare.ps1`.
 - **T23.** macOS binaries (after T17).
 - **T24.** Launch: Hacker News post with the honest benchmark table and the reproduce command.
 
-Order of work after v0.9.2 (every step PPL-checked against llama.cpp and A/B-timed on one Kaggle
+Order of work after v0.9.3 (every step PPL-checked against llama.cpp and A/B-timed on one Kaggle
 machine, never on the throttling laptop):
 
 1. **MoE:** `qwen3moe` and `qwen2moe` done (PPL within 0.3% of llama.cpp, prefill +75..88%,

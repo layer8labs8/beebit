@@ -30,13 +30,20 @@ Run local LLMs (0.5B–8B & BitNet 1.58-bit) with a built-in **Desktop App**, **
 
 ## Why BeeBit?
 
-| | BeeBit (`v0.9.2`) | Typical Local LLM Stack |
+| | BeeBit (`v0.9.3`) | Typical Local LLM Stack |
 | --- | --- | --- |
 | **Executable size** | **~1.8 MB** single binary (Windows `.exe`, static Linux `musl`, macOS ARM64) | 100 MB – 2+ GB runtime & libraries |
 | **External dependencies** | **0 crates** (pure Rust `std` + runtime-dispatched SIMD) | CMake, C++ toolchain, Go/Python/Electron |
 | **Built-in interfaces** | **Desktop App** (`beebit app` or double-click `.exe`), **TUI** (`beebit tui`), **CLI**, **OpenAI/Ollama API**, **MCP**, **C DLL** | Separate daemon + separate Web UI + separate MCP bridge |
 | **Native quantization** | `Q4_0`, `Q4_1`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, **BitNet `I2_S` (1.58-bit)** | BitNet typically requires a separate `bitnet.cpp` fork |
 | **x86-64 CPU throughput** | On a 4-vCPU Xeon (Kaggle): **+35%…+59%** prefill & **+8%…+32%** decode vs `llama.cpp` (`0.6B–8B`), **+1%…+23%** vs `Ollama` (`0.6B–4B`), **+67%** decode vs `bitnet.cpp`. Results vary by CPU: on a 4C/8T laptop (i7-8565U) decode is ahead but `Q4_K_M` prefill trails `llama.cpp` by 13–25% | Reference baselines (see [Benchmarks](#benchmarks); macOS is CPU-only NEON, no Metal yet) |
+
+### What's new in v0.9.3
+
+- **Mixture-of-experts models:** Qwen3-MoE (Qwen3-30B-A3B) and Qwen2-MoE (Qwen1.5-MoE-A2.7B). On one 4-vCPU Xeon with the model in RAM, Qwen3-30B-A3B runs at **22.5 / 7.76 tok/s** (prefill / decode) vs **18.1 / 7.32** for ik_llama.cpp and **11.4 / 6.78** for llama.cpp, same perplexity ([report](bench_results/kaggle_moe_compare.md), with the machine's measured RAM bandwidth).
+- **Models bigger than RAM:** when a MoE model does not fit, BeeBit streams experts from disk with a cache, chosen automatically. On a 16 GB PC Qwen3-30B-A3B decodes at **5.7-6.3 tok/s vs 1.6** for llama.cpp ([report](bench_results/kaggle_moe_16gb.md)).
+- **TUI Tab completion** for commands and model names (Windows and Linux).
+- **Same output on every dense model:** perplexity and greedy answers bit-identical to v0.9.2 on 10 local models (Qwen3, Qwen2.5, Llama-3.2, DeepSeek-R1-Distill, BitNet). Full list in [CHANGELOG.md](CHANGELOG.md).
 
 ### What's new in v0.9.2
 

@@ -12,7 +12,7 @@ use crate::fast_head::LmHeadStrategy;
 use crate::gguf::GgufFile;
 use crate::gpu::GpuLayersMode;
 use crate::memory::process_rss_bytes;
-use crate::pull::{default_models_dir, lookup_catalog, pull_model_with_opts};
+use crate::pull::{default_models_dir, lookup_catalog, pull_model_with_opts, MODEL_CATALOG};
 use crate::engine::{EngineMode, Engine};
 use crate::radix_kv::RadixKvCache;
 use crate::sampler::SamplingParams;
@@ -110,6 +110,316 @@ pub fn parse_tui_command(line: &str) -> Option<TuiCommand> {
             }
         }
         other => Some(TuiCommand::Unknown(other.to_string())),
+    }
+}
+
+/// Commands offered by Tab completion (a trailing space means the command takes an argument).
+const TUI_COMMANDS: &[&str] =
+    &["/model ", "/models", "/pull ", "/thermal ", "/temp ", "/max ", "/status", "/clear", "/help", "/quit"];
+
+/// Tab completion candidates for the typed text, sorted: commands, then model names after
+/// `/model `, catalog names after `/pull `, and profiles after `/thermal `.
+pub fn tui_completions(text: &str, models: &[String]) -> Vec<String> {
+    if !text.starts_with('/') {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = match text.split_once(' ') {
+        None => {
+            let t = text.to_ascii_lowercase();
+            TUI_COMMANDS.iter().filter(|c| c.starts_with(&t)).map(|c| c.to_string()).collect()
+        }
+        Some((cmd, arg)) => {
+            let pool: Vec<String> = match cmd.to_ascii_lowercase().as_str() {
+                "/model" | "/m" => models.to_vec(),
+                "/pull" => MODEL_CATALOG.iter().map(|e| e.name.to_string()).collect(),
+                "/thermal" | "/power" => ["performance", "balanced", "cool"].map(String::from).to_vec(),
+                _ => return Vec::new(),
+            };
+            let a = arg.trim_start().to_lowercase();
+            pool.into_iter()
+                .filter(|m| m.to_lowercase().starts_with(&a))
+                .map(|m| format!("{cmd} {m}"))
+                .collect()
+        }
+    };
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// One Tab press: the first press offers the first candidate; pressing Tab again on the text it
+/// produced moves to the next candidate. `None` when nothing matches.
+fn tab_step(typed: &str, cycle: &mut Option<(String, Vec<String>, usize)>, models: &dyn Fn() -> Vec<String>) -> Option<String> {
+    let next = match cycle {
+        Some((shown, cands, i)) if shown == typed => {
+            *i = (*i + 1) % cands.len();
+            Some(cands[*i].clone())
+        }
+        _ => {
+            let cands = tui_completions(typed, &models());
+            let first = cands.first().cloned();
+            *cycle = first.as_ref().map(|_| (String::new(), cands, 0));
+            first
+        }
+    };
+    if let (Some(t), Some(c)) = (&next, cycle.as_mut()) {
+        c.0 = t.clone();
+    }
+    next
+}
+
+/// Reads one input line. In a Windows console, Tab completes commands and model names the way
+/// cmd.exe does (the console keeps its own line editing, history and Unicode input). In a Linux
+/// terminal a small raw-mode editor gives Tab, Backspace, Ctrl+U, Ctrl+C / Ctrl+D. Pressing Tab
+/// again cycles through the matches. Piped input and other systems: a plain line read. `None` at end of input.
+fn read_input_line(models: &dyn Fn() -> Vec<String>) -> io::Result<Option<String>> {
+    #[cfg(windows)]
+    if let Some(r) = win_console_line::read(models) {
+        return r;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(r) = linux_console_line::read(models) {
+        return r;
+    }
+    let _ = models;
+    let mut line = String::new();
+    if io::stdin().lock().read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(line))
+}
+
+#[cfg(windows)]
+mod win_console_line {
+    use std::ffi::c_void;
+    use std::io::{self, Write};
+
+    #[repr(C)]
+    struct ReadControl {
+        n_length: u32,
+        n_initial_chars: u32,
+        ctrl_wakeup_mask: u32,
+        control_key_state: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Coord {
+        x: i16,
+        y: i16,
+    }
+    #[repr(C)]
+    struct ScreenInfo {
+        size: Coord,
+        cursor: Coord,
+        attributes: u16,
+        window: [i16; 4],
+        max_window: Coord,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n: u32) -> *mut c_void;
+        fn GetConsoleMode(h: *mut c_void, mode: *mut u32) -> i32;
+        fn ReadConsoleW(h: *mut c_void, buf: *mut c_void, n: u32, read: *mut u32, ctrl: *mut ReadControl) -> i32;
+        fn GetConsoleScreenBufferInfo(h: *mut c_void, info: *mut c_void) -> i32;
+        fn SetConsoleCursorPosition(h: *mut c_void, pos: Coord) -> i32;
+    }
+    const STD_INPUT: u32 = -10i32 as u32;
+    const STD_OUTPUT: u32 = -11i32 as u32;
+    const TAB: u16 = 9;
+
+    /// `None` when input is not an interactive console (piped input uses the plain reader).
+    pub fn read(models: &dyn Fn() -> Vec<String>) -> Option<io::Result<Option<String>>> {
+        // SAFETY: plain Win32 console calls on the process's own standard handles; every
+        // pointer refers to a live local buffer of the stated size.
+        unsafe {
+            let (hin, hout) = (GetStdHandle(STD_INPUT), GetStdHandle(STD_OUTPUT));
+            let mut mode = 0u32;
+            if GetConsoleMode(hin, &mut mode) == 0 {
+                return None;
+            }
+            let mut info: ScreenInfo = std::mem::zeroed();
+            let start = (GetConsoleScreenBufferInfo(hout, (&mut info as *mut ScreenInfo).cast()) != 0).then_some(info.cursor);
+            let mut text: Vec<u16> = Vec::new();
+            // (text shown after the last Tab, its candidates, index) for cycling.
+            let mut cycle: Option<(String, Vec<String>, usize)> = None;
+            let mut buf = vec![0u16; 32 * 1024];
+            loop {
+                buf[..text.len()].copy_from_slice(&text);
+                let mut ctrl = ReadControl {
+                    n_length: std::mem::size_of::<ReadControl>() as u32,
+                    n_initial_chars: text.len() as u32,
+                    ctrl_wakeup_mask: 1 << TAB,
+                    control_key_state: 0,
+                };
+                let mut n = 0u32;
+                if ReadConsoleW(hin, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n, &mut ctrl) == 0 {
+                    return Some(Err(io::Error::last_os_error()));
+                }
+                let got = &buf[..n as usize];
+                if got.is_empty() {
+                    return Some(Ok(None));
+                }
+                let Some(tab) = got.iter().position(|&c| c == TAB) else {
+                    return Some(Ok(Some(String::from_utf16_lossy(got))));
+                };
+                let typed = String::from_utf16_lossy(&got[..tab]);
+                let rest = String::from_utf16_lossy(&got[tab + 1..]);
+                let new_text = match super::tab_step(&typed, &mut cycle, models) {
+                    Some(t) => format!("{t}{rest}"),
+                    None => format!("{typed}{rest}"),
+                };
+                // Redraw the input line from where it started.
+                let mut out = io::stdout();
+                if let Some(pos) = start {
+                    SetConsoleCursorPosition(hout, pos);
+                    let _ = write!(out, "{}", " ".repeat(got.len() + 8));
+                    let _ = out.flush();
+                    SetConsoleCursorPosition(hout, pos);
+                }
+                let _ = write!(out, "{new_text}");
+                let _ = out.flush();
+                text = new_text.encode_utf16().collect();
+                text.truncate(buf.len() - 1);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_console_line {
+    use std::io::{self, Read, Write};
+
+    /// glibc / musl `struct termios` on Linux.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Termios {
+        iflag: u32,
+        oflag: u32,
+        cflag: u32,
+        lflag: u32,
+        line: u8,
+        cc: [u8; 32],
+        ispeed: u32,
+        ospeed: u32,
+    }
+    extern "C" {
+        fn tcgetattr(fd: i32, t: *mut Termios) -> i32;
+        fn tcsetattr(fd: i32, action: i32, t: *const Termios) -> i32;
+        fn isatty(fd: i32) -> i32;
+    }
+    const ISIG: u32 = 0o1;
+    const ICANON: u32 = 0o2;
+    const ECHO: u32 = 0o10;
+    const VTIME: usize = 5;
+    const VMIN: usize = 6;
+
+    /// Puts the terminal back as it was, also on an early return or error.
+    struct Restore(Termios);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: restores the attributes read from the same descriptor.
+            unsafe {
+                tcsetattr(0, 0, &self.0);
+            }
+        }
+    }
+
+    /// `None` when stdin is not a terminal (piped input uses the plain reader).
+    pub fn read(models: &dyn Fn() -> Vec<String>) -> Option<io::Result<Option<String>>> {
+        // SAFETY: termios calls on stdin with a correctly sized, initialised struct.
+        let restore = unsafe {
+            if isatty(0) == 0 {
+                return None;
+            }
+            let mut t: Termios = std::mem::zeroed();
+            if tcgetattr(0, &mut t) != 0 {
+                return None;
+            }
+            let mut raw = t;
+            // Ctrl+C arrives as a byte while we read, so the terminal is always restored.
+            raw.lflag &= !(ICANON | ECHO | ISIG);
+            raw.cc[VMIN] = 1;
+            raw.cc[VTIME] = 0;
+            if tcsetattr(0, 0, &raw) != 0 {
+                return None;
+            }
+            Restore(t)
+        };
+        let r = edit(models);
+        drop(restore);
+        Some(r)
+    }
+
+    fn erase(out: &mut impl Write, text: &str) -> io::Result<()> {
+        let n = text.chars().count();
+        if n > 0 {
+            write!(out, "\x1b[{n}D")?;
+        }
+        write!(out, "\x1b[K")
+    }
+
+    fn edit(models: &dyn Fn() -> Vec<String>) -> io::Result<Option<String>> {
+        let mut out = io::stdout();
+        let mut input = io::stdin().lock();
+        let mut text = String::new();
+        let mut utf8: Vec<u8> = Vec::new();
+        let mut cycle: Option<(String, Vec<String>, usize)> = None;
+        let mut b = [0u8; 1];
+        loop {
+            if input.read(&mut b)? == 0 {
+                return Ok(if text.is_empty() { None } else { Some(text) });
+            }
+            match b[0] {
+                b'\r' | b'\n' => {
+                    writeln!(out)?;
+                    return Ok(Some(text));
+                }
+                3 => {
+                    writeln!(out)?;
+                    return Ok(None); // Ctrl+C: leave like /quit
+                }
+                4 if text.is_empty() => return Ok(None), // Ctrl+D on an empty line
+                9 => {
+                    if let Some(t) = super::tab_step(&text, &mut cycle, models) {
+                        erase(&mut out, &text)?;
+                        write!(out, "{t}")?;
+                        text = t;
+                    }
+                }
+                0x7f | 8 => {
+                    if text.pop().is_some() {
+                        write!(out, "\x08 \x08")?;
+                    }
+                    cycle = None;
+                }
+                21 => {
+                    erase(&mut out, &text)?; // Ctrl+U
+                    text.clear();
+                    cycle = None;
+                }
+                0x1b => {
+                    // Arrow and function keys: skip the whole escape sequence.
+                    if input.read(&mut b)? == 1 && (b[0] == b'[' || b[0] == b'O') {
+                        while input.read(&mut b)? == 1 && !(0x40..=0x7e).contains(&b[0]) {}
+                    }
+                }
+                c if c < 0x20 => {}
+                c => {
+                    utf8.push(c);
+                    match std::str::from_utf8(&utf8) {
+                        Ok(s) => {
+                            text.push_str(s);
+                            write!(out, "{s}")?;
+                            utf8.clear();
+                            cycle = None;
+                        }
+                        Err(e) if e.error_len().is_some() => utf8.clear(),
+                        Err(_) => {} // wait for the rest of a multi-byte letter
+                    }
+                }
+            }
+            out.flush()?;
+        }
     }
 }
 
@@ -212,15 +522,12 @@ fn terminal_width() -> usize {
         }
         extern "system" {
             fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
-            fn GetConsoleScreenBufferInfo(
-                handle: *mut core::ffi::c_void,
-                info: *mut ConsoleScreenBufferInfo,
-            ) -> i32;
+            fn GetConsoleScreenBufferInfo(handle: *mut core::ffi::c_void, info: *mut core::ffi::c_void) -> i32;
         }
         unsafe {
             let h = GetStdHandle(STD_OUTPUT_HANDLE);
             let mut info: ConsoleScreenBufferInfo = std::mem::zeroed();
-            if GetConsoleScreenBufferInfo(h, &mut info) != 0 {
+            if GetConsoleScreenBufferInfo(h, (&mut info as *mut ConsoleScreenBufferInfo).cast()) != 0 {
                 let w = (info.window.right - info.window.left + 1).max(60) as usize;
                 return w.min(140);
             }
@@ -389,15 +696,13 @@ pub fn run_tui(cfg: TuiConfig) -> io::Result<()> {
         st.pool.num_threads()
     )?;
 
-    let stdin = io::stdin();
-    let mut line_buf = String::new();
     loop {
         draw_prompt_hint(&mut out, &st, &sampling)?;
-        line_buf.clear();
-        if stdin.lock().read_line(&mut line_buf)? == 0 {
+        let models = || st.list_available_models().into_iter().map(|m| m.0).collect::<Vec<String>>();
+        let Some(line_buf) = read_input_line(&models)? else {
             writeln!(out)?;
             break;
-        }
+        };
         let input = line_buf.trim().trim_start_matches('\u{feff}');
         if input.is_empty() {
             continue;
@@ -421,7 +726,8 @@ pub fn run_tui(cfg: TuiConfig) -> io::Result<()> {
                     writeln!(out, "  {FG_TEXT}/max <tokens>{RESET}               {FG_DIM}set max tokens per turn{RESET}")?;
                     writeln!(out, "  {FG_TEXT}/status{RESET}                     {FG_DIM}show real live engine & memory metrics{RESET}")?;
                     writeln!(out, "  {FG_TEXT}/clear{RESET}                      {FG_DIM}start a fresh chat session{RESET}")?;
-                    writeln!(out, "  {FG_TEXT}/quit{RESET}                       {FG_DIM}exit beebit tui{RESET}\n")?;
+                    writeln!(out, "  {FG_TEXT}/quit{RESET}                       {FG_DIM}exit beebit tui{RESET}")?;
+                    writeln!(out, "  {FG_DIM}Tab completes commands and model names (Tab again for the next match).{RESET}\n")?;
                 }
                 TuiCommand::Status => {
                     writeln!(out, "\n{FG_MUTED}Engine Status (live):{RESET}")?;

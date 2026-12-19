@@ -211,6 +211,12 @@ machine, never on the throttling laptop):
    from the budget in both the fits-in-RAM decision and the expert cache size; synthetic test; then
    Kaggle 16 GB check at ctx 8K and 32K plus MoE perplexity at 2048/4096 (only 512 tested so far).
 
+Long-term goal, **very long context on a normal PC** (research project, after context shift and
+YaRN): keep compressed KV blocks on SSD, a small summary per block in RAM, and read only the blocks
+each token needs (sparse attention, cached like MoE experts). Pair it with the Radix SSD KV cache so
+a large book or codebase is processed once (prefill is hours on a CPU) and then queried any time.
+Ships only if needle-in-a-haystack and long-context PPL tests hold.
+
 1. **MoE:** `qwen3moe` and `qwen2moe` done (PPL within 0.3% of llama.cpp, prefill +75..88%,
    decode +15..32% on Kaggle), with automatic expert streaming when the model does not fit in
    RAM. Next: measure streaming on a 16 GB budget, prefetch the next layer's experts, then

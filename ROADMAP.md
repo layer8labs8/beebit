@@ -202,8 +202,12 @@ machine, never on the throttling laptop):
    `olmoe`, Mixtral, Granite MoE, and automatic hybrid streaming for dense models.
 2. **Missing quant formats:** `Q3_K`, `Q2_K`, `Q5_1`, `IQ4_XS`, `IQ4_NL` (what 8 GB-RAM users
    download; the parser knows them, the kernels don't).
-3. **Server:** parallel requests (one engine lock today), context shift when the window fills,
-   YaRN RoPE scaling for >32K.
+3. **Server and continuity:** parallel requests (one engine lock today), context shift when the
+   window fills mid-answer (keep the system prompt, drop half of the old tokens, keep generating;
+   server, web UI and terminal chat), YaRN RoPE scaling for >32K. Soak test before each release:
+   server under hours of mixed requests (long/short chats, parallel, model reloads) with RSS
+   sampled every minute, it must stay flat. Terminal chat history saved with `--resume`, and a
+   short summary of dropped messages so long chats keep their start.
 4. **Families:** Gemma 2/3, Phi-3/4, Mistral.
 5. **q8 KV for Qwen:** f16 K + q8 V (Qwen keys have outliers; q8 K costs up to +2.6% PPL).
 6. **Vulkan GPU backend** (loaded at runtime like `OpenCL.dll`, SPIR-V embedded; 0 crates).

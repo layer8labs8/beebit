@@ -224,15 +224,13 @@ def setup():
     return bee, bins, lenv, model, wiki
 
 
-def bench_beebit(bee, model, prefetch=True):
+def bench_beebit(bee, model, name="BeeBit (auto)", extra_env=None):
     drop_cache(model)
     peak = {}
     env = os.environ.copy()
-    if not prefetch:
-        env["BEEBIT_MOE_PREFETCH"] = "0"
+    env.update(extra_env or {})
     out, secs, status = run([str(bee), "bench", "-m", str(model), "-p", "512", "-n", "128", "-t",
                              str(THREADS), "-r", "1", "--gpu-layers", "0"], env=env, peak=peak, engine=True)
-    name = "BeeBit (auto)" if prefetch else "BeeBit (auto, no read-ahead)"
     row = {"engine": name, "status": status, "wall_s": secs, "rss_mb": round(peak["mb"])}
     row["cache"] = next((l.strip() for l in out.splitlines() if "MoE expert cache" in l), "")
     for line in out.splitlines():
@@ -315,7 +313,7 @@ def main():
     try:
         bench_llama(bins, lenv, model)
         bench_beebit(bee, model)
-        bench_beebit(bee, model, prefetch=False)
+        bench_beebit(bee, model, "BeeBit (auto, 4 IO threads)", {"BEEBIT_MOE_IO_THREADS": "4"})
         bench_beebit(bee, model)
         bench_llama(bins, lenv, model)
         ppl_pair(bee, bins, lenv, model, wiki)

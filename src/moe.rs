@@ -32,6 +32,14 @@ const DOWN_GROUPS: usize = 16;
 /// Batches with at least this many (token, expert) slots read the next layer's experts ahead.
 const PREFETCH_MIN_SLOTS: usize = 128;
 
+/// Concurrent expert reads when many experts are missing (`BEEBIT_MOE_IO_THREADS`, default 16).
+fn io_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("BEEBIT_MOE_IO_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(16).max(1)
+    })
+}
+
 thread_local! {
     static OUT_TMP: RefCell<Vec<[f32; 4]>> = const { RefCell::new(Vec::new()) };
     static ROUTER_TMP: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
@@ -224,8 +232,11 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
 /// used first, which suits decode best. Counts are halved every `AGE_EVERY` fetches, which can
 /// demote a promoted expert that is no longer used.
 ///
-/// For large batches the next streamed layer's experts are read ahead on a background thread
-/// into a one-layer staging area (outside the cache budget) while the current layer computes.
+/// Optionally (`BEEBIT_MOE_PREFETCH=1`) the next streamed layer's experts are read ahead on a
+/// background thread into a one-layer staging area (outside the cache budget) during large batches.
+///
+/// Missing experts are read by up to `BEEBIT_MOE_IO_THREADS` (default 16) short-lived threads:
+/// reading is disk-bound, and more requests in flight read faster than the compute pool alone.
 pub struct ExpertStore {
     file: File,
     budget: usize,
@@ -405,10 +416,27 @@ impl ExpertStore {
         if !mine.is_empty() {
             self.misses.fetch_add(mine.len() as u64, Ordering::Relaxed);
             let loaded: Vec<Mutex<Option<io::Result<ExpertTiles>>>> = mine.iter().map(|_| Mutex::new(None)).collect();
-            pool.parallel_for(mine.len(), |_tid, m| {
+            let job = |m: usize| {
                 let r = self.load_one(src, wanted[mine[m]] as usize);
                 *loaded[m].lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
-            });
+            };
+            let io = io_threads().min(mine.len());
+            if io <= pool.num_threads() {
+                pool.parallel_for(mine.len(), |_tid, m| job(m));
+            } else {
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|sc| {
+                    for _ in 0..io {
+                        sc.spawn(|| loop {
+                            let m = next.fetch_add(1, Ordering::Relaxed);
+                            if m >= mine.len() {
+                                break;
+                            }
+                            job(m);
+                        });
+                    }
+                });
+            }
             let mut g = self.lock();
             let mut err = None;
             for (m, cell) in loaded.into_iter().enumerate() {
@@ -470,8 +498,10 @@ impl ExpertStore {
     }
 
     /// Starts reading the experts of the streamed layer after `layer` in the background.
+    /// Off unless `BEEBIT_MOE_PREFETCH=1`: on a ~300 MB/s disk (Kaggle) it read experts that were
+    /// never used and slowed prefill by 10-15% and decode by ~8%; untested on fast NVMe.
     fn prefetch_after(self: &Arc<Self>, layer: u32) {
-        if std::env::var("BEEBIT_MOE_PREFETCH").is_ok_and(|v| v == "0") {
+        if !std::env::var("BEEBIT_MOE_PREFETCH").is_ok_and(|v| v == "1") {
             return;
         }
         let next = {

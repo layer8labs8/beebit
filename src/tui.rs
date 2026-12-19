@@ -13,7 +13,7 @@ use crate::gguf::GgufFile;
 use crate::gpu::GpuLayersMode;
 use crate::memory::process_rss_bytes;
 use crate::pull::{default_models_dir, lookup_catalog, pull_model_with_opts};
-use crate::qwen3::{EngineMode, Qwen3Engine};
+use crate::engine::{EngineMode, Engine};
 use crate::radix_kv::RadixKvCache;
 use crate::sampler::SamplingParams;
 use crate::server::{
@@ -323,7 +323,7 @@ pub fn run_tui(cfg: TuiConfig) -> io::Result<()> {
     let gguf = GgufFile::open(&cfg.model_path)?;
     let tokenizer = BpeTokenizer::from_gguf(&gguf)?;
     let pool = SubCorePool::with_thermal(cfg.threads, cfg.thermal);
-    let engine = Qwen3Engine::load_with_gpu(
+    let engine = Engine::load_with_gpu(
         &gguf,
         &pool,
         cfg.mode,

@@ -1,4 +1,5 @@
 pub mod c_api;
+pub mod engine;
 pub mod fast_head;
 pub mod gguf;
 pub mod gpu;
@@ -7,7 +8,6 @@ pub mod mcp;
 pub mod memory;
 pub mod moe;
 pub mod pull;
-pub mod qwen3;
 pub mod radix_kv;
 pub mod sampler;
 pub mod server;
@@ -18,3 +18,6 @@ pub mod tmac;
 pub mod tokenizer;
 pub mod tui;
 pub mod unicode_tables;
+
+/// Old name of the `engine` module (it once served only Qwen3; it now runs every family).
+pub use engine as qwen3;

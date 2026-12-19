@@ -1,5 +1,7 @@
-//! Pure-Rust transformer inference engine (`Qwen3Engine`) supporting Qwen2/2.5/3,
-//! DeepSeek-R1-Distill, Llama-3, and BitNet b1.58 (`I2_S`) GGUF models.
+//! Pure-Rust transformer inference engine (`Engine`), the one engine for every supported family:
+//! Qwen2/2.5/3, DeepSeek-R1-Distill, Llama-3, BitNet b1.58 (`I2_S`), and mixture-of-experts
+//! Qwen3-MoE / Qwen2-MoE (FFN in `crate::moe`). Family differences are small switches here;
+//! a family that computes something different gets its own module, like `moe`.
 //!
 //! Architecture overview:
 //! 1. Fused `[W_Q; W_K; W_V]` projection, optional QKV bias / QK-RMSNorm, NeoX/Norm RoPE, F16 KV-cache.
@@ -835,7 +837,11 @@ impl DecodeScratch {
     }
 }
 
-pub struct Qwen3Engine {
+/// Old name of [`Engine`].
+pub type Qwen3Engine = Engine;
+
+/// Inference engine for every supported GGUF family.
+pub struct Engine {
     pub cfg: ModelConfig,
     pub token_embd_q8: RowMatrixQ8,
     pub lm_head_q8: Option<RowMatrixQ8>,
@@ -874,7 +880,7 @@ fn special_token_ids(gguf: &GgufFile) -> Vec<u32> {
     }
 }
 
-impl Qwen3Engine {
+impl Engine {
     /// Loads the model in pure CPU mode (backwards-compatible default for tests/CPU callers).
     /// Loads a MoE model with its experts streamed through a cache of `fraction` of the expert
     /// bytes, whatever the free RAM (for tests and experiments).
@@ -3986,6 +3992,6 @@ fn moe_expert_store(
 }
 
 thread_local! {
-    /// Set by `Qwen3Engine::load_with_moe_cache` for the duration of one load.
+    /// Set by `Engine::load_with_moe_cache` for the duration of one load.
     static MOE_CACHE_FRACTION: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }

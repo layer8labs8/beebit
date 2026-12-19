@@ -1,7 +1,7 @@
 use beebit::fast_head::{FastLmHead, LmHeadStrategy};
 use beebit::gguf::{f16_to_f32, f32_to_f16, GgmlType, GgufFile};
 use beebit::memory::{AlignedBytes, ChunkDescriptor, MiniChunkRing};
-use beebit::qwen3::{EngineMode, Qwen3Engine};
+use beebit::engine::{EngineMode, Engine};
 use beebit::simd::{
     dot_f32, gemv_tile4_q4, gemv_tile4_q4_scalar, gemv_tile4_q8, gemv_tile4_q8_scalar,
     quantize_f32_to_q8k, quantize_f32_to_q8k_scalar, quantize_row_q8_0, rmsnorm,
@@ -315,7 +315,7 @@ fn test_qwen3_real_gguf_generation_and_streaming_parity() {
     assert_eq!(tok.decode(&ids), prompt);
 
     let pool = SubCorePool::new(6);
-    let engine_mem = Qwen3Engine::load(
+    let engine_mem = Engine::load(
         &gguf,
         &pool,
         EngineMode::Turbo,
@@ -346,7 +346,7 @@ fn test_qwen3_real_gguf_generation_and_streaming_parity() {
 
     // Also verify Mini-Chunk Streaming Mode (`ram_budget_mb = 64` -> < 18 MiB layer ring!)
     // produces the EXACT SAME token as full In-RAM execution!
-    let engine_stream = Qwen3Engine::load(
+    let engine_stream = Engine::load(
         &gguf,
         &pool,
         EngineMode::Turbo,
@@ -998,7 +998,7 @@ fn test_bitnet_i2s_avx2_and_tmac_lut_bit_exactness() {
 
 #[test]
 fn test_radix_kv_cache_disk_persistence_and_exact_restore() {
-    use beebit::qwen3::{KvCache, ModelConfig};
+    use beebit::engine::{KvCache, ModelConfig};
     use beebit::radix_kv::RadixKvCache;
 
     let cfg = ModelConfig {
@@ -1448,7 +1448,7 @@ fn test_opencl_gpu_full_and_hybrid_parity_vs_cpu() {
         let ids = tok.encode("The capital of France is");
 
         let run_seq = |mode_gpu: GpuLayersMode| -> (Vec<u32>, usize, bool) {
-            let eng = Qwen3Engine::load_with_gpu(
+            let eng = Engine::load_with_gpu(
                 &gguf,
                 &pool,
                 EngineMode::Turbo,
@@ -1494,7 +1494,7 @@ fn test_opencl_gpu_full_and_hybrid_parity_vs_cpu() {
 
         // Verify Auto mode never chooses a low-CU (< 4 CU) mobile GPU slower than CPU!
         if devs.iter().filter(|d| !d.is_unified_memory).all(|d| d.compute_units < 4) {
-            let eng_auto = Qwen3Engine::load_with_gpu(
+            let eng_auto = Engine::load_with_gpu(
                 &gguf, &pool, EngineMode::Turbo, 256, None, GpuLayersMode::Auto, None,
             ).unwrap();
             assert_eq!(eng_auto.gpu_layers, 0, "Auto mode must skip <4 CU GPU slower than CPU");
@@ -1507,13 +1507,13 @@ fn test_opencl_gpu_full_and_hybrid_parity_vs_cpu() {
         assert!(gpu_head);
 
         // 1a. Quantitative full-151,936-vocab logit parity: CPU vs Hybrid(8L) vs FullGPU(28L)
-        let eng_cpu = Qwen3Engine::load_with_gpu(
+        let eng_cpu = Engine::load_with_gpu(
             &gguf, &pool, EngineMode::Turbo, 256, None, GpuLayersMode::CpuOnly, None,
         ).unwrap();
-        let eng_hyb = Qwen3Engine::load_with_gpu(
+        let eng_hyb = Engine::load_with_gpu(
             &gguf, &pool, EngineMode::Turbo, 256, None, GpuLayersMode::Exact(8), None,
         ).unwrap();
-        let eng_gpu = Qwen3Engine::load_with_gpu(
+        let eng_gpu = Engine::load_with_gpu(
             &gguf, &pool, EngineMode::Turbo, 256, None, GpuLayersMode::All, None,
         ).unwrap();
 
@@ -1553,7 +1553,7 @@ fn test_opencl_gpu_full_and_hybrid_parity_vs_cpu() {
         );
 
         // 1c. Verify FullGPU batched prefill (gemm4) == FullGPU sequential decode (gemv) bit-for-bit!
-        let eng_gpu_seq = Qwen3Engine::load_with_gpu(
+        let eng_gpu_seq = Engine::load_with_gpu(
             &gguf, &pool, EngineMode::Turbo, 256, None, GpuLayersMode::All, None,
         ).unwrap();
         let (mut kvgs, mut scgs) = (eng_gpu_seq.new_kv_cache(), eng_gpu_seq.new_scratch(&pool));
@@ -1577,7 +1577,7 @@ fn test_opencl_gpu_full_and_hybrid_parity_vs_cpu() {
         );
 
         // 1d. Verify FullGPU speculative batch verify matches FullGPU sequential decode bit-for-bit!
-        let eng_gpu_spec = Qwen3Engine::load_with_gpu(
+        let eng_gpu_spec = Engine::load_with_gpu(
             &gguf, &pool, EngineMode::Turbo, 256, None, GpuLayersMode::All, None,
         ).unwrap();
         let (mut kvsp, mut scsp) = (eng_gpu_spec.new_kv_cache(), eng_gpu_spec.new_scratch(&pool));
@@ -1609,10 +1609,10 @@ fn test_opencl_gpu_full_and_hybrid_parity_vs_cpu() {
         let prompt = "<|begin_of_text|>User: What is the capital of Azerbaijan?<|eot_id|>Assistant: ";
         let ids = tok.encode(prompt);
 
-        let eng_cpu = Qwen3Engine::load_with_gpu(
+        let eng_cpu = Engine::load_with_gpu(
             &gguf, &pool, EngineMode::Turbo, 256, None, GpuLayersMode::CpuOnly, None,
         ).expect("load BitNet CPU");
-        let eng = Qwen3Engine::load_with_gpu(
+        let eng = Engine::load_with_gpu(
             &gguf, &pool, EngineMode::Turbo, 256, None, GpuLayersMode::All, None,
         ).expect("load BitNet GPU");
         assert_eq!(eng.gpu_layers, 30, "BitNet 2.4B should fit all 30 layers on 2GB+ GPU");
@@ -2081,8 +2081,8 @@ fn test_non_256_padded_matrices_qkv_bias_and_qwen25_end_to_end() {
 
     let g_bias = GgufFile::open(&p_bias).expect("open synthetic qwen2 bias gguf");
     let g_nobias = GgufFile::open(&p_nobias).expect("open synthetic qwen2 nobias gguf");
-    let eng_bias = Qwen3Engine::load(&g_bias, &pool, EngineMode::Exact, 64, None).expect("load qwen2 bias");
-    let eng_nobias = Qwen3Engine::load(&g_nobias, &pool, EngineMode::Exact, 64, None).expect("load qwen2 nobias");
+    let eng_bias = Engine::load(&g_bias, &pool, EngineMode::Exact, 64, None).expect("load qwen2 bias");
+    let eng_nobias = Engine::load(&g_nobias, &pool, EngineMode::Exact, 64, None).expect("load qwen2 nobias");
 
     let prompt = [65u32, 66, 67, 68, 69];
 
@@ -2145,10 +2145,10 @@ fn test_non_256_padded_matrices_qkv_bias_and_qwen25_end_to_end() {
     // If a dedicated OpenCL GPU is available, verify CPU vs GPU parity on d=896 + m=384 + QKV bias!
     let devs = list_gpu_devices();
     if devs.iter().any(|d| !d.is_unified_memory) {
-        let eng_gpu = Qwen3Engine::load_with_gpu(
+        let eng_gpu = Engine::load_with_gpu(
             &g_bias, &pool, EngineMode::Turbo, 64, None, GpuLayersMode::All, None,
         ).expect("load qwen2 896 on GPU");
-        let eng_cpu_q4 = Qwen3Engine::load(
+        let eng_cpu_q4 = Engine::load(
             &g_bias, &pool, EngineMode::Turbo, 64, None,
         ).expect("load qwen2 896 CPU Q4");
         let (mut kv_c, mut sc_c) = (eng_cpu_q4.new_kv_cache(), eng_cpu_q4.new_scratch(&pool));
@@ -2231,7 +2231,7 @@ fn test_adversarial_corrupt_gguf_and_server_resilience() {
     let gguf = GgufFile::open(&model_p).expect("open tiny server model");
     let tokenizer = BpeTokenizer::from_gguf(&gguf).expect("load tiny tokenizer");
     let pool = SubCorePool::new(2);
-    let engine = Qwen3Engine::load(&gguf, &pool, EngineMode::Turbo, 32, None).expect("load tiny engine");
+    let engine = Engine::load(&gguf, &pool, EngineMode::Turbo, 32, None).expect("load tiny engine");
     let kv = engine.new_kv_cache();
     let scratch = engine.new_scratch(&pool);
     let radix_kv = RadixKvCache::new(&model_p, &engine.cfg, None, 16);
@@ -2675,7 +2675,7 @@ fn test_beestream_cache_version_and_hash_invalidation() {
     // 1. Build model v1 and load in streaming mode (`ram_budget_mb = Some(0)` forces `.beestream`)
     write_synthetic_gguf(&gguf_path, "qwen2", 256, 256, 4, 2, 64, 256, true, 0.25, None);
     let g1 = GgufFile::open(&gguf_path).expect("open v1");
-    let eng1 = Qwen3Engine::load(&g1, &pool, EngineMode::Turbo, 32, Some(0)).expect("stream v1");
+    let eng1 = Engine::load(&g1, &pool, EngineMode::Turbo, 32, Some(0)).expect("stream v1");
     assert!(eng1.streamed_layer_bytes_per_token > 0, "must use streaming backend");
     assert!(stream_path.exists(), ".beestream must be created");
     let header = std::fs::read(&stream_path).unwrap();
@@ -2694,7 +2694,7 @@ fn test_beestream_cache_version_and_hash_invalidation() {
     }
     std::fs::write(&stream_path, &poisoned).unwrap();
 
-    let eng1_rebuilt = Qwen3Engine::load(&g1, &pool, EngineMode::Turbo, 32, Some(0)).expect("rebuild stale");
+    let eng1_rebuilt = Engine::load(&g1, &pool, EngineMode::Turbo, 32, Some(0)).expect("rebuild stale");
     let (mut kv1b, mut sc1b) = (eng1_rebuilt.new_kv_cache(), eng1_rebuilt.new_scratch(&pool));
     let mut logits1b = Vec::new();
     eng1_rebuilt.prefill_tokens_logits(&prompt, 0, &mut kv1b, &mut sc1b, &pool, EngineMode::Turbo, &mut logits1b);
@@ -2708,10 +2708,10 @@ fn test_beestream_cache_version_and_hash_invalidation() {
     assert_eq!(size_before, size_after, "test requires identical GGUF byte size");
 
     let g2 = GgufFile::open(&gguf_path).expect("open v2");
-    let eng2_stream = Qwen3Engine::load(&g2, &pool, EngineMode::Turbo, 32, Some(0)).expect("stream v2");
+    let eng2_stream = Engine::load(&g2, &pool, EngineMode::Turbo, 32, Some(0)).expect("stream v2");
     // `.beestream` stores 4-bit streaming tiles; compare exact rebuild against in-memory `TurboQ4`
     // (whereas `EngineMode::Turbo` now packs F32 tensors into 8-bit Q8 tiles per F4).
-    let eng2_inmem = Qwen3Engine::load(&g2, &pool, EngineMode::TurboQ4, 32, None).expect("inmem v2");
+    let eng2_inmem = Engine::load(&g2, &pool, EngineMode::TurboQ4, 32, None).expect("inmem v2");
 
     let (mut kv2s, mut sc2s) = (eng2_stream.new_kv_cache(), eng2_stream.new_scratch(&pool));
     let (mut kv2m, mut sc2m) = (eng2_inmem.new_kv_cache(), eng2_inmem.new_scratch(&pool));
@@ -2753,7 +2753,7 @@ fn test_llama3_eos_termination_dense_and_speculative() {
     }
 
     let pool = SubCorePool::new(4);
-    let eng = Qwen3Engine::load(&gguf, &pool, EngineMode::Turbo, 256, None).expect("load Llama-3.2");
+    let eng = Engine::load(&gguf, &pool, EngineMode::Turbo, 256, None).expect("load Llama-3.2");
 
     for &(question, expected_substr) in &[
         ("Reply with only one word: Hello", "Hi"),
@@ -3626,7 +3626,7 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
     let gguf = GgufFile::open(&model_a).expect("open model_a");
     let tokenizer = BpeTokenizer::from_gguf(&gguf).expect("tok_a");
     let pool = SubCorePool::new(2);
-    let engine = Qwen3Engine::load(&gguf, &pool, EngineMode::Turbo, 32, None).expect("eng_a");
+    let engine = Engine::load(&gguf, &pool, EngineMode::Turbo, 32, None).expect("eng_a");
     let kv = engine.new_kv_cache();
     let scratch = engine.new_scratch(&pool);
     let radix_kv = RadixKvCache::new(&model_a, &engine.cfg, None, 16);
@@ -4026,7 +4026,7 @@ fn test_v090_models_dir_resolution_icon_and_web_ui_sanitizer() {
     write_synthetic_gguf(&ppl_model, "llama", 256, 256, 4, 2, 64, 256, false, 0.0, None);
     let gguf = GgufFile::open(&ppl_model).unwrap();
     let pool = SubCorePool::new(2);
-    let eng = Qwen3Engine::load(&gguf, &pool, EngineMode::Turbo, 32, None).unwrap();
+    let eng = Engine::load(&gguf, &pool, EngineMode::Turbo, 32, None).unwrap();
     let chunk: Vec<u32> = (0..16u32).map(|i| (i * 7 + 3) % 120).collect();
     let (mut kv_a, mut sc_a) = (eng.new_kv_cache(), eng.new_scratch(&pool));
     let (mut kv_b, mut sc_b) = (eng.new_kv_cache(), eng.new_scratch(&pool));

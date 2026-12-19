@@ -214,5 +214,4 @@ machine, never on the throttling laptop):
 7. **Metal, ARM64 builds, NPU research** (DirectML ships with Windows; TPUs are cloud-only or
    too small for LLMs).
 8. Grammar-constrained JSON, vision models, signed Windows binary, winget/scoop, Python package.
-9. Rename `src/qwen3.rs` to `src/engine.rs` (it is the one engine for every family; keep a
-   `qwen3` alias so `beebit::qwen3::Qwen3Engine` still compiles). After the MoE work, own commit.
+9. ~~Rename `src/qwen3.rs` to `src/engine.rs`~~ Done (`beebit::qwen3::Qwen3Engine` still compiles).

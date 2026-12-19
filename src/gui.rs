@@ -4,7 +4,7 @@
 #[cfg(windows)]
 pub mod win32_gui {
     use crate::fast_head::LmHeadStrategy;
-    use crate::qwen3::{DecodeScratch, EngineMode, KvCache, Qwen3Engine};
+    use crate::engine::{DecodeScratch, EngineMode, KvCache, Engine};
     use crate::threadpool::SubCorePool;
     use crate::tokenizer::BpeTokenizer;
     use std::cell::UnsafeCell;
@@ -125,7 +125,7 @@ pub mod win32_gui {
     }
 
     struct GuiState {
-        engine: Qwen3Engine,
+        engine: Engine,
         tokenizer: BpeTokenizer,
         pool: SubCorePool,
         kv: KvCache,
@@ -164,7 +164,7 @@ pub mod win32_gui {
     }
 
     pub fn run_gui(
-        engine: Qwen3Engine,
+        engine: Engine,
         tokenizer: BpeTokenizer,
         pool: SubCorePool,
         mode: EngineMode,

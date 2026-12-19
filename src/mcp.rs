@@ -9,7 +9,7 @@ use crate::fast_head::LmHeadStrategy;
 use crate::gguf::GgufFile;
 use crate::gpu::GpuLayersMode;
 use crate::pull::{default_models_dir, discover_local_models, lookup_catalog, resolve_model_spec};
-use crate::qwen3::{EngineMode, ModelConfig, Qwen3Engine};
+use crate::engine::{EngineMode, ModelConfig, Engine};
 use crate::radix_kv::RadixKvCache;
 use crate::sampler::SamplingParams;
 use crate::server::{generate_streamed, json_escape, prepare_prompt_ids, ServerSecurity, ServerState};
@@ -452,7 +452,7 @@ impl McpServer {
             let tokenizer = BpeTokenizer::from_gguf(&gguf)
                 .map_err(|e| format!("Failed to load tokenizer from {}: {e}", path.display()))?;
             let pool = SubCorePool::new(self.config.threads);
-            let engine = Qwen3Engine::load_with_gpu(
+            let engine = Engine::load_with_gpu(
                 &gguf,
                 &pool,
                 self.config.mode,

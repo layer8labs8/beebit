@@ -7,7 +7,7 @@
 //! Each BeeBit `Tile4x256*` super-tile (`Q4`, `I2S`, `Q6`, `Q8`) stores 32 contiguous elements per
 //! row for coalesced 32-lane warp/wavefront loads without repacking.
 
-use crate::qwen3::{KvCache, ModelConfig, RopeTables};
+use crate::engine::{KvCache, ModelConfig, RopeTables};
 use crate::simd::{
     gemv_tile4_q4, quantize_f32_to_q8k, Q8KBlock, RowFormat, RowMatrixQ8, Tile4x256Q4,
     Tile4x256Q4_0, Tile4x256Q4_1, Tile4x256Q5K, Tile4x256Q5_0, Tile4x256Q6, Tile4x256Q8,

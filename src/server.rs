@@ -16,7 +16,7 @@ use crate::pull::{
     default_models_dir, discover_local_models, list_hf_repo_ggufs, lookup_catalog,
     pull_model_with_progress, sanitize_pull_filename, PullProgress, MODEL_CATALOG,
 };
-use crate::qwen3::{DecodeScratch, EngineMode, KvCache, ModelConfig, Qwen3Engine};
+use crate::engine::{DecodeScratch, EngineMode, KvCache, ModelConfig, Engine};
 use crate::radix_kv::RadixKvCache;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::speculative::{step_lossless_speculative, DraftModelRunner, SpeculativeStats};
@@ -65,7 +65,7 @@ pub enum ApiEndpoint {
 }
 
 pub struct ServerState {
-    pub engine: Qwen3Engine,
+    pub engine: Engine,
     pub tokenizer: BpeTokenizer,
     pub pool: SubCorePool,
     pub kv: KvCache,
@@ -222,7 +222,7 @@ impl ServerState {
             .map_err(|e| format!("Failed to open requested model '{}': {e}", target_path.display()))?;
         let tokenizer = BpeTokenizer::from_gguf(&gguf)
             .map_err(|e| format!("Failed to load tokenizer for '{}': {e}", target_path.display()))?;
-        let engine = Qwen3Engine::load_with_gpu(
+        let engine = Engine::load_with_gpu(
             &gguf,
             &self.pool,
             self.mode,
@@ -1100,7 +1100,7 @@ fn handle_ollama_show(
     write_response(stream, "200 OK", "application/json", &json, cors_origin)
 }
 
-pub(crate) fn format_backend_short(engine: &Qwen3Engine) -> String {
+pub(crate) fn format_backend_short(engine: &Engine) -> String {
     if let Some(ref gname) = engine.gpu_device_name {
         format!("GPU {gname}")
     } else if crate::simd::has_avx512_vnni() {

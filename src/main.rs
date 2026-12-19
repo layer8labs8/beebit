@@ -19,7 +19,7 @@ use beebit::pull::{
     default_models_dir, discover_local_models, list_hf_repo_ggufs, lookup_catalog, print_catalog,
     pull_model_with_opts, resolve_model_spec,
 };
-use beebit::qwen3::{EngineMode, Qwen3Engine};
+use beebit::engine::{EngineMode, Engine};
 use beebit::radix_kv::RadixKvCache;
 use beebit::sampler::{Sampler, SamplingParams};
 use beebit::server::{
@@ -348,7 +348,7 @@ fn cmd_gpu() {
     }
 }
 
-fn format_backend_label(engine: &Qwen3Engine) -> String {
+fn format_backend_label(engine: &Engine) -> String {
     if let Some(ref gname) = engine.gpu_device_name {
         let head_tag = if engine.gpu_has_lm_head { "+Head" } else { "" };
         format!(
@@ -613,7 +613,7 @@ impl CliOpts {
                 }
                 "--kv-type" | "--cache-type" => {
                     let t = next_arg(args, &mut i, "--kv-type");
-                    if let Err(e) = beebit::qwen3::set_kv_cache_type(t) {
+                    if let Err(e) = beebit::engine::set_kv_cache_type(t) {
                         die(&e);
                     }
                 }
@@ -840,7 +840,7 @@ fn cmd_run(args: &[String]) {
     let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
     let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
     let engine = or_die(
-        Qwen3Engine::load_with_gpu(
+        Engine::load_with_gpu(
             &gguf,
             &pool,
             engine_mode,
@@ -868,7 +868,7 @@ fn cmd_run(args: &[String]) {
         let t_d = Instant::now();
         let d_gguf = or_die(GgufFile::open(dp), "Failed to open draft GGUF");
         let d_eng = or_die(
-            Qwen3Engine::load(&d_gguf, &pool, EngineMode::Turbo, opts.ctx_len, None),
+            Engine::load(&d_gguf, &pool, EngineMode::Turbo, opts.ctx_len, None),
             "Failed to build draft engine",
         );
         eprintln!(
@@ -967,7 +967,7 @@ fn cmd_interactive(args: &[String]) {
     let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
     let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
     let engine = or_die(
-        Qwen3Engine::load_with_gpu(
+        Engine::load_with_gpu(
             &gguf,
             &pool,
             engine_mode,
@@ -1045,11 +1045,11 @@ fn cmd_interactive(args: &[String]) {
 
 #[allow(clippy::too_many_arguments)]
 fn run_generation_turn(
-    engine: &Qwen3Engine,
+    engine: &Engine,
     tokenizer: &BpeTokenizer,
     pool: &SubCorePool,
-    kv: &mut beebit::qwen3::KvCache,
-    scratch: &mut beebit::qwen3::DecodeScratch,
+    kv: &mut beebit::engine::KvCache,
+    scratch: &mut beebit::engine::DecodeScratch,
     mut radix_kv: Option<&mut RadixKvCache>,
     mut draft_runner: Option<&mut DraftModelRunner>,
     prompt_tokens: &[u32],
@@ -1269,7 +1269,7 @@ fn cmd_bench(args: &[String]) {
     let gguf = open_gguf_or_die(&opts.model_path);
     let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
     let engine = or_die(
-        Qwen3Engine::load_with_gpu(
+        Engine::load_with_gpu(
             &gguf,
             &pool,
             engine_mode,
@@ -1454,7 +1454,7 @@ fn cmd_ppl(args: &[String]) {
     let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
     let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
     let engine = or_die(
-        Qwen3Engine::load_with_gpu(
+        Engine::load_with_gpu(
             &gguf,
             &pool,
             engine_mode,
@@ -1552,7 +1552,7 @@ fn cmd_gui(args: &[String]) {
         let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
         let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
         let engine = or_die(
-            Qwen3Engine::load_with_gpu(
+            Engine::load_with_gpu(
                 &gguf,
                 &pool,
                 engine_mode,
@@ -1591,7 +1591,7 @@ fn build_server_state(opts: CliOpts) -> (ServerState, String, u16) {
     let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
     let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
     let engine = or_die(
-        Qwen3Engine::load_with_gpu(
+        Engine::load_with_gpu(
             &gguf,
             &pool,
             engine_mode,
@@ -1616,7 +1616,7 @@ fn build_server_state(opts: CliOpts) -> (ServerState, String, u16) {
     let draft_runner = opts.draft_path.as_ref().map(|dp| {
         let d_gguf = or_die(GgufFile::open(dp), "Failed to open draft GGUF");
         let d_eng = or_die(
-            Qwen3Engine::load(&d_gguf, &pool, EngineMode::Turbo, opts.ctx_len, None),
+            Engine::load(&d_gguf, &pool, EngineMode::Turbo, opts.ctx_len, None),
             "Failed to load draft engine",
         );
         DraftModelRunner::new(
@@ -1980,7 +1980,7 @@ fn cmd_mcp(args: &[String]) {
             }
             "--kv-type" | "--cache-type" => {
                 let t = next_arg(args, &mut i, "--kv-type");
-                if let Err(e) = beebit::qwen3::set_kv_cache_type(t) {
+                if let Err(e) = beebit::engine::set_kv_cache_type(t) {
                     die(&e);
                 }
             }

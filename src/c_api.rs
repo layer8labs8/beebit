@@ -7,7 +7,7 @@
 use crate::fast_head::LmHeadStrategy;
 use crate::gguf::GgufFile;
 use crate::gpu::GpuLayersMode;
-use crate::qwen3::{DecodeScratch, EngineMode, KvCache, Qwen3Engine};
+use crate::engine::{DecodeScratch, EngineMode, KvCache, Engine};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::threadpool::SubCorePool;
 use crate::tokenizer::{BpeTokenizer, Utf8Stream};
@@ -65,7 +65,7 @@ fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
 
 /// Opaque BeeBit model instance owned by the caller and released via `beebit_free`.
 pub struct BeebitHandle {
-    engine: Qwen3Engine,
+    engine: Engine,
     tokenizer: BpeTokenizer,
     pool: SubCorePool,
     kv: KvCache,
@@ -133,7 +133,7 @@ pub unsafe extern "C" fn beebit_load(
         let tokenizer =
             BpeTokenizer::from_gguf(&gguf).map_err(|e| format!("Failed to load tokenizer: {e}"))?;
         let pool = SubCorePool::new(n_threads);
-        let engine = Qwen3Engine::load_with_gpu(
+        let engine = Engine::load_with_gpu(
             &gguf,
             &pool,
             EngineMode::Turbo,

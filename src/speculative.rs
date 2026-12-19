@@ -15,7 +15,7 @@
 //! greedy argmax so output matches solo greedy decoding.
 
 use crate::fast_head::LmHeadStrategy;
-use crate::qwen3::{DecodeScratch, EngineMode, KvCache, Qwen3Engine};
+use crate::engine::{DecodeScratch, EngineMode, KvCache, Engine};
 use crate::threadpool::SubCorePool;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -77,7 +77,7 @@ pub fn propose_prompt_lookup(history: &[u32], max_draft: usize) -> Vec<u32> {
 
 /// State wrapper for an optional fast draft model paired with a large target model.
 pub struct DraftModelRunner {
-    pub engine: Qwen3Engine,
+    pub engine: Engine,
     pub kv: KvCache,
     pub scratch: DecodeScratch,
     pub mode: EngineMode,
@@ -90,7 +90,7 @@ pub struct DraftModelRunner {
 
 impl DraftModelRunner {
     pub fn new(
-        engine: Qwen3Engine,
+        engine: Engine,
         pool: &SubCorePool,
         mode: EngineMode,
         head_strategy: LmHeadStrategy,
@@ -210,7 +210,7 @@ impl DraftModelRunner {
 /// 3. Target batched verification (`forward_hidden_batch_into_scratch` in one weight sweep)
 #[allow(clippy::too_many_arguments)]
 pub fn step_lossless_speculative(
-    target: &Qwen3Engine,
+    target: &Engine,
     target_kv: &mut KvCache,
     target_scratch: &mut DecodeScratch,
     target_head: LmHeadStrategy,

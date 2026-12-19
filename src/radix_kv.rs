@@ -10,7 +10,7 @@
 //! 2. One append-only `arena_<model_sig>.beekv` file per model with an in-memory
 //!    `HashMap<u128, u64>` offset index.
 
-use crate::qwen3::{KvCache, ModelConfig};
+use crate::engine::{KvCache, ModelConfig};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};

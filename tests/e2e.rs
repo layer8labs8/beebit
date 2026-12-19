@@ -656,14 +656,14 @@ fn c_api_end_to_end() {
 #[test]
 fn engine_logits_are_deterministic_across_runs() {
     use beebit::gguf::GgufFile;
-    use beebit::qwen3::{EngineMode, Qwen3Engine};
+    use beebit::engine::{EngineMode, Engine};
     use beebit::threadpool::SubCorePool;
     use beebit::tokenizer::BpeTokenizer;
 
     let Some(model) = test_model() else { return };
     let gguf = GgufFile::open(&model).unwrap();
     let pool = SubCorePool::new(4);
-    let mut engine = Qwen3Engine::load(&gguf, &pool, EngineMode::Exact, 256, None).unwrap();
+    let mut engine = Engine::load(&gguf, &pool, EngineMode::Exact, 256, None).unwrap();
     let tok = BpeTokenizer::from_gguf(&gguf).unwrap();
     let ids = tok.encode("Reply with one short sentence about the ocean waves and the moon tonight.");
     let n = ids.len();

@@ -9,7 +9,7 @@
 //! `BEEBIT_TOKENIZER_GGUF=<Qwen3 GGUF> BEEBIT_MOE_FIXTURE_DIR=<dir> cargo test --release --test moe_tests -- --ignored`
 
 use beebit::gguf::{f16_to_f32, f32_to_f16, GgmlType, GgufFile, GgufWriter, MetadataValue};
-use beebit::qwen3::{EngineMode, Qwen3Engine};
+use beebit::engine::{EngineMode, Engine};
 use beebit::simd::quantize_row_q8_0;
 use beebit::threadpool::SubCorePool;
 use std::path::{Path, PathBuf};
@@ -360,7 +360,7 @@ fn test_tokens(n: usize, vocab: usize) -> Vec<u32> {
 fn engine_decode_logits(path: &Path, tokens: &[u32], threads: usize) -> Vec<Vec<f32>> {
     let gguf = GgufFile::open(path).unwrap();
     let pool = SubCorePool::new(threads);
-    let eng = Qwen3Engine::load(&gguf, &pool, EngineMode::Exact, 256, None).unwrap();
+    let eng = Engine::load(&gguf, &pool, EngineMode::Exact, 256, None).unwrap();
     assert_eq!(eng.moe_experts.map(|m| m.0), gguf.metadata.get("qwen3moe.expert_count").and_then(|v| v.as_usize()));
     let mut kv = eng.new_kv_cache();
     let mut sc = eng.new_scratch(&pool);
@@ -490,7 +490,7 @@ fn moe_batch_prefill_matches_decode() {
 
         let gguf = GgufFile::open(&path).unwrap();
         let pool = SubCorePool::new(4);
-        let eng = Qwen3Engine::load(&gguf, &pool, EngineMode::Exact, 256, None).unwrap();
+        let eng = Engine::load(&gguf, &pool, EngineMode::Exact, 256, None).unwrap();
         // Batched path: NLLs for every position from one chunk.
         let mut kv = eng.new_kv_cache();
         let mut sc = eng.new_scratch(&pool);
@@ -518,7 +518,7 @@ fn moe_batch_prefill_matches_decode() {
 fn engine_run(path: &Path, tokens: &[u32], budget_mb: Option<usize>) -> (Vec<Vec<f32>>, Vec<f64>, bool) {
     let gguf = GgufFile::open(path).unwrap();
     let pool = SubCorePool::new(4);
-    let eng = Qwen3Engine::load(&gguf, &pool, EngineMode::Exact, 256, budget_mb).unwrap();
+    let eng = Engine::load(&gguf, &pool, EngineMode::Exact, 256, budget_mb).unwrap();
     let streamed = eng.moe_store.is_some();
     let mut kv = eng.new_kv_cache();
     let mut sc = eng.new_scratch(&pool);
@@ -578,14 +578,14 @@ fn moe_streamed_cache_keeps_experts_across_prefill_passes() {
 
     let gguf = GgufFile::open(&path).unwrap();
     let pool = SubCorePool::new(4);
-    let ram = Qwen3Engine::load(&gguf, &pool, EngineMode::Exact, 256, None).unwrap();
+    let ram = Engine::load(&gguf, &pool, EngineMode::Exact, 256, None).unwrap();
     let mut sc = ram.new_scratch(&pool);
     let mut lg = Vec::new();
     let mut want = Vec::new();
     ram.eval_chunk_nlls(&tokens, None, 0, &mut ram.new_kv_cache(), &mut sc, &pool, EngineMode::Exact, &mut lg, &mut want);
     drop(ram);
 
-    let eng = Qwen3Engine::load_with_moe_cache(&gguf, &pool, EngineMode::Exact, 256, 0.5).unwrap();
+    let eng = Engine::load_with_moe_cache(&gguf, &pool, EngineMode::Exact, 256, 0.5).unwrap();
     let st = eng.moe_store.clone().expect("streamed");
     let mut sc = eng.new_scratch(&pool);
     let mut passes = Vec::new();
@@ -617,7 +617,7 @@ fn moe_streamed_cache_serves_decode_after_prefill() {
 
     let gguf = GgufFile::open(&path).unwrap();
     let pool = SubCorePool::new(4);
-    let eng = Qwen3Engine::load_with_moe_cache(&gguf, &pool, EngineMode::Exact, 256, 0.15).unwrap();
+    let eng = Engine::load_with_moe_cache(&gguf, &pool, EngineMode::Exact, 256, 0.15).unwrap();
     let st = eng.moe_store.clone().expect("streamed");
     let mut sc = eng.new_scratch(&pool);
     let mut lg = Vec::new();

@@ -20,7 +20,7 @@ All notable changes to BeeBit are documented in this file.
 - Streaming `/v1/completions`, `finish_reason: length`, 404 in `/api/show`, JSON mode for R1, MCP batch requests, long chats drop the oldest messages instead of failing.
 
 ### Verified
-- f16 WikiText-2 PPL bit-identical to v0.9.1 on Qwen3-0.6B, Llama-3.2-1B, DeepSeek-R1-1.5B and BitNet-2B; speed equal to v0.9.1 on the same Kaggle machine (A/B, ±1%).
+- f16 WikiText-2 PPL bit-identical to v0.9.1 on Qwen3-0.6B, Llama-3.2-1B, DeepSeek-R1-1.5B and BitNet-2B; speed equal to v0.9.1 on the same Kaggle machine, all four models within noise ([kaggle_v0.9.2_speed_ab.md](bench_results/kaggle_v0.9.2_speed_ab.md)).
 
 ## [0.9.1] - 2026-12-16
 

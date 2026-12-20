@@ -11,7 +11,10 @@
 //! have is the model's limit.
 //!
 //! Options: `BEEBIT_NEEDLE_MODELS` (comma-separated file names), `BEEBIT_NEEDLE_CTX` (default
-//! `2048,4096,8192`), `BEEBIT_REGRESS_THREADS` (default 4).
+//! `2048,4096,8192`), `BEEBIT_NEEDLE_DEPTHS` (default `0.1,0.5,0.9`), `BEEBIT_NEEDLE_ARGS` (extra
+//! BeeBit arguments, e.g. `--ram-budget-mb 16384`), `BEEBIT_LLAMA_MAX_CTX` (llama.cpp runs only up
+//! to this context), `BEEBIT_NEEDLE_VERBOSE=1` (print BeeBit's
+//! `[BeeBit]` log lines), `BEEBIT_REGRESS_THREADS` (default 4).
 
 use beebit::gguf::{GgufFile, MetadataValue};
 use beebit::tokenizer::BpeTokenizer;
@@ -75,6 +78,13 @@ fn needle_in_a_haystack() {
         .split(',')
         .filter_map(|s| s.trim().parse().ok())
         .collect();
+    let depths: Vec<f64> = std::env::var("BEEBIT_NEEDLE_DEPTHS")
+        .unwrap_or_else(|_| "0.1,0.5,0.9".into())
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    let extra = std::env::var("BEEBIT_NEEDLE_ARGS").unwrap_or_default();
+    let llama_max: usize = std::env::var("BEEBIT_LLAMA_MAX_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
     let threads = std::env::var("BEEBIT_REGRESS_THREADS").unwrap_or_else(|_| "4".into());
     let llama = std::env::var("BEEBIT_LLAMA_COMPLETION").ok().map(PathBuf::from);
     let tmp = std::env::temp_dir().join(format!("beebit_needle_{}.txt", std::process::id()));
@@ -91,17 +101,24 @@ fn needle_in_a_haystack() {
         let a = arch(&g);
         let ms = model.to_string_lossy().into_owned();
         for &ctx in &ctxs {
-            for depth in [0.1, 0.5, 0.9] {
+            for &depth in &depths {
                 let prompt = haystack_prompt(&tok, &a, ctx - 64, depth);
                 let n_prompt = tok.encode(&prompt).len();
                 std::fs::write(&tmp, &prompt).unwrap();
                 let f = tmp.to_string_lossy().into_owned();
                 let c = ctx.to_string();
-                let (ok, out) = run(Path::new(BIN), &["run", "-m", &ms, "-f", &f, "-n", "48", "--temp", "0", "-c", &c, "-t", &threads, "--gpu-layers", "0"]);
+                let mut args = vec!["run", "-m", &ms, "-f", &f, "-n", "48", "--temp", "0", "-c", &c, "-t", &threads, "--gpu-layers", "0"];
+                args.extend(extra.split_whitespace());
+                let t0 = std::time::Instant::now();
+                let (ok, out) = run(Path::new(BIN), &args);
+                let secs = t0.elapsed().as_secs();
+                if std::env::var("BEEBIT_NEEDLE_VERBOSE").is_ok_and(|v| v == "1") {
+                    out.lines().filter(|l| l.contains("[BeeBit")).for_each(|l| eprintln!("  {l}"));
+                }
                 assert!(ok, "{name} ctx {ctx}: beebit failed:\n{}", &out[out.len().saturating_sub(2000)..]);
                 ran += 1;
                 let bee = out.contains(SECRET);
-                let lla = llama.as_ref().map(|l| {
+                let lla = llama.as_ref().filter(|_| ctx <= llama_max).map(|l| {
                     let (_, o) = run(l, &["-m", &ms, "-f", &f, "-n", "48", "--temp", "0", "-c", &c, "-t", &threads, "-ngl", "0", "-no-cnv", "--no-display-prompt", "--no-escape"]);
                     o.contains(SECRET)
                 });
@@ -110,7 +127,7 @@ fn needle_in_a_haystack() {
                 }
                 let mark = |b: bool| if b { "found" } else { "missed" };
                 rows.push(format!(
-                    "{name:<40} ctx {ctx:>6} ({n_prompt:>6} tok) depth {depth:.1}: BeeBit {}{}",
+                    "{name:<40} ctx {ctx:>6} ({n_prompt:>6} tok) depth {depth:.1}: BeeBit {} ({secs} s){}",
                     mark(bee),
                     lla.map(|l| format!(", llama.cpp {}", mark(l))).unwrap_or_default()
                 ));

@@ -1014,7 +1014,7 @@ impl Engine {
             && moe_params.is_none()
             && ram_budget_mb.is_some_and(|mb| mb < est_layer_mb + 64);
         let moe_store = match moe_params {
-            Some(ref p) => moe_expert_store(gguf, p, num_layers, ram_budget_mb)?,
+            Some(ref p) => moe_expert_store(gguf, p, num_layers, ram_budget_mb, (max_seq_len * cfg.kv_bytes_per_token()) as u64)?,
             None => None,
         };
 
@@ -3922,6 +3922,7 @@ fn moe_expert_store(
     p: &MoeParams,
     num_layers: usize,
     ram_budget_mb: Option<usize>,
+    kv_bytes: u64,
 ) -> io::Result<Option<Arc<ExpertStore>>> {
     const MB: u64 = 1024 * 1024;
     let mut expert_bytes = 0u64;
@@ -3970,25 +3971,41 @@ fn moe_expert_store(
         return Ok(Some(ExpertStore::open(&gguf.path, cache as usize)?));
     }
     let forced = std::env::var("BEEBIT_MOE_STREAM").is_ok_and(|v| v == "1");
-    // Tiles are about the GGUF size; keep 5% headroom for repacking and scratch.
-    let need = expert_bytes + rest;
-    let fits = need + need / 20 <= budget;
-    if fits && !forced {
-        return Ok(None);
-    }
     // One layer's worth of experts at minimum, so a batch never evicts what it is using.
     let min_cache = per_layer_max / p.n_expert.max(1) as u64 * p.n_used.max(1) as u64 * 2;
+    // Minus one layer of read-ahead staging (outside the cache) when read-ahead is on.
+    let staging = if std::env::var("BEEBIT_MOE_PREFETCH").is_ok_and(|v| v == "1") { per_layer_max } else { 0 };
+    let Some(planned) = moe_cache_plan(expert_bytes, rest, kv_bytes, budget, min_cache, staging, forced) else {
+        return Ok(None);
+    };
     let cache = match std::env::var("BEEBIT_MOE_CACHE_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
-        Some(mb) => mb * MB,
-        // Minus one layer of read-ahead staging (outside the cache) when read-ahead is on.
-        None => {
-            let staging = if std::env::var("BEEBIT_MOE_PREFETCH").is_ok_and(|v| v == "1") { per_layer_max } else { 0 };
-            budget.saturating_sub(rest + rest / 20 + 256 * MB + staging).min(expert_bytes)
-        }
-    }
-    .max(min_cache);
+        Some(mb) => (mb * MB).max(min_cache),
+        None => planned,
+    };
     crate::memory::return_large_frees_to_os();
     Ok(Some(ExpertStore::open(&gguf.path, cache as usize)?))
+}
+
+/// MoE memory plan: `None` keeps every expert in RAM, `Some(bytes)` streams experts with a cache of
+/// that size. Everything else the process holds counts against `budget`: the non-expert weights
+/// (`rest`, plus 5% for repacking and scratch), the KV cache for the whole context (`kv_bytes`),
+/// 256 MiB of working memory and any read-ahead `staging`.
+pub fn moe_cache_plan(
+    expert_bytes: u64,
+    rest: u64,
+    kv_bytes: u64,
+    budget: u64,
+    min_cache: u64,
+    staging: u64,
+    forced: bool,
+) -> Option<u64> {
+    const MB: u64 = 1024 * 1024;
+    let need = expert_bytes + rest;
+    if need + need / 20 + kv_bytes <= budget && !forced {
+        return None;
+    }
+    let held = rest + rest / 20 + kv_bytes + 256 * MB + staging;
+    Some(budget.saturating_sub(held).min(expert_bytes).max(min_cache))
 }
 
 thread_local! {

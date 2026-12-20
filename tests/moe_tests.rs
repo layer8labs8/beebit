@@ -688,3 +688,29 @@ fn write_moe_fixtures() {
 fn moe_flat_router_matches_reference() {
     check_against_reference(&flat_router(), "flatnorm");
 }
+
+/// The MoE memory plan counts the KV cache: a model whose weights fit, but not together with a long
+/// context, is streamed; the expert cache shrinks by the KV size; a short context changes nothing.
+#[test]
+fn moe_memory_plan_counts_the_kv_cache() {
+    use beebit::engine::moe_cache_plan;
+    const GB: u64 = 1 << 30;
+    const MB: u64 = 1 << 20;
+    // Qwen3-30B-A3B-like: 17.5 GB experts, 1 GB rest, 96 KiB KV per token, 16 GB budget.
+    let (experts, rest, budget, min) = (17 * GB + GB / 2, GB, 16 * GB, 64 * MB);
+    let kv = |tokens: u64| tokens * 96 * 1024;
+    let short = moe_cache_plan(experts, rest, kv(2048), budget, min, 0, false).unwrap();
+    let long = moe_cache_plan(experts, rest, kv(32768), budget, min, 0, false).unwrap();
+    assert_eq!(short - long, kv(32768) - kv(2048), "the cache gives up exactly the extra KV");
+    assert!(short + rest + kv(2048) + 256 * MB < budget + rest / 20 + 1);
+    assert!(long + rest + kv(32768) <= budget, "cache + weights + KV stay inside the budget");
+
+    // 12 GB of experts fits in 16 GB with a short context, not with a 40K one.
+    assert_eq!(moe_cache_plan(12 * GB, rest, kv(2048), budget, min, 0, false), None);
+    assert!(moe_cache_plan(12 * GB, rest, kv(40960), budget, min, 0, false).is_some());
+
+    // Never below the minimum cache, even when the KV alone is bigger than the budget.
+    assert_eq!(moe_cache_plan(experts, rest, 20 * GB, budget, min, 0, false), Some(min));
+    // Forced streaming streams even when everything fits.
+    assert!(moe_cache_plan(GB, rest, kv(2048), budget, min, 0, true).is_some());
+}

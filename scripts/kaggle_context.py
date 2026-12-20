@@ -10,6 +10,9 @@ Long-context check on one Kaggle machine: BeeBit vs llama.cpp, same files, same 
 5. Qwen3-30B-A3B at 32K on a simulated 16 GB PC: a balloon process holds the rest of the RAM, so
    BeeBit's automatic memory plan must fit experts + KV cache in 16 GB. BeeBit only.
 
+Each step can run as its own Kaggle session (JOB below: qwen3, qwen25, llama, bitnet, moe, moe16;
+"all" runs everything), so sessions run in parallel and one failure does not lose the rest.
+
 Results go to /kaggle/working/context_report.md and context_results.json, saved after each step.
 Source comes from the private `beebit-src` dataset; nothing runs on the user's machine.
 """
@@ -32,6 +35,7 @@ TMP = pathlib.Path("/tmp/beebit_ctx")
 MODELS = TMP / "models"
 MODELS.mkdir(parents=True, exist_ok=True)
 THREADS = os.cpu_count() or 4
+JOB = "all"
 HF = "https://huggingface.co"
 DENSE = {
     "Qwen3-1.7B-Q4_K_M.gguf": f"{HF}/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
@@ -182,6 +186,8 @@ def setup():
         run("curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal",
             env=env, timeout=600, check=True)
     run("cargo build --release --bin beebit", cwd=src, env=env, timeout=1800, check=True)
+    if JOB not in ("all", "qwen3"):
+        return src, env
     p = run("cargo test --release", cwd=src, env=env, timeout=3600)
     R["tests"] = {"passed": sum(int(x) for x in re.findall(r"test result: \w+\. (\d+) passed", p.stdout)),
                   "failed": sum(int(x) for x in re.findall(r"(\d+) failed", p.stdout))}
@@ -250,32 +256,8 @@ def ppl(bee, lbins, model, text, chunks):
     save()
 
 
-def main():
-    src, env = setup()
-    save()
-    bee = src / "target" / "release" / "beebit"
-    lbins = llama_cpp()
-    wt = download(f"{HF}/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip", TMP / "wt2.zip")
-    with zipfile.ZipFile(wt) as zf:
-        zf.extractall(TMP / "wt2")
-    wiki = next((TMP / "wt2").rglob("wiki.test.raw"))
-    for name, url in DENSE.items():
-        download(url, MODELS / name)
-    download(BITNET[1], MODELS / BITNET[0])
-    dense = list(DENSE)
-    llama = lbins["llama-completion"]
-
-    needle("dense 8K/16K", src, env, dense, "8192,16384", llama=llama)
-    needle("dense 32K", src, env, dense, "32768", depths="0.5", llama=llama)
-    needle("BitNet 2K/4K (BeeBit only)", src, env, [BITNET[0]], "2048,4096")
-    for name in dense:
-        ppl(bee, lbins, MODELS / name, wiki, 4)
-
-    moe = download(MOE[1], MODELS / MOE[0])
-    ppl(bee, lbins, moe, wiki, 2)
-    needle("Qwen3-30B-A3B 8K", src, env, [MOE[0]], "8192", llama=llama)
-
-    # Simulated 16 GB PC: hold the rest of the RAM in this process.
+def balloon_16gb():
+    """Simulated 16 GB PC: this process holds the rest of the RAM."""
     size_mb = meminfo("MemTotal") - 16 * 1024
     for _ in range(max(0, size_mb) // 1024):
         b = bytearray(1 << 30)
@@ -283,11 +265,44 @@ def main():
         BALLOON.append(b)
     R["moe16"]["balloon_mb"] = size_mb
     R["moe16"]["avail_mb_before"] = meminfo("MemAvailable")
-    peak = {}
-    p = needle("Qwen3-30B-A3B 32K on 16 GB", src, env, [MOE[0]], "32768", depths="0.5", peak=peak, timeout=5 * 3600)
-    R["moe16"].update({"peak_rss_mb": round(peak.get("mb", 0)), "rc": p.returncode,
-                       "swap_used_mb": meminfo("SwapTotal") - meminfo("SwapFree")})
+
+
+def main():
+    R["job"] = JOB
+    src, env = setup()
     save()
+    bee = src / "target" / "release" / "beebit"
+    lbins = llama_cpp()
+    llama = lbins["llama-completion"]
+    wiki = None
+    if JOB != "moe16":
+        wt = download(f"{HF}/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip", TMP / "wt2.zip")
+        with zipfile.ZipFile(wt) as zf:
+            zf.extractall(TMP / "wt2")
+        wiki = next((TMP / "wt2").rglob("wiki.test.raw"))
+    jobs = {"qwen3": "Qwen3-1.7B-Q4_K_M.gguf", "qwen25": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+            "llama": "Llama-3.2-1B-Instruct-Q4_K_M.gguf"}
+    for job, name in jobs.items():
+        if JOB in ("all", job):
+            download(DENSE[name], MODELS / name)
+            needle(f"{name} 8K/16K", src, env, [name], "8192,16384", llama=llama)
+            needle(f"{name} 32K", src, env, [name], "32768", depths="0.5", llama=llama)
+            ppl(bee, lbins, MODELS / name, wiki, 4)
+    if JOB in ("all", "bitnet"):
+        download(BITNET[1], MODELS / BITNET[0])
+        needle("BitNet 2K/4K (BeeBit only)", src, env, [BITNET[0]], "2048,4096")
+    if JOB in ("all", "moe"):
+        moe = download(MOE[1], MODELS / MOE[0])
+        ppl(bee, lbins, moe, wiki, 2)
+        needle("Qwen3-30B-A3B 8K", src, env, [MOE[0]], "8192", llama=llama)
+    if JOB in ("all", "moe16"):
+        download(MOE[1], MODELS / MOE[0])
+        balloon_16gb()
+        peak = {}
+        p = needle("Qwen3-30B-A3B 32K on 16 GB", src, env, [MOE[0]], "32768", depths="0.5", peak=peak, timeout=5 * 3600)
+        R["moe16"].update({"peak_rss_mb": round(peak.get("mb", 0)), "rc": p.returncode,
+                           "swap_used_mb": meminfo("SwapTotal") - meminfo("SwapFree")})
+        save()
     log("done")
 
 

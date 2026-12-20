@@ -36,6 +36,8 @@ MODELS = TMP / "models"
 MODELS.mkdir(parents=True, exist_ok=True)
 THREADS = os.cpu_count() or 4
 JOB = "all"
+DO_PPL = True
+NEEDLE_TEXT = None
 HF = "https://huggingface.co"
 DENSE = {
     "Qwen3-1.7B-Q4_K_M.gguf": f"{HF}/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
@@ -146,7 +148,7 @@ def save():
          f"Machine: {R['machine'].get('cpu')}, {R['machine'].get('vcpus')} vCPU, {R['machine'].get('ram_mb')} MB RAM, "
          f"`-t {THREADS}`. BeeBit commit {R['versions'].get('beebit_commit')}, llama.cpp {R['versions'].get('llama.cpp')}. "
          f"Tests: {R['tests']}.", "", "## Needle in a haystack", "",
-         "One sentence with a secret number at the given depth of a long text (The Rust Book), greedy answer, "
+         "One sentence with a secret number at the given depth of a long text (WikiText-2 test lines), greedy answer, "
          "both engines get the same formatted prompt file.", ""]
     for group, g in R["needle"].items():
         L += [f"### {group}", "", "```", *g.get("rows", []), "```", f"result: {g.get('result')}", ""]
@@ -219,7 +221,7 @@ def llama_cpp():
 def needle(group, src, env, models, ctx, depths="0.1,0.5,0.9", llama=None, llama_max=None, peak=None, timeout=4 * 3600):
     e = dict(env, BEEBIT_MODELS_DIR=str(MODELS), BEEBIT_NEEDLE_MODELS=",".join(models), BEEBIT_NEEDLE_CTX=ctx,
              BEEBIT_NEEDLE_DEPTHS=depths, BEEBIT_REGRESS_THREADS=str(THREADS), BEEBIT_NEEDLE_VERBOSE="1",
-             LD_LIBRARY_PATH=os.environ.get("LD_LIBRARY_PATH", ""))
+             LD_LIBRARY_PATH=os.environ.get("LD_LIBRARY_PATH", ""), BEEBIT_NEEDLE_TEXT=str(NEEDLE_TEXT))
     if llama:
         e["BEEBIT_LLAMA_COMPLETION"] = str(llama)
     if llama_max:
@@ -274,12 +276,12 @@ def main():
     bee = src / "target" / "release" / "beebit"
     lbins = llama_cpp()
     llama = lbins["llama-completion"]
-    wiki = None
-    if JOB != "moe16":
-        wt = download(f"{HF}/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip", TMP / "wt2.zip")
-        with zipfile.ZipFile(wt) as zf:
-            zf.extractall(TMP / "wt2")
-        wiki = next((TMP / "wt2").rglob("wiki.test.raw"))
+    global NEEDLE_TEXT
+    wt = download(f"{HF}/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip", TMP / "wt2.zip")
+    with zipfile.ZipFile(wt) as zf:
+        zf.extractall(TMP / "wt2")
+    wiki = next((TMP / "wt2").rglob("wiki.test.raw"))
+    NEEDLE_TEXT = wiki
     jobs = {"qwen3": "Qwen3-1.7B-Q4_K_M.gguf", "qwen25": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
             "llama": "Llama-3.2-1B-Instruct-Q4_K_M.gguf"}
     for job, name in jobs.items():
@@ -287,13 +289,15 @@ def main():
             download(DENSE[name], MODELS / name)
             needle(f"{name} 8K/16K", src, env, [name], "8192,16384", llama=llama)
             needle(f"{name} 32K", src, env, [name], "32768", depths="0.5", llama=llama)
-            ppl(bee, lbins, MODELS / name, wiki, 4)
+            if DO_PPL:
+                ppl(bee, lbins, MODELS / name, wiki, 4)
     if JOB in ("all", "bitnet"):
         download(BITNET[1], MODELS / BITNET[0])
         needle("BitNet 2K/4K (BeeBit only)", src, env, [BITNET[0]], "2048,4096")
     if JOB in ("all", "moe"):
         moe = download(MOE[1], MODELS / MOE[0])
-        ppl(bee, lbins, moe, wiki, 2)
+        if DO_PPL:
+            ppl(bee, lbins, moe, wiki, 2)
         needle("Qwen3-30B-A3B 8K", src, env, [MOE[0]], "8192", llama=llama)
     if JOB in ("all", "moe16"):
         download(MOE[1], MODELS / MOE[0])

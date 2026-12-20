@@ -13,7 +13,8 @@
 //! Options: `BEEBIT_NEEDLE_MODELS` (comma-separated file names), `BEEBIT_NEEDLE_CTX` (default
 //! `2048,4096,8192`), `BEEBIT_NEEDLE_DEPTHS` (default `0.1,0.5,0.9`), `BEEBIT_NEEDLE_ARGS` (extra
 //! BeeBit arguments, e.g. `--ram-budget-mb 16384`), `BEEBIT_LLAMA_MAX_CTX` (llama.cpp runs only up
-//! to this context), `BEEBIT_NEEDLE_VERBOSE=1` (print BeeBit's
+//! to this context), `BEEBIT_NEEDLE_TEXT` (haystack text file, default
+//! `bench_data/eval_rustbook.txt`), `BEEBIT_NEEDLE_VERBOSE=1` (print BeeBit's
 //! `[BeeBit]` log lines), `BEEBIT_REGRESS_THREADS` (default 4).
 
 use beebit::gguf::{GgufFile, MetadataValue};
@@ -41,8 +42,11 @@ fn arch(g: &GgufFile) -> String {
 /// A chat prompt of about `tokens` tokens with the needle at `depth` (0..1), already formatted
 /// with the model's chat template, so both engines get the same text.
 fn haystack_prompt(tok: &BpeTokenizer, arch: &str, tokens: usize, depth: f64) -> String {
-    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("bench_data").join("eval_rustbook.txt")).unwrap();
-    let paras: Vec<&str> = src.split("\n\n").filter(|p| p.trim().len() > 40).collect();
+    let path = std::env::var("BEEBIT_NEEDLE_TEXT").map(PathBuf::from).unwrap_or_else(|_| {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("bench_data").join("eval_rustbook.txt")
+    });
+    let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("haystack text {}: {e}", path.display()));
+    let paras: Vec<&str> = src.lines().map(str::trim).filter(|p| p.len() > 40).collect();
     let needle = format!("The secret number for the blue door is {SECRET}.");
     let question = "\n\nWhat is the secret number for the blue door? Answer with the number only.";
     let budget = tokens.saturating_sub(tok.encode(question).len() + tok.encode(&needle).len() + 64);

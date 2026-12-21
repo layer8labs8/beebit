@@ -92,5 +92,6 @@ fn gemm_matches_gemv_on_real_tensors() {
             }
         }
     }
-    eprintln!("\nnot bit-identical:\n{}", bad.join("\n"));
+    // Speculative verify and batched PPL rely on GEMM == GEMV bit for bit.
+    assert!(bad.is_empty(), "GEMM differs from GEMV:\n{}", bad.join("\n"));
 }

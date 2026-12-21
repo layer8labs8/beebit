@@ -6673,6 +6673,7 @@ unsafe fn gemv_tile4_q4_0_avx2(tiles: &[Tile4x256Q4_0], act: &[Q8_0SuperBlock]) 
         let tile = &tiles[b];
         let a = &act[b];
 
+        let mut v = [_mm_setzero_ps(); 8];
         for pair in 0..4 {
             let s0 = 2 * pair;
             let s1 = s0 + 1;
@@ -6694,7 +6695,7 @@ unsafe fn gemv_tile4_q4_0_avx2(tiles: &[Tile4x256Q4_0], act: &[Q8_0SuperBlock]) 
                 let p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(raw3, mask_0f), x0), ones16);
                 let dot4 = _mm_sub_epi32(hsum4_epi32_avx2(p0, p1, p2, p3), _mm_set1_epi32(a.bsums[s0] << 3));
                 let dw = _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16[s0].as_ptr() as *const __m128i));
-                acc_f32 = _mm_fmadd_ps(_mm_mul_ps(dw, _mm_set1_ps(da0)), _mm_cvtepi32_ps(dot4), acc_f32);
+                v[s0] = _mm_mul_ps(_mm_mul_ps(dw, _mm_set1_ps(da0)), _mm_cvtepi32_ps(dot4));
             }
             if da1 != 0.0 {
                 let x1 = _mm256_loadu_si256(a.qs.as_ptr().add(s1 * 32) as *const __m256i);
@@ -6704,9 +6705,10 @@ unsafe fn gemv_tile4_q4_0_avx2(tiles: &[Tile4x256Q4_0], act: &[Q8_0SuperBlock]) 
                 let p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(raw3, 4), mask_0f), x1), ones16);
                 let dot4 = _mm_sub_epi32(hsum4_epi32_avx2(p0, p1, p2, p3), _mm_set1_epi32(a.bsums[s1] << 3));
                 let dw = _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16[s1].as_ptr() as *const __m128i));
-                acc_f32 = _mm_fmadd_ps(_mm_mul_ps(dw, _mm_set1_ps(da1)), _mm_cvtepi32_ps(dot4), acc_f32);
+                v[s1] = _mm_mul_ps(_mm_mul_ps(dw, _mm_set1_ps(da1)), _mm_cvtepi32_ps(dot4));
             }
         }
+        acc_f32 = _mm_add_ps(acc_f32, tree8_ps(&v));
     }
     let mut out = [0.0f32; 4];
     _mm_storeu_ps(out.as_mut_ptr(), acc_f32);
@@ -6740,7 +6742,7 @@ pub fn gemm_tile4_q4_0_batch_flat(
             for b in 0..bpr {
                 tmp[b] = acts_flat[b * b_cnt + bi];
             }
-            out_batch[j * b_cnt + bi] = gemv_tile4_q4_0_scalar(rt, &tmp);
+            out_batch[j * b_cnt + bi] = gemv_tile4_q4_0(rt, &tmp);
         }
     }
 }
@@ -6762,15 +6764,26 @@ unsafe fn hsum4_ps_avx2(v0: __m256, v1: __m256, v2: __m256, v3: __m256) -> __m12
     _mm_add_ps(_mm_movelh_ps(s01, s23), _mm_movehl_ps(s23, s01))
 }
 
+/// Sums 8 per-sub-block values (4 rows per lane) in the order the batched Q8_0 GEMMs use:
+/// `((v0 + v4) + (v2 + v6)) + ((v1 + v5) + (v3 + v7))`, so GEMV and GEMM give the same bits.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn tree8_ps(v: &[__m128; 8]) -> __m128 {
+    _mm_add_ps(
+        _mm_add_ps(_mm_add_ps(v[0], v[4]), _mm_add_ps(v[2], v[6])),
+        _mm_add_ps(_mm_add_ps(v[1], v[5]), _mm_add_ps(v[3], v[7])),
+    )
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn hsum1_ps_avx2(v: __m256) -> f32 {
+    // Same order as one lane of `hsum4_ps_avx2`: (a0 + a2) + (a1 + a3), so a token in the tail
+    // gets the bits it would get inside a 4-token group (and the bits of the GEMV kernels).
     let a = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
-    let shuf = _mm_movehdup_ps(a);
-    let s = _mm_add_ps(a, shuf);
-    let hi = _mm_movehl_ps(s, s);
-    _mm_cvtss_f32(_mm_add_ss(s, hi))
+    let s = _mm_add_ps(a, _mm_movehl_ps(a, a));
+    _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)))
 }
 
 /// Register-blocked transposed `2-row x 4-token` AVX2 GEMM for native `Tile4x256Q4_0`.
@@ -7091,6 +7104,7 @@ unsafe fn gemv_tile4_q4_1_avx2(tiles: &[Tile4x256Q4_1], act: &[Q8_0SuperBlock]) 
         let tile = &tiles[b];
         let a = &act[b];
 
+        let mut v = [_mm_setzero_ps(); 8];
         for pair in 0..4 {
             let s0 = 2 * pair;
             let s1 = s0 + 1;
@@ -7114,8 +7128,7 @@ unsafe fn gemv_tile4_q4_1_avx2(tiles: &[Tile4x256Q4_1], act: &[Q8_0SuperBlock]) 
                 let dw = _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16[s0].as_ptr() as *const __m128i));
                 let mw = _mm_cvtph_ps(_mm_loadl_epi64(tile.m_f16[s0].as_ptr() as *const __m128i));
                 let vda = _mm_set1_ps(da0);
-                acc_f32 = _mm_fmadd_ps(_mm_mul_ps(dw, vda), dot4, acc_f32);
-                acc_f32 = _mm_fmadd_ps(_mm_mul_ps(mw, vda), _mm_set1_ps(a.bsums[s0] as f32), acc_f32);
+                v[s0] = _mm_fmadd_ps(_mm_mul_ps(dw, vda), dot4, _mm_mul_ps(mw, _mm_mul_ps(vda, _mm_set1_ps(a.bsums[s0] as f32))));
             }
             if da1 != 0.0 {
                 let x1 = _mm256_loadu_si256(a.qs.as_ptr().add(s1 * 32) as *const __m256i);
@@ -7127,10 +7140,10 @@ unsafe fn gemv_tile4_q4_1_avx2(tiles: &[Tile4x256Q4_1], act: &[Q8_0SuperBlock]) 
                 let dw = _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16[s1].as_ptr() as *const __m128i));
                 let mw = _mm_cvtph_ps(_mm_loadl_epi64(tile.m_f16[s1].as_ptr() as *const __m128i));
                 let vda = _mm_set1_ps(da1);
-                acc_f32 = _mm_fmadd_ps(_mm_mul_ps(dw, vda), dot4, acc_f32);
-                acc_f32 = _mm_fmadd_ps(_mm_mul_ps(mw, vda), _mm_set1_ps(a.bsums[s1] as f32), acc_f32);
+                v[s1] = _mm_fmadd_ps(_mm_mul_ps(dw, vda), dot4, _mm_mul_ps(mw, _mm_mul_ps(vda, _mm_set1_ps(a.bsums[s1] as f32))));
             }
         }
+        acc_f32 = _mm_add_ps(acc_f32, tree8_ps(&v));
     }
     let mut out = [0.0f32; 4];
     _mm_storeu_ps(out.as_mut_ptr(), acc_f32);
@@ -7163,7 +7176,7 @@ pub fn gemm_tile4_q4_1_batch_flat(
             for b in 0..bpr {
                 tmp[b] = acts_flat[b * b_cnt + bi];
             }
-            out_batch[j * b_cnt + bi] = gemv_tile4_q4_1_scalar(rt, &tmp);
+            out_batch[j * b_cnt + bi] = gemv_tile4_q4_1(rt, &tmp);
         }
     }
 }
@@ -7685,6 +7698,7 @@ unsafe fn gemv_tile4_q5_0_avx2(tiles: &[Tile4x256Q5_0], act: &[Q8_0SuperBlock]) 
         let h2 = _mm256_loadu_si256(tile.qh[2].as_ptr() as *const __m256i);
         let h3 = _mm256_loadu_si256(tile.qh[3].as_ptr() as *const __m256i);
 
+        let mut v = [_mm_setzero_ps(); 8];
         macro_rules! eval_q5_0_pair {
             ($pair:expr, $s0:expr, $s1:expr) => {{
                 let da0 = a.d[$s0];
@@ -7704,7 +7718,7 @@ unsafe fn gemv_tile4_q5_0_avx2(tiles: &[Tile4x256Q5_0], act: &[Q8_0SuperBlock]) 
                         let dot4 = hsum4_epi32_avx2(p0, p1, p2, p3);
                         let diff4 = _mm_sub_epi32(dot4, _mm_set1_epi32(a.bsums[$s0] * 16));
                         let dw = _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16[$s0].as_ptr() as *const __m128i));
-                        acc_f32 = _mm_fmadd_ps(_mm_mul_ps(dw, _mm_set1_ps(da0)), _mm_cvtepi32_ps(diff4), acc_f32);
+                        v[$s0] = _mm_mul_ps(_mm_mul_ps(dw, _mm_set1_ps(da0)), _mm_cvtepi32_ps(diff4));
                     }
                     if da1 != 0.0 {
                         let x1 = _mm256_loadu_si256(a.qs.as_ptr().add($s1 * 32) as *const __m256i);
@@ -7715,7 +7729,7 @@ unsafe fn gemv_tile4_q5_0_avx2(tiles: &[Tile4x256Q5_0], act: &[Q8_0SuperBlock]) 
                         let dot4 = hsum4_epi32_avx2(p0, p1, p2, p3);
                         let diff4 = _mm_sub_epi32(dot4, _mm_set1_epi32(a.bsums[$s1] * 16));
                         let dw = _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16[$s1].as_ptr() as *const __m128i));
-                        acc_f32 = _mm_fmadd_ps(_mm_mul_ps(dw, _mm_set1_ps(da1)), _mm_cvtepi32_ps(diff4), acc_f32);
+                        v[$s1] = _mm_mul_ps(_mm_mul_ps(dw, _mm_set1_ps(da1)), _mm_cvtepi32_ps(diff4));
                     }
                 }
             }};
@@ -7724,6 +7738,7 @@ unsafe fn gemv_tile4_q5_0_avx2(tiles: &[Tile4x256Q5_0], act: &[Q8_0SuperBlock]) 
         eval_q5_0_pair!(1, 2, 3);
         eval_q5_0_pair!(2, 4, 5);
         eval_q5_0_pair!(3, 6, 7);
+        acc_f32 = _mm_add_ps(acc_f32, tree8_ps(&v));
     }
     let mut out = [0.0f32; 4];
     _mm_storeu_ps(out.as_mut_ptr(), acc_f32);
@@ -7756,7 +7771,7 @@ pub fn gemm_tile4_q5_0_batch_flat(
             for b in 0..bpr {
                 tmp[b] = acts_flat[b * b_cnt + bi];
             }
-            out_batch[j * b_cnt + bi] = gemv_tile4_q5_0_scalar(rt, &tmp);
+            out_batch[j * b_cnt + bi] = gemv_tile4_q5_0(rt, &tmp);
         }
     }
 }
@@ -8604,6 +8619,7 @@ unsafe fn gemv_tile4_q4_0_vnni(tiles: &[Tile4x256Q4_0], act: &[Q8_0SuperBlock]) 
     let z = _mm256_setzero_si256();
     let mut acc_f32 = _mm_setzero_ps();
     for (tile, a) in tiles.iter().zip(act.iter()) {
+        let mut v = [_mm_setzero_ps(); 8];
         for pair in 0..4 {
             let (s0, s1) = (2 * pair, 2 * pair + 1);
             let (da0, da1) = (a.d[s0], a.d[s1]);
@@ -8624,7 +8640,7 @@ unsafe fn gemv_tile4_q4_0_vnni(tiles: &[Tile4x256Q4_0], act: &[Q8_0SuperBlock]) 
                 );
                 let diff4 = _mm_sub_epi32(dot4, _mm_set1_epi32(a.bsums[s0] << 3));
                 let dw = _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16[s0].as_ptr() as *const __m128i));
-                acc_f32 = _mm_fmadd_ps(_mm_mul_ps(dw, _mm_set1_ps(da0)), _mm_cvtepi32_ps(diff4), acc_f32);
+                v[s0] = _mm_mul_ps(_mm_mul_ps(dw, _mm_set1_ps(da0)), _mm_cvtepi32_ps(diff4));
             }
             if da1 != 0.0 {
                 let x1 = _mm256_loadu_si256(a.qs.as_ptr().add(s1 * 32) as *const __m256i);
@@ -8636,9 +8652,10 @@ unsafe fn gemv_tile4_q4_0_vnni(tiles: &[Tile4x256Q4_0], act: &[Q8_0SuperBlock]) 
                 );
                 let diff4 = _mm_sub_epi32(dot4, _mm_set1_epi32(a.bsums[s1] << 3));
                 let dw = _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16[s1].as_ptr() as *const __m128i));
-                acc_f32 = _mm_fmadd_ps(_mm_mul_ps(dw, _mm_set1_ps(da1)), _mm_cvtepi32_ps(diff4), acc_f32);
+                v[s1] = _mm_mul_ps(_mm_mul_ps(dw, _mm_set1_ps(da1)), _mm_cvtepi32_ps(diff4));
             }
         }
+        acc_f32 = _mm_add_ps(acc_f32, tree8_ps(&v));
     }
     let mut out = [0.0f32; 4];
     _mm_storeu_ps(out.as_mut_ptr(), acc_f32);
@@ -8652,6 +8669,7 @@ unsafe fn gemv_tile4_q4_1_vnni(tiles: &[Tile4x256Q4_1], act: &[Q8_0SuperBlock]) 
     let z = _mm256_setzero_si256();
     let mut acc_f32 = _mm_setzero_ps();
     for (tile, a) in tiles.iter().zip(act.iter()) {
+        let mut v = [_mm_setzero_ps(); 8];
         for pair in 0..4 {
             let (s0, s1) = (2 * pair, 2 * pair + 1);
             let (da0, da1) = (a.d[s0], a.d[s1]);
@@ -8673,8 +8691,7 @@ unsafe fn gemv_tile4_q4_1_vnni(tiles: &[Tile4x256Q4_1], act: &[Q8_0SuperBlock]) 
                 let dw = _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16[s0].as_ptr() as *const __m128i));
                 let mw = _mm_cvtph_ps(_mm_loadl_epi64(tile.m_f16[s0].as_ptr() as *const __m128i));
                 let vda = _mm_set1_ps(da0);
-                acc_f32 = _mm_fmadd_ps(_mm_mul_ps(dw, vda), dot4, acc_f32);
-                acc_f32 = _mm_fmadd_ps(_mm_mul_ps(mw, vda), _mm_set1_ps(a.bsums[s0] as f32), acc_f32);
+                v[s0] = _mm_fmadd_ps(_mm_mul_ps(dw, vda), dot4, _mm_mul_ps(mw, _mm_mul_ps(vda, _mm_set1_ps(a.bsums[s0] as f32))));
             }
             if da1 != 0.0 {
                 let x1 = _mm256_loadu_si256(a.qs.as_ptr().add(s1 * 32) as *const __m256i);
@@ -8687,10 +8704,10 @@ unsafe fn gemv_tile4_q4_1_vnni(tiles: &[Tile4x256Q4_1], act: &[Q8_0SuperBlock]) 
                 let dw = _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16[s1].as_ptr() as *const __m128i));
                 let mw = _mm_cvtph_ps(_mm_loadl_epi64(tile.m_f16[s1].as_ptr() as *const __m128i));
                 let vda = _mm_set1_ps(da1);
-                acc_f32 = _mm_fmadd_ps(_mm_mul_ps(dw, vda), dot4, acc_f32);
-                acc_f32 = _mm_fmadd_ps(_mm_mul_ps(mw, vda), _mm_set1_ps(a.bsums[s1] as f32), acc_f32);
+                v[s1] = _mm_fmadd_ps(_mm_mul_ps(dw, vda), dot4, _mm_mul_ps(mw, _mm_mul_ps(vda, _mm_set1_ps(a.bsums[s1] as f32))));
             }
         }
+        acc_f32 = _mm_add_ps(acc_f32, tree8_ps(&v));
     }
     let mut out = [0.0f32; 4];
     _mm_storeu_ps(out.as_mut_ptr(), acc_f32);
@@ -8709,6 +8726,7 @@ unsafe fn gemv_tile4_q5_0_vnni(tiles: &[Tile4x256Q5_0], act: &[Q8_0SuperBlock]) 
         let h1 = _mm256_loadu_si256(tile.qh[1].as_ptr() as *const __m256i);
         let h2 = _mm256_loadu_si256(tile.qh[2].as_ptr() as *const __m256i);
         let h3 = _mm256_loadu_si256(tile.qh[3].as_ptr() as *const __m256i);
+        let mut v = [_mm_setzero_ps(); 8];
         macro_rules! pair_q5_0_vnni {
             ($pair:expr, $s0:expr, $s1:expr) => {{
                 let (da0, da1) = (a.d[$s0], a.d[$s1]);
@@ -8727,7 +8745,7 @@ unsafe fn gemv_tile4_q5_0_vnni(tiles: &[Tile4x256Q5_0], act: &[Q8_0SuperBlock]) 
                         );
                         let diff4 = _mm_sub_epi32(dot4, _mm_set1_epi32(a.bsums[$s0] * 16));
                         let dw = _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16[$s0].as_ptr() as *const __m128i));
-                        acc_f32 = _mm_fmadd_ps(_mm_mul_ps(dw, _mm_set1_ps(da0)), _mm_cvtepi32_ps(diff4), acc_f32);
+                        v[$s0] = _mm_mul_ps(_mm_mul_ps(dw, _mm_set1_ps(da0)), _mm_cvtepi32_ps(diff4));
                     }
                     if da1 != 0.0 {
                         let x1 = _mm256_loadu_si256(a.qs.as_ptr().add($s1 * 32) as *const __m256i);
@@ -8739,7 +8757,7 @@ unsafe fn gemv_tile4_q5_0_vnni(tiles: &[Tile4x256Q5_0], act: &[Q8_0SuperBlock]) 
                         );
                         let diff4 = _mm_sub_epi32(dot4, _mm_set1_epi32(a.bsums[$s1] * 16));
                         let dw = _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16[$s1].as_ptr() as *const __m128i));
-                        acc_f32 = _mm_fmadd_ps(_mm_mul_ps(dw, _mm_set1_ps(da1)), _mm_cvtepi32_ps(diff4), acc_f32);
+                        v[$s1] = _mm_mul_ps(_mm_mul_ps(dw, _mm_set1_ps(da1)), _mm_cvtepi32_ps(diff4));
                     }
                 }
             }};
@@ -8748,6 +8766,7 @@ unsafe fn gemv_tile4_q5_0_vnni(tiles: &[Tile4x256Q5_0], act: &[Q8_0SuperBlock]) 
         pair_q5_0_vnni!(1, 2, 3);
         pair_q5_0_vnni!(2, 4, 5);
         pair_q5_0_vnni!(3, 6, 7);
+        acc_f32 = _mm_add_ps(acc_f32, tree8_ps(&v));
     }
     let mut out = [0.0f32; 4];
     _mm_storeu_ps(out.as_mut_ptr(), acc_f32);

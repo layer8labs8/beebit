@@ -37,6 +37,7 @@ MODELS.mkdir(parents=True, exist_ok=True)
 THREADS = os.cpu_count() or 4
 JOB = "all"
 DO_PPL = True
+PPL_ONLY = False  # True: skip the needle runs, measure only PPL at 4096
 NEEDLE_TEXT = None
 HF = "https://huggingface.co"
 DENSE = {
@@ -309,8 +310,9 @@ def main():
     for job, name in jobs.items():
         if JOB in ("all", job):
             download(DENSE[name], MODELS / name)
-            needle(f"{name} 8K/16K", src, env, [name], "8192,16384", llama=llama)
-            needle(f"{name} 32K", src, env, [name], "32768", depths="0.5", llama=llama)
+            if not PPL_ONLY:
+                needle(f"{name} 8K/16K", src, env, [name], "8192,16384", llama=llama)
+                needle(f"{name} 32K", src, env, [name], "32768", depths="0.5", llama=llama)
             if DO_PPL:
                 ppl(bee, lbins, MODELS / name, wiki, 4)
     # Families/sizes not covered above: needle at 4K/8K/16K plus PPL at 4096, each vs llama.cpp.
@@ -320,7 +322,8 @@ def main():
         if JOB in ("all", "more", job):
             download(DENSE[name], MODELS / name)
             gen = 400 if job == "deepseek" else 48  # R1 thinks before it answers
-            needle(f"{name} 4K/8K/16K", src, env, [name], "4096,8192,16384", llama=llama, gen=gen)
+            if not PPL_ONLY:
+                needle(f"{name} 4K/8K/16K", src, env, [name], "4096,8192,16384", llama=llama, gen=gen)
             if DO_PPL:
                 ppl(bee, lbins, MODELS / name, wiki, 4)
     if JOB in ("all", "bitnet"):

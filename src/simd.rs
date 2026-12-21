@@ -9147,8 +9147,11 @@ fn iq2_parts<const F: u8, const N: usize>(t: &Tile4x256IQ2<F, N>, r: usize, ib: 
         0 => {
             let aux = u32::from_le_bytes([b[ib * 8 + 4], b[ib * 8 + 5], b[ib * 8 + 6], b[ib * 8 + 7]]);
             for l in 0..4 {
-                g[l] = IQ2XXS_GRID[b[ib * 8 + l] as usize];
-                mask |= (KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize] as u32) << (8 * l);
+                // SAFETY: u8 index into a 256-entry table; 7-bit index into a 128-entry table.
+                unsafe {
+                    g[l] = *IQ2XXS_GRID.get_unchecked(b[ib * 8 + l] as usize);
+                    mask |= (*KSIGNS_IQ2XS.get_unchecked(((aux >> (7 * l)) & 127) as usize) as u32) << (8 * l);
+                }
             }
             let s = (2 * (aux >> 28) + 1) as u8;
             sc = [s, s];
@@ -9156,14 +9159,19 @@ fn iq2_parts<const F: u8, const N: usize>(t: &Tile4x256IQ2<F, N>, r: usize, ib: 
         1 => {
             for l in 0..4 {
                 let v = u16::from_le_bytes([b[ib * 8 + 2 * l], b[ib * 8 + 2 * l + 1]]);
-                g[l] = IQ2XS_GRID[(v & 511) as usize];
-                mask |= (KSIGNS_IQ2XS[(v >> 9) as usize] as u32) << (8 * l);
+                // SAFETY: 9-bit index into a 512-entry table; 7-bit index into a 128-entry table.
+                unsafe {
+                    g[l] = *IQ2XS_GRID.get_unchecked((v & 511) as usize);
+                    mask |= (*KSIGNS_IQ2XS.get_unchecked((v >> 9) as usize) as u32) << (8 * l);
+                }
             }
             sc = [2 * (b[64 + ib] & 15) + 1, 2 * (b[64 + ib] >> 4) + 1];
         }
         _ => {
             for l in 0..4 {
-                g[l] = IQ2S_GRID[b[ib * 4 + l] as usize | ((((b[64 + ib] >> (2 * l)) & 3) as usize) << 8)];
+                let idx = b[ib * 4 + l] as usize | ((((b[64 + ib] >> (2 * l)) & 3) as usize) << 8);
+                // SAFETY: 10-bit index into a 1024-entry table.
+                g[l] = unsafe { *IQ2S_GRID.get_unchecked(idx) };
             }
             mask = u32::from_le_bytes([b[32 + ib * 4], b[33 + ib * 4], b[34 + ib * 4], b[35 + ib * 4]]);
             sc = [2 * (b[72 + ib] & 15) + 1, 2 * (b[72 + ib] >> 4) + 1];
@@ -9227,9 +9235,38 @@ pub fn gemv_tile4_iq2<const F: u8, const N: usize>(tiles: &[Tile4x256IQ2<F, N>],
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn iq2_decode<const F: u8, const N: usize>(t: &Tile4x256IQ2<F, N>, r: usize, ib: usize) -> (__m256i, __m256i, __m256i) {
-    let (g, mask, sc) = iq2_parts(t, r, ib);
-    let gv = _mm256_setr_epi64x(g[0] as i64, g[1] as i64, g[2] as i64, g[3] as i64);
-    (gv, iq_sign_pm1(mask), scale_pair_epi16(sc[0] as i16, sc[1] as i16))
+    use crate::iq_tables::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
+    let b = &t.body[r];
+    let p = b.as_ptr();
+    let ks = |i: u32| *KSIGNS_IQ2XS.get_unchecked(i as usize) as u32;
+    let (gv, mask, sc) = match F {
+        0 => {
+            let aux = u32::from_le_bytes([b[ib * 8 + 4], b[ib * 8 + 5], b[ib * 8 + 6], b[ib * 8 + 7]]);
+            let idx = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((p.add(ib * 8) as *const i32).read_unaligned()));
+            let gv = _mm256_i32gather_epi64::<8>(IQ2XXS_GRID.as_ptr() as *const i64, idx);
+            let mask = ks(aux & 127) | ks((aux >> 7) & 127) << 8 | ks((aux >> 14) & 127) << 16 | ks((aux >> 21) & 127) << 24;
+            let s = (2 * (aux >> 28) + 1) as i16;
+            (gv, mask, [s, s])
+        }
+        1 => {
+            let v = _mm_cvtepu16_epi32(_mm_loadl_epi64(p.add(ib * 8) as *const __m128i));
+            let gv = _mm256_i32gather_epi64::<8>(IQ2XS_GRID.as_ptr() as *const i64, _mm_and_si128(v, _mm_set1_epi32(511)));
+            let hi = |l: usize| (b[ib * 8 + 2 * l + 1] >> 1) as u32;
+            let mask = ks(hi(0)) | ks(hi(1)) << 8 | ks(hi(2)) << 16 | ks(hi(3)) << 24;
+            let sc = b[64 + ib];
+            (gv, mask, [(2 * (sc & 15) + 1) as i16, (2 * (sc >> 4) + 1) as i16])
+        }
+        _ => {
+            let lo = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((p.add(ib * 4) as *const i32).read_unaligned()));
+            let hb = _mm_srlv_epi32(_mm_set1_epi32(b[64 + ib] as i32), _mm_setr_epi32(0, 2, 4, 6));
+            let idx = _mm_or_si128(lo, _mm_slli_epi32(_mm_and_si128(hb, _mm_set1_epi32(3)), 8));
+            let gv = _mm256_i32gather_epi64::<8>(IQ2S_GRID.as_ptr() as *const i64, idx);
+            let mask = u32::from_le_bytes([b[32 + ib * 4], b[33 + ib * 4], b[34 + ib * 4], b[35 + ib * 4]]);
+            let sc = b[72 + ib];
+            (gv, mask, [(2 * (sc & 15) + 1) as i16, (2 * (sc >> 4) + 1) as i16])
+        }
+    };
+    (gv, iq_sign_pm1(mask), scale_pair_epi16(sc[0], sc[1]))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -9336,10 +9373,13 @@ unsafe fn gemm_tile4_iq2_batch_flat_avx2<const F: u8, const N: usize>(
 #[inline(always)]
 fn iq3_grid<const S: bool>(t: &Tile4x256IQ3<S>, r: usize, ib: usize, k: usize) -> u32 {
     let q = t.qs[r][ib * 8 + k] as usize;
-    if S {
-        crate::iq_tables::IQ3S_GRID[q | ((((t.qh[r][ib] >> k) & 1) as usize) << 8)]
-    } else {
-        crate::iq_tables::IQ3XXS_GRID[q]
+    // SAFETY: `q < 256` and the high bit adds at most 256, inside the 256/512-entry tables.
+    unsafe {
+        if S {
+            *crate::iq_tables::IQ3S_GRID.get_unchecked(q | ((((t.qh[r][ib] >> k) & 1) as usize) << 8))
+        } else {
+            *crate::iq_tables::IQ3XXS_GRID.get_unchecked(q)
+        }
     }
 }
 
@@ -9401,16 +9441,14 @@ pub fn gemv_tile4_iq3<const S: bool>(tiles: &[Tile4x256IQ3<S>], act: &[Q8KBlock]
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn iq3_decode<const S: bool>(t: &Tile4x256IQ3<S>, r: usize, ib: usize) -> (__m256i, __m256i, __m256i) {
-    let g = _mm256_setr_epi32(
-        iq3_grid(t, r, ib, 0) as i32,
-        iq3_grid(t, r, ib, 1) as i32,
-        iq3_grid(t, r, ib, 2) as i32,
-        iq3_grid(t, r, ib, 3) as i32,
-        iq3_grid(t, r, ib, 4) as i32,
-        iq3_grid(t, r, ib, 5) as i32,
-        iq3_grid(t, r, ib, 6) as i32,
-        iq3_grid(t, r, ib, 7) as i32,
-    );
+    let mut idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64(t.qs[r].as_ptr().add(ib * 8) as *const __m128i));
+    let g = if S {
+        let hb = _mm256_srlv_epi32(_mm256_set1_epi32(t.qh[r][ib] as i32), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+        idx = _mm256_or_si256(idx, _mm256_slli_epi32(_mm256_and_si256(hb, _mm256_set1_epi32(1)), 8));
+        _mm256_i32gather_epi32::<4>(crate::iq_tables::IQ3S_GRID.as_ptr() as *const i32, idx)
+    } else {
+        _mm256_i32gather_epi32::<4>(crate::iq_tables::IQ3XXS_GRID.as_ptr() as *const i32, idx)
+    };
     (g, iq_sign_pm1(t.signs[r][ib]), _mm256_set1_epi16(t.sc[r][ib] as i16))
 }
 

@@ -221,8 +221,12 @@ Ships only if needle-in-a-haystack and long-context PPL tests hold.
    decode +15..32% on Kaggle), with automatic expert streaming when the model does not fit in
    RAM. Next: measure streaming on a 16 GB budget, prefetch the next layer's experts, then
    `olmoe`, Mixtral, Granite MoE, and automatic hybrid streaming for dense models.
-2. **Missing quant formats:** `Q3_K`, `Q2_K`, `Q5_1`, `IQ4_XS`, `IQ4_NL` (what 8 GB-RAM users
-   download; the parser knows them, the kernels don't).
+2. **Quant formats:** `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`,
+   `IQ2_XS`, `IQ2_S` done: exact (original bits, llama.cpp activation types, decode = batch), on
+   CPU only. `Q5_1` loads by dequantization (exact kernel later). Next: family x format matrix
+   on Kaggle (PPL and speed vs llama.cpp), then speed work where we trail; `IQ1_S`, `IQ1_M`,
+   `TQ1_0`, `TQ2_0`, `MXFP4` (with gpt-oss) last. Not GGUF: safetensors (FP16/BF16) direct load
+   and GPTQ/AWQ repacked to our tiles, after the GGUF formats.
 3. **Server and continuity:** parallel requests (one engine lock today), context shift when the
    window fills mid-answer (keep the system prompt, drop half of the old tokens, keep generating;
    server, web UI and terminal chat), YaRN RoPE scaling for >32K. Soak test before each release:

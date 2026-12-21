@@ -1070,6 +1070,14 @@ fn test_radix_kv_cache_disk_persistence_and_exact_restore() {
     // Reopen fresh RadixKvCache simulating full process restart -> must hit SSD arena!
     let mut cache2 = RadixKvCache::new(fake_model, &cfg, Some(tmp_dir.clone()), 16);
     assert_eq!(cache2.disk_block_count(), 2);
+
+    // While one cache holds the arena, a second one (another server on the same models folder)
+    // must not append to it: it gets no disk blocks and runs from RAM.
+    {
+        let other = RadixKvCache::new(fake_model, &cfg, Some(tmp_dir.clone()), 16);
+        assert_eq!(other.disk_block_count(), 0);
+    }
+    assert_eq!(cache2.disk_block_count(), 2);
     let mut kv_dst = KvCache::new(&cfg);
     let stats = cache2.restore_prefix(&tokens, &mut kv_dst);
     assert_eq!(stats.matched_tokens, 32);

@@ -305,6 +305,11 @@ fn open_and_index_arena(
         .create(true)
         .open(path)?;
 
+    // One process per arena: a second server (or a test run) on the same models folder would
+    // append at its own idea of the file end and overwrite the first one's blocks. The lock lives
+    // as long as `f`; a process that cannot take it keeps its cache in RAM only.
+    f.try_lock().map_err(|e| io::Error::new(io::ErrorKind::WouldBlock, e.to_string()))?;
+
     let file_len = f.metadata()?.len();
     let mut index = HashMap::new();
 
@@ -374,7 +379,9 @@ fn compute_model_fingerprint(path: &Path, cfg: &ModelConfig) -> u128 {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    for &b in fname.as_bytes() {
+    // The BeeBit version is part of the key: a release that computes K/V differently must not
+    // read blocks an older one stored.
+    for &b in fname.as_bytes().iter().chain(env!("CARGO_PKG_VERSION").as_bytes()) {
         h1 = (h1 ^ b as u64).wrapping_mul(0x100000001b3);
         h2 = (h2.rotate_left(7) ^ b as u64).wrapping_mul(0x9e3779b185ebca87);
     }

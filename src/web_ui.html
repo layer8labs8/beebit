@@ -388,6 +388,10 @@
   .ctrl-pill.active-cool { color: var(--text); border-color: var(--border-focus); }
   .ctrl-pill.active-gpu { color: var(--amber); border-color: #6b5220; }
   select.ctrl-pill { padding-right: 6px; max-width: 240px; }
+  .ctrl-pill.active-think { color: var(--text); border-color: var(--border-focus); }
+  details.think { margin: 0 0 10px; color: var(--muted); font-size: 13px; }
+  details.think summary { cursor: pointer; font-family: var(--font-mono); font-size: 11.5px; user-select: none; }
+  details.think .think-body { margin-top: 6px; padding-left: 10px; border-left: 2px solid var(--border); white-space: pre-wrap; }
   #ctx-select { max-width: 132px; }
 
   /* Models Modal (Minimal Matte Monochrome) */
@@ -602,6 +606,7 @@
           <button class="ctrl-pill" id="btn-thermal" title="Cycle CPU thermal profile (Performance / Balanced / Cool)">Perf</button>
           <select class="ctrl-pill" id="ctx-select" title="Context length: how much of the chat the model remembers. Longer uses more RAM."></select>
           <button class="ctrl-pill" id="btn-temp-quick" title="Toggle sampled (0.7) vs greedy (0.0)">t=0.7</button>
+          <button class="ctrl-pill" id="btn-think" title="Thinking models (Qwen3, DeepSeek-R1): think before answering (slower, better at hard questions) or answer at once">think: off</button>
         </div>
         <button class="send-btn" id="btn-send" title="Send (Enter)">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
@@ -695,6 +700,7 @@ const elPullSub = document.getElementById('pull-sub');
 const elPullLoad = document.getElementById('btn-pull-load');
 const elCatalogList = document.getElementById('catalog-list');
 const elTempQuick = document.getElementById('btn-temp-quick');
+const elThink = document.getElementById('btn-think');
 const elInTemp = document.getElementById('in-temp');
 const elInMax = document.getElementById('in-max');
 const elInSys = document.getElementById('in-sys');
@@ -757,7 +763,35 @@ function renderProseBlocks(prose) {
   }
   return html;
 }
+// A reply that starts with `<think>`: the reasoning goes into a folded block, the answer after it.
+function splitThink(text) {
+  const t = text || '';
+  const m = t.match(/^\s*<think>([\s\S]*?)(<\/think>|$)/);
+  if (!m) return { think: null, answer: t, done: true };
+  return { think: m[1].trim(), answer: t.slice(m[0].length).replace(/^\s+/, ''), done: m[2] === '</think>' };
+}
+function stripThink(text) {
+  return splitThink(text).answer;
+}
 function renderMarkdown(text) {
+  const parts = splitThink(text);
+  if (parts.think !== null) {
+    if (!parts.think && parts.done) return renderMarkdownBody(parts.answer);
+    const label = parts.done ? 'thought' : 'thinking...';
+    return '<details class="think"' + (parts.done ? '' : ' open') + '><summary>' + label +
+      '</summary><div class="think-body">' + escapeHtml(parts.think) + '</div></details>' +
+      (parts.answer ? renderMarkdownBody(parts.answer) : '');
+  }
+  return renderMarkdownBody(text);
+}
+// Shown instead of a blank reply, so an empty answer does not look like a hang.
+function emptyReplyNote(text) {
+  const p = splitThink(text);
+  const why = p.think ? 'it used all its tokens thinking; raise max tokens or turn thinking off'
+    : 'the model stopped at once; send again or pick another model';
+  return '<p style="color:var(--muted)">(no answer: ' + why + ')</p>';
+}
+function renderMarkdownBody(text) {
   const lines = (text || '').split('\n');
   let html = '';
   let proseLines = [];
@@ -946,7 +980,9 @@ function renderThread() {
     } else {
       const a = document.createElement('div');
       a.className = 'msg-assistant';
-      a.innerHTML = renderMarkdown(m.content || '');
+      a.innerHTML = (m.stats && !stripThink(m.content || '').trim())
+        ? renderMarkdown(m.content || '') + emptyReplyNote(m.content)
+        : renderMarkdown(m.content || '');
       if (m.stats) {
         const meta = document.createElement('div');
         meta.className = 'msg-meta';
@@ -1015,12 +1051,14 @@ async function refreshServer() {
     const tg = await tgR.json();
     updateStatusUI(st);
     const models = tg.models || [];
+    // File name -> model name, so a HuggingFace file already on disk offers "Load", not "Pull".
+    state.localFiles = new Map(models.map(m => [(m.beebit_file || m.name).toLowerCase(), m.name]));
     elModelSel.innerHTML = '';
     for (const m of models) {
       const opt = document.createElement('option');
       opt.value = m.name;
       const sz = m.size ? ` (${fmtMem(m.size / (1024 * 1024))})` : '';
-      opt.textContent = shortModelName(m.name) + sz;
+      opt.textContent = shortModelName(m.beebit_file || m.name) + sz;
       if (m.name === st.model) opt.selected = true;
       elModelSel.appendChild(opt);
     }
@@ -1318,8 +1356,9 @@ async function handleHfOrUrl() {
       info.appendChild(sub);
       const btn = document.createElement('button');
       btn.className = 'modal-btn sm primary';
-      btn.textContent = 'Pull';
-      btn.onclick = () => startPull(f.url);
+      const local = state.localFiles && state.localFiles.get((f.filename || '').toLowerCase());
+      btn.textContent = local ? 'Load' : 'Pull';
+      btn.onclick = () => (local ? selectModelByName(local) : startPull(f.url));
       row.appendChild(info);
       row.appendChild(btn);
       elHfResults.appendChild(row);
@@ -1379,6 +1418,18 @@ function syncTempBtn() {
   elTempQuick.textContent = 't=' + v.toFixed(1);
 }
 elInTemp.addEventListener('input', syncTempBtn);
+function thinkOn() {
+  try { return localStorage.getItem('beebit_think') === 'on'; } catch (_) { return false; }
+}
+function syncThinkBtn() {
+  elThink.textContent = 'think: ' + (thinkOn() ? 'on' : 'off');
+  elThink.classList.toggle('active-think', thinkOn());
+}
+elThink.addEventListener('click', () => {
+  try { localStorage.setItem('beebit_think', thinkOn() ? 'off' : 'on'); } catch (_) {}
+  syncThinkBtn();
+});
+syncThinkBtn();
 elTempQuick.addEventListener('click', () => {
   const cur = parseFloat(elInTemp.value || '0') || 0;
   elInTemp.value = cur > 0 ? '0.0' : '0.7';
@@ -1453,7 +1504,10 @@ async function sendOrStop() {
   if (sysPrompt) payloadMsgs.push({ role: 'system', content: sysPrompt });
   for (const m of chat.messages.slice(0, -1)) {
     if (m.role === 'assistant' && !m.content) continue;
-    payloadMsgs.push({ role: m.role, content: m.content });
+    // Earlier reasoning is not sent back (the models' own templates drop it too).
+    const content = m.role === 'assistant' ? stripThink(m.content) : m.content;
+    if (m.role === 'assistant' && !content.trim()) continue;
+    payloadMsgs.push({ role: m.role, content });
   }
 
   state.abortCtrl = new AbortController();
@@ -1468,6 +1522,7 @@ async function sendOrStop() {
     temperature: reqTemp,
     max_tokens: Math.min(4096, Math.max(1, parseInt(elInMax.value || '512', 10) || 512)),
     messages: payloadMsgs,
+    think: thinkOn(),
   };
   if (reqTemp > 0) {
     reqBody.top_k = 40;
@@ -1525,6 +1580,9 @@ async function sendOrStop() {
           } catch (_) {}
         }
       }
+    }
+    if (resp.ok && !stripThink(assistantMsg.content).trim()) {
+      bodyWrap.innerHTML = renderMarkdown(assistantMsg.content) + emptyReplyNote(assistantMsg.content);
     }
   } catch (err) {
     if (err.name === 'AbortError') {

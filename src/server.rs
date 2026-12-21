@@ -859,17 +859,21 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
             let models = st.list_available_models();
             let items: Vec<String> = models
                 .iter()
-                .map(|(name, size, _, is_active)| {
+                .map(|(name, size, path, is_active)| {
                     let family = if *is_active {
                         st.engine.cfg.arch.as_str()
                     } else {
                         "gguf"
                     };
+                    // The file name says which quant it is (a catalog alias like `qwen3-0.6b`
+                    // does not); the GUI shows it.
+                    let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
                     format!(
-                        "{{\"name\":\"{}\",\"model\":\"{}\",\"size\":{},\"details\":{{\"format\":\"gguf\",\"family\":\"{}\"}}}}",
+                        "{{\"name\":\"{}\",\"model\":\"{}\",\"size\":{},\"beebit_file\":\"{}\",\"details\":{{\"format\":\"gguf\",\"family\":\"{}\"}}}}",
                         json_escape(name),
                         json_escape(name),
                         size,
+                        json_escape(&file),
                         json_escape(family)
                     )
                 })
@@ -1673,11 +1677,41 @@ pub(crate) fn prepare_prompt_ids(
 /// Builds chat prompt ids that fit the context window: when the conversation is too long, the
 /// oldest non-system messages are dropped (system prompt and the latest message are kept),
 /// leaving room for up to `max_new` generated tokens (at most half the window).
-/// Reasoning models (DeepSeek-R1 template) skip their `<think>` phase when the reply must be
-/// JSON or a tool call; otherwise the token budget is spent thinking before any JSON appears.
-fn skip_reasoning(formatted: &mut String) {
-    if formatted.ends_with("<｜Assistant｜>") {
+/// Reasoning models (DeepSeek-R1, Qwen3) skip their `<think>` phase when the reply must be JSON
+/// or a tool call, or when the client turned thinking off; otherwise the token budget is spent
+/// thinking first. The empty think block is what the models' own templates emit for
+/// `enable_thinking = false`.
+fn skip_reasoning(formatted: &mut String, arch: &str) {
+    let qwen3 = arch.starts_with("qwen3") && formatted.ends_with("<|im_start|>assistant\n");
+    if formatted.ends_with("<｜Assistant｜>") || qwen3 {
         formatted.push_str("<think>\n\n</think>\n\n");
+    }
+}
+
+/// Thinking as the client asked for it: Ollama `"think": true/false` or OpenAI-style
+/// `"chat_template_kwargs": {"enable_thinking": ...}`; `None` keeps the model's default
+/// (BeeBit's Qwen3 template answers at once, DeepSeek-R1 thinks).
+fn thinking_request(body: &str) -> Option<bool> {
+    let raw = json_get_top_raw(body, "think").or_else(|| {
+        json_get_top_raw(body, "chat_template_kwargs").and_then(|k| json_get_top_raw(k, "enable_thinking"))
+    });
+    match raw.map(str::trim) {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    }
+}
+
+fn thinking_off(body: &str) -> bool {
+    thinking_request(body) == Some(false)
+}
+
+/// Qwen3 with thinking on: drop the empty think block BeeBit's template ends with, so the model
+/// writes its own `<think>...</think>` first.
+fn allow_reasoning(formatted: &mut String, arch: &str) {
+    const EMPTY: &str = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    if arch.starts_with("qwen3") && formatted.ends_with(EMPTY) {
+        formatted.truncate(formatted.len() - EMPTY.len() + "<|im_start|>assistant\n".len());
     }
 }
 
@@ -1686,6 +1720,7 @@ pub(crate) fn prepare_chat_prompt_ids(
     messages: &[(String, String)],
     max_new: usize,
     no_reasoning: bool,
+    reasoning: bool,
 ) -> Result<Vec<u32>, String> {
     let ctx = st.engine.cfg.max_seq_len;
     let reserve = max_new.clamp(16, (ctx / 2).max(16));
@@ -1695,7 +1730,9 @@ pub(crate) fn prepare_chat_prompt_ids(
     loop {
         let mut formatted = st.tokenizer.format_chat_messages(&st.engine.cfg.arch, &msgs);
         if no_reasoning {
-            skip_reasoning(&mut formatted);
+            skip_reasoning(&mut formatted, &st.engine.cfg.arch);
+        } else if reasoning {
+            allow_reasoning(&mut formatted, &st.engine.cfg.arch);
         }
         let fits = st.tokenizer.encode(&formatted).len() <= budget;
         // Oldest message that may be dropped: not a system prompt and not the latest turn.
@@ -2113,7 +2150,13 @@ fn handle_openai_chat(
         resolve_endpoint_sampling(body, &st.default_sampling, ApiEndpoint::OpenAi, st.temp_explicit);
     let max_t = max_tokens.unwrap_or(st.default_max_tokens);
     let model_name = st.model_name.clone();
-    let prompt_ids = match prepare_chat_prompt_ids(&st, &messages, max_t, !tools.is_empty() || json_mode.is_some()) {
+    let prompt_ids = match prepare_chat_prompt_ids(
+        &st,
+        &messages,
+        max_t,
+        !tools.is_empty() || json_mode.is_some() || thinking_off(body),
+        thinking_request(body) == Some(true),
+    ) {
         Ok(ids) => ids,
         Err(msg) => return write_json_error(stream, "400 Bad Request", &msg, cors_origin),
     };
@@ -2317,7 +2360,13 @@ fn handle_ollama_chat(
         resolve_endpoint_sampling(body, &st.default_sampling, ApiEndpoint::Ollama, st.temp_explicit);
     let max_t = json_get_usize(body, "num_predict").unwrap_or(st.default_max_tokens);
     let model_name = st.model_name.clone();
-    let prompt_ids = match prepare_chat_prompt_ids(&st, &messages, max_t, !tools.is_empty() || json_mode.is_some()) {
+    let prompt_ids = match prepare_chat_prompt_ids(
+        &st,
+        &messages,
+        max_t,
+        !tools.is_empty() || json_mode.is_some() || thinking_off(body),
+        thinking_request(body) == Some(true),
+    ) {
         Ok(ids) => ids,
         Err(msg) => return write_json_error(stream, "400 Bad Request", &msg, cors_origin),
     };
@@ -2426,8 +2475,10 @@ fn handle_ollama_generate(
         msgs.push(("user".to_string(), prompt));
         add_output_instructions(&mut msgs, &[], json_mode.as_ref());
         let mut f = st.tokenizer.format_chat_messages(&st.engine.cfg.arch, &msgs);
-        if json_mode.is_some() {
-            skip_reasoning(&mut f);
+        if json_mode.is_some() || thinking_off(body) {
+            skip_reasoning(&mut f, &st.engine.cfg.arch);
+        } else if thinking_request(body) == Some(true) {
+            allow_reasoning(&mut f, &st.engine.cfg.arch);
         }
         f
     };
@@ -3281,6 +3332,20 @@ mod api_json_tests {
             Some("{\"a\": [1, 2]}")
         );
         assert_eq!(json_output_mode(r#"{"response_format":{"type":"text"}}"#), None);
+        assert!(thinking_off(r#"{"think":false,"messages":[]}"#));
+        assert!(thinking_off(r#"{"chat_template_kwargs":{"enable_thinking":false}}"#));
+        assert!(!thinking_off(r#"{"think":true}"#));
+        assert_eq!(thinking_request(r#"{"think":true}"#), Some(true));
+        assert_eq!(thinking_request(r#"{"messages":[]}"#), None);
+        let mut t = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".to_string();
+        allow_reasoning(&mut t, "qwen3");
+        assert_eq!(t, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
+        assert!(!thinking_off(r#"{"messages":[{"role":"user","content":"\"think\": false"}]}"#));
+        let mut q = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n".to_string();
+        skip_reasoning(&mut q, "qwen2");
+        assert!(q.ends_with("assistant\n"), "Qwen2.5 has no think block");
+        skip_reasoning(&mut q, "qwen3");
+        assert!(q.ends_with("assistant\n<think>\n\n</think>\n\n"));
         assert_eq!(json_output_mode(r#"{"format":"json"}"#), Some(None));
     }
 }

@@ -508,6 +508,23 @@ pub fn try_dequantize_row_slice(raw: &[u8], dtype: GgmlType, out: &mut [f32]) ->
                 }
             }
         }
+        GgmlType::Q5_1 => {
+            // block: d (f16), m (f16), qh (u32), qs[16] = 24 bytes per 32 values.
+            for (bi, blk) in raw.chunks_exact(24).enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let m = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+                let qs = &blk[8..24];
+                let dst = &mut out[bi * 32..bi * 32 + 32];
+                for j in 0..16 {
+                    let b = qs[j];
+                    let q0 = (b & 0x0F) | ((((qh >> j) & 1) as u8) << 4);
+                    let q1 = (b >> 4) | ((((qh >> (j + 16)) & 1) as u8) << 4);
+                    dst[j] = q0 as f32 * d + m;
+                    dst[j + 16] = q1 as f32 * d + m;
+                }
+            }
+        }
         GgmlType::Q5_0 => {
             for (bi, blk) in raw.chunks_exact(22).enumerate() {
                 let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));

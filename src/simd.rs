@@ -781,7 +781,7 @@ impl TileFormat for Tile4x256Q3K {
         _acts_t_flat: &[Q8KBlock],
         out_batch: &mut [[f32; 4]],
     ) {
-        gemm_tile4_q8k_by_gemv(tiles, bpr, b_cnt, acts_flat, out_batch, gemv_tile4_q3k);
+        gemm_tile4_q3k_batch_flat(tiles, bpr, b_cnt, acts_flat, out_batch);
     }
 }
 
@@ -800,7 +800,7 @@ impl TileFormat for Tile4x256Q2K {
         _acts_t_flat: &[Q8KBlock],
         out_batch: &mut [[f32; 4]],
     ) {
-        gemm_tile4_q8k_by_gemv(tiles, bpr, b_cnt, acts_flat, out_batch, gemv_tile4_q2k);
+        gemm_tile4_q2k_batch_flat(tiles, bpr, b_cnt, acts_flat, out_batch);
     }
 }
 
@@ -8406,6 +8406,157 @@ unsafe fn gemv_tile4_q2k_avx2(tiles: &[Tile4x256Q2K], act: &[Q8KBlock]) -> [f32;
     let mut out = [0.0f32; 4];
     _mm_storeu_ps(out.as_mut_ptr(), acc_f32);
     out
+}
+
+/// Block-major batched GEMM over `Tile4x256Q3K`: each tile is unpacked once for all tokens.
+/// Same integer sums and float order as [`gemv_tile4_q3k`], so every token gets the decode bits.
+pub fn gemm_tile4_q3k_batch_flat(
+    tiles: &[Tile4x256Q3K],
+    bpr: usize,
+    b_cnt: usize,
+    acts_flat: &[Q8KBlock],
+    out_batch: &mut [[f32; 4]],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma_f16c() {
+            let n_rg = tiles.len() / bpr;
+            assert!(n_rg * bpr == tiles.len() && out_batch.len() >= n_rg * b_cnt);
+            assert!(acts_flat.len() >= bpr * b_cnt);
+            unsafe { gemm_tile4_q3k_batch_flat_avx2(tiles, bpr, b_cnt, acts_flat, out_batch) };
+            return;
+        }
+    }
+    gemm_tile4_q8k_by_gemv(tiles, bpr, b_cnt, acts_flat, out_batch, gemv_tile4_q3k);
+}
+
+/// Block-major batched GEMM over `Tile4x256Q2K` (see [`gemm_tile4_q3k_batch_flat`]).
+pub fn gemm_tile4_q2k_batch_flat(
+    tiles: &[Tile4x256Q2K],
+    bpr: usize,
+    b_cnt: usize,
+    acts_flat: &[Q8KBlock],
+    out_batch: &mut [[f32; 4]],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma_f16c() {
+            let n_rg = tiles.len() / bpr;
+            assert!(n_rg * bpr == tiles.len() && out_batch.len() >= n_rg * b_cnt);
+            assert!(acts_flat.len() >= bpr * b_cnt);
+            unsafe { gemm_tile4_q2k_batch_flat_avx2(tiles, bpr, b_cnt, acts_flat, out_batch) };
+            return;
+        }
+    }
+    gemm_tile4_q8k_by_gemv(tiles, bpr, b_cnt, acts_flat, out_batch, gemv_tile4_q2k);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn gemm_tile4_q3k_batch_flat_avx2(
+    tiles: &[Tile4x256Q3K],
+    bpr: usize,
+    b_cnt: usize,
+    acts_flat: &[Q8KBlock],
+    out_batch: &mut [[f32; 4]],
+) {
+    let n_rg = tiles.len() / bpr;
+    let m3 = _mm256_set1_epi8(3);
+    let m1 = _mm256_set1_epi8(1);
+    let ones8 = _mm256_set1_epi8(1);
+    let mut w = [[_mm256_setzero_si256(); 8]; 4];
+    let mut sc = [[_mm256_setzero_si256(); 8]; 4];
+    for j in 0..n_rg {
+        let out = &mut out_batch[j * b_cnt..(j + 1) * b_cnt];
+        out.fill([0.0; 4]);
+        for b in 0..bpr {
+            let tile = &tiles[j * bpr + b];
+            for r in 0..4 {
+                let hm = _mm256_loadu_si256(tile.hm[r].as_ptr() as *const __m256i);
+                for c in 0..8 {
+                    let (nh, jj) = (c / 4, c % 4);
+                    let raw = _mm256_loadu_si256(tile.qs[r].as_ptr().add(nh * 32) as *const __m256i);
+                    let lo = _mm256_and_si256(_mm256_srl_epi16(raw, _mm_cvtsi32_si128((2 * jj) as i32)), m3);
+                    let hi = _mm256_and_si256(_mm256_srl_epi16(hm, _mm_cvtsi32_si128(c as i32)), m1);
+                    w[r][c] = _mm256_or_si256(lo, _mm256_slli_epi16(hi, 2));
+                    sc[r][c] = scale_pair_epi16(tile.sc[r][2 * c] as i16, tile.sc[r][2 * c + 1] as i16);
+                }
+            }
+            let d4 = _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16.as_ptr() as *const __m128i));
+            let acts = &acts_flat[b * b_cnt..(b + 1) * b_cnt];
+            for (bi, a) in acts.iter().enumerate() {
+                let mut isum = [_mm256_setzero_si256(); 4];
+                for c in 0..8 {
+                    let x = _mm256_loadu_si256(a.qs.as_ptr().add(c * 32) as *const __m256i);
+                    let x4 = _mm256_slli_epi16(_mm256_maddubs_epi16(ones8, x), 2);
+                    for r in 0..4 {
+                        let p = _mm256_sub_epi16(_mm256_maddubs_epi16(w[r][c], x), x4);
+                        isum[r] = _mm256_add_epi32(isum[r], _mm256_madd_epi16(p, sc[r][c]));
+                    }
+                }
+                let i4 = hsum4_epi32_avx2(isum[0], isum[1], isum[2], isum[3]);
+                let d = _mm_mul_ps(d4, _mm_set1_ps(a.d));
+                let o = out.as_mut_ptr().add(bi) as *mut f32;
+                _mm_storeu_ps(o, _mm_add_ps(_mm_loadu_ps(o), _mm_mul_ps(d, _mm_cvtepi32_ps(i4))));
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn gemm_tile4_q2k_batch_flat_avx2(
+    tiles: &[Tile4x256Q2K],
+    bpr: usize,
+    b_cnt: usize,
+    acts_flat: &[Q8KBlock],
+    out_batch: &mut [[f32; 4]],
+) {
+    let n_rg = tiles.len() / bpr;
+    let m3 = _mm256_set1_epi8(3);
+    let ones8 = _mm256_set1_epi8(1);
+    let mut w = [[_mm256_setzero_si256(); 8]; 4];
+    let mut sc = [[_mm256_setzero_si256(); 8]; 4];
+    let mut mn = [[_mm256_setzero_si256(); 8]; 4];
+    for j in 0..n_rg {
+        let out = &mut out_batch[j * b_cnt..(j + 1) * b_cnt];
+        out.fill([0.0; 4]);
+        for b in 0..bpr {
+            let tile = &tiles[j * bpr + b];
+            for r in 0..4 {
+                for c in 0..8 {
+                    let (nh, jj) = (c / 4, c % 4);
+                    let raw = _mm256_loadu_si256(tile.qs[r].as_ptr().add(nh * 32) as *const __m256i);
+                    w[r][c] = _mm256_and_si256(_mm256_srl_epi16(raw, _mm_cvtsi32_si128((2 * jj) as i32)), m3);
+                    let (s0, s1) = (tile.sc[r][2 * c], tile.sc[r][2 * c + 1]);
+                    sc[r][c] = scale_pair_epi16((s0 & 0x0F) as i16, (s1 & 0x0F) as i16);
+                    mn[r][c] = scale_pair_epi16((s0 >> 4) as i16, (s1 >> 4) as i16);
+                }
+            }
+            let d4 = _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16.as_ptr() as *const __m128i));
+            let dm4 = _mm_cvtph_ps(_mm_loadl_epi64(tile.dmin_f16.as_ptr() as *const __m128i));
+            let acts = &acts_flat[b * b_cnt..(b + 1) * b_cnt];
+            for (bi, a) in acts.iter().enumerate() {
+                let mut isum = [_mm256_setzero_si256(); 4];
+                let mut msum = [_mm256_setzero_si256(); 4];
+                for c in 0..8 {
+                    let x = _mm256_loadu_si256(a.qs.as_ptr().add(c * 32) as *const __m256i);
+                    let xs = _mm256_maddubs_epi16(ones8, x);
+                    for r in 0..4 {
+                        isum[r] = _mm256_add_epi32(isum[r], _mm256_madd_epi16(_mm256_maddubs_epi16(w[r][c], x), sc[r][c]));
+                        msum[r] = _mm256_add_epi32(msum[r], _mm256_madd_epi16(xs, mn[r][c]));
+                    }
+                }
+                let i4 = _mm_cvtepi32_ps(hsum4_epi32_avx2(isum[0], isum[1], isum[2], isum[3]));
+                let m4 = _mm_cvtepi32_ps(hsum4_epi32_avx2(msum[0], msum[1], msum[2], msum[3]));
+                let ad = _mm_set1_ps(a.d);
+                let d = _mm_mul_ps(d4, ad);
+                let m = _mm_mul_ps(dm4, ad);
+                let o = out.as_mut_ptr().add(bi) as *mut f32;
+                _mm_storeu_ps(o, _mm_add_ps(_mm_loadu_ps(o), _mm_sub_ps(_mm_mul_ps(d, i4), _mm_mul_ps(m, m4))));
+            }
+        }
+    }
 }
 
 /// 4 dot products `W[4 rows, :] * x_q8_0` over native `Tile4x256Q8_0`.

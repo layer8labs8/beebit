@@ -957,15 +957,22 @@ function renderSidebar() {
   }
 }
 
+// Under a reply: writing speed, wait for the first word, RAM. The technical numbers are in the
+// hover text (prompt reading speed looks low on short messages and only confuses).
 function formatStatsLine(s) {
   const parts = [];
-  if (s.pp_tok_s > 0) parts.push(`${s.pp_tok_s.toFixed(1)} pp`);
-  if (s.tok_s > 0) parts.push(`${s.tok_s.toFixed(1)} tg/s`);
-  if (s.ttft_ms > 0) parts.push(`${Math.round(s.ttft_ms)} ms ttft`);
-  if (s.completion_tokens > 0) parts.push(`${s.completion_tokens} tok`);
+  if (s.tok_s > 0) parts.push(`${s.tok_s.toFixed(1)} tok/s`);
+  if (s.ttft_ms > 0) parts.push(`started in ${(s.ttft_ms / 1000).toFixed(1)} s`);
   if (s.rss_mb > 0) parts.push(`${fmtMem(s.rss_mb)} RAM`);
-  if (s.cached_tokens > 0) parts.push(`cached ${s.cached_tokens}`);
-  return parts.join(' <span class="sep">·</span> ');
+  const tip = [];
+  if (s.tok_s > 0) tip.push(`writing speed: ${s.tok_s.toFixed(1)} tokens/s`);
+  if (s.ttft_ms > 0) tip.push(`time to first word: ${Math.round(s.ttft_ms)} ms`);
+  if (s.pp_tok_s > 0) tip.push(`prompt reading speed: ${s.pp_tok_s.toFixed(1)} tokens/s`);
+  if (s.prompt_tokens > 0) tip.push(`prompt: ${s.prompt_tokens} tokens`);
+  if (s.cached_tokens > 0) tip.push(`reused from cache: ${s.cached_tokens} tokens`);
+  if (s.completion_tokens > 0) tip.push(`reply: ${s.completion_tokens} tokens`);
+  if (s.rss_mb > 0) tip.push(`memory: ${fmtMem(s.rss_mb)}`);
+  return '<span title="' + escapeHtml(tip.join('\n')) + '">' + parts.join(' <span class="sep">·</span> ') + '</span>';
 }
 
 function renderThread() {
@@ -1035,8 +1042,7 @@ function updateFooter() {
   const st = state.status;
   const s = state.lastStats;
   const parts = [];
-  if (s && s.pp_tok_s > 0) parts.push(`${s.pp_tok_s.toFixed(1)} pp`);
-  if (s && s.tok_s > 0) parts.push(`${s.tok_s.toFixed(1)} tg/s`);
+  if (s && s.tok_s > 0) parts.push(`${s.tok_s.toFixed(1)} tok/s`);
   if (st) {
     parts.push(`${fmtMem((s && s.rss_mb) || st.rss_mb)} RAM`);
     parts.push(`${fmtMem(st.model_file_mb)} disk`);

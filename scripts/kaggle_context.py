@@ -48,6 +48,15 @@ DENSE = {
     "DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf": f"{HF}/bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf",
     "qwen2.5-0.5b-instruct-q4_k_m.gguf": f"{HF}/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
 }
+# Low-bit K-quant files of the families BeeBit runs (job "lowq": PPL at 4096 vs llama.cpp).
+LOWQ = {
+    "Qwen3-0.6B-Q3_K_M.gguf": f"{HF}/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q3_K_M.gguf",
+    "Qwen3-0.6B-Q2_K.gguf": f"{HF}/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q2_K.gguf",
+    "Llama-3.2-1B-Instruct-Q3_K_M.gguf": f"{HF}/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q3_K_M.gguf",
+    "Llama-3.2-1B-Instruct-Q2_K.gguf": f"{HF}/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q2_K.gguf",
+    "qwen2.5-1.5b-instruct-q3_k_m.gguf": f"{HF}/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q3_k_m.gguf",
+    "qwen2.5-1.5b-instruct-q2_k.gguf": f"{HF}/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q2_k.gguf",
+}
 BITNET = ("ggml-model-i2_s.gguf", f"{HF}/microsoft/bitnet-b1.58-2B-4T-gguf/resolve/main/ggml-model-i2_s.gguf")
 MOE = ("Qwen3-30B-A3B-Q4_K_M.gguf", f"{HF}/Qwen/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf")
 R = {"machine": {}, "versions": {}, "tests": {}, "needle": {}, "ppl": {}, "moe16": {}, "notes": []}
@@ -326,6 +335,18 @@ def main():
                 needle(f"{name} 4K/8K/16K", src, env, [name], "4096,8192,16384", llama=llama, gen=gen)
             if DO_PPL:
                 ppl(bee, lbins, MODELS / name, wiki, 4)
+    if JOB == "lowq":
+        for name, url in LOWQ.items():
+            try:
+                download(url, MODELS / name)
+            except Exception as e:  # a missing file must not stop the others
+                R["notes"].append(f"{name}: download failed: {e}")
+                save()
+                continue
+            info = run([str(bee), "info", str(MODELS / name)], timeout=600)
+            R["notes"].append(f"{name}: " + " | ".join(l.strip() for l in info.stdout.splitlines() if "tensors |" in l or l.startswith(("token_embd", "output.weight"))))
+            ppl(bee, lbins, MODELS / name, wiki, 4)
+            save()
     if JOB in ("all", "bitnet"):
         download(BITNET[1], MODELS / BITNET[0])
         needle("BitNet 2K/4K (BeeBit only)", src, env, [BITNET[0]], "2048,4096")

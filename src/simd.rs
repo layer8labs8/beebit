@@ -9493,43 +9493,63 @@ pub fn gemv_tile4_iq2<const F: u8, const N: usize>(tiles: &[Tile4x256IQ2<F, N>],
     gemv_tile4_iq2_scalar(tiles, act)
 }
 
-/// Unsigned grid magnitudes, `+-1` signs and i16 scales of sub-block `ib` of row `r`.
+/// i16 scales of row `r` of an `IQ2_XS`/`IQ2_S` tile as in [`kq_scales_dup`] (value `2s + 1`
+/// for each 16-value half, in order). Unused for `IQ2_XXS` (one scale per 32 values).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn iq2_decode<const F: u8, const N: usize>(t: &Tile4x256IQ2<F, N>, r: usize, ib: usize) -> (__m256i, __m256i, __m256i) {
-    use crate::iq_tables::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
-    let b = &t.body[r];
-    let p = b.as_ptr();
-    let ks = |i: u32| *KSIGNS_IQ2XS.get_unchecked(i as usize) as u32;
-    let (gv, mask, sc) = match F {
+unsafe fn iq2_scales_dup<const F: u8, const N: usize>(t: &Tile4x256IQ2<F, N>, r: usize) -> (__m256i, __m256i) {
+    if F == 0 {
+        return (_mm256_setzero_si256(), _mm256_setzero_si256());
+    }
+    let off = if F == 1 { 64 } else { 72 };
+    let raw = _mm_loadl_epi64(t.body[r].as_ptr().add(off) as *const __m128i);
+    let m = _mm_set1_epi8(0x0F);
+    let v = _mm_unpacklo_epi8(_mm_and_si128(raw, m), _mm_and_si128(_mm_srli_epi16(raw, 4), m));
+    kq_scales_dup(_mm_add_epi8(_mm_add_epi8(v, v), _mm_set1_epi8(1)), false)
+}
+
+/// Unsigned grid magnitudes, `+-1` signs and i16 scales of sub-block `ib` of row `r`
+/// (`dup` from [`iq2_scales_dup`]).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn iq2_decode<const F: u8, const N: usize>(
+    t: &Tile4x256IQ2<F, N>,
+    r: usize,
+    ib: usize,
+    dup: &(__m256i, __m256i),
+) -> (__m256i, __m256i, __m256i) {
+    use crate::iq_tables::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS64};
+    let p = t.body[r].as_ptr();
+    let one = _mm256_set1_epi8(1);
+    match F {
         0 => {
-            let aux = u32::from_le_bytes([b[ib * 8 + 4], b[ib * 8 + 5], b[ib * 8 + 6], b[ib * 8 + 7]]);
-            let idx = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((p.add(ib * 8) as *const i32).read_unaligned()));
-            let gv = _mm256_i32gather_epi64::<8>(IQ2XXS_GRID.as_ptr() as *const i64, idx);
-            let mask = ks(aux & 127) | ks((aux >> 7) & 127) << 8 | ks((aux >> 14) & 127) << 16 | ks((aux >> 21) & 127) << 24;
-            let s = (2 * (aux >> 28) + 1) as i16;
-            (gv, mask, [s, s])
+            let aux = (p.add(ib * 8 + 4) as *const u32).read_unaligned();
+            let g = |l: usize| *IQ2XXS_GRID.get_unchecked(*p.add(ib * 8 + l) as usize) as i64;
+            let gv = _mm256_setr_epi64x(g(0), g(1), g(2), g(3));
+            let k = |l: u32| *KSIGNS64.get_unchecked(((aux >> (7 * l)) & 127) as usize) as i64;
+            let neg = _mm256_setr_epi64x(k(0), k(1), k(2), k(3));
+            (gv, _mm256_or_si256(neg, one), _mm256_set1_epi16((2 * (aux >> 28) + 1) as i16))
         }
         1 => {
-            let v = _mm_cvtepu16_epi32(_mm_loadl_epi64(p.add(ib * 8) as *const __m128i));
-            let gv = _mm256_i32gather_epi64::<8>(IQ2XS_GRID.as_ptr() as *const i64, _mm_and_si128(v, _mm_set1_epi32(511)));
-            let hi = |l: usize| (b[ib * 8 + 2 * l + 1] >> 1) as u32;
-            let mask = ks(hi(0)) | ks(hi(1)) << 8 | ks(hi(2)) << 16 | ks(hi(3)) << 24;
-            let sc = b[64 + ib];
-            (gv, mask, [(2 * (sc & 15) + 1) as i16, (2 * (sc >> 4) + 1) as i16])
+            let v = |l: usize| (p.add(ib * 8 + 2 * l) as *const u16).read_unaligned() as usize;
+            let (v0, v1, v2, v3) = (v(0), v(1), v(2), v(3));
+            let g = |x: usize| *IQ2XS_GRID.get_unchecked(x & 511) as i64;
+            let k = |x: usize| *KSIGNS64.get_unchecked(x >> 9) as i64;
+            let gv = _mm256_setr_epi64x(g(v0), g(v1), g(v2), g(v3));
+            let neg = _mm256_setr_epi64x(k(v0), k(v1), k(v2), k(v3));
+            (gv, _mm256_or_si256(neg, one), kq_scale_for_chunk(dup, ib))
         }
         _ => {
             let lo = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((p.add(ib * 4) as *const i32).read_unaligned()));
-            let hb = _mm_srlv_epi32(_mm_set1_epi32(b[64 + ib] as i32), _mm_setr_epi32(0, 2, 4, 6));
+            let hb = _mm_srlv_epi32(_mm_set1_epi32(*p.add(64 + ib) as i32), _mm_setr_epi32(0, 2, 4, 6));
             let idx = _mm_or_si128(lo, _mm_slli_epi32(_mm_and_si128(hb, _mm_set1_epi32(3)), 8));
             let gv = _mm256_i32gather_epi64::<8>(IQ2S_GRID.as_ptr() as *const i64, idx);
-            let mask = u32::from_le_bytes([b[32 + ib * 4], b[33 + ib * 4], b[34 + ib * 4], b[35 + ib * 4]]);
-            let sc = b[72 + ib];
-            (gv, mask, [(2 * (sc & 15) + 1) as i16, (2 * (sc >> 4) + 1) as i16])
+            let mask = (p.add(32 + ib * 4) as *const u32).read_unaligned();
+            (gv, iq_sign_pm1(mask), kq_scale_for_chunk(dup, ib))
         }
-    };
-    (gv, iq_sign_pm1(mask), scale_pair_epi16(sc[0], sc[1]))
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -9548,10 +9568,11 @@ unsafe fn gemv_tile4_iq2_avx2<const F: u8, const N: usize>(tiles: &[Tile4x256IQ2
         let tile = &tiles[b];
         let a = &act[b];
         let mut isum = [_mm256_setzero_si256(); 4];
+        let dup = [iq2_scales_dup(tile, 0), iq2_scales_dup(tile, 1), iq2_scales_dup(tile, 2), iq2_scales_dup(tile, 3)];
         for ib in 0..8 {
             let x = _mm256_loadu_si256(a.qs.as_ptr().add(ib * 32) as *const __m256i);
             for r in 0..4 {
-                let (g, sgn, sc) = iq2_decode(tile, r, ib);
+                let (g, sgn, sc) = iq2_decode(tile, r, ib, &dup[r]);
                 let p = _mm256_maddubs_epi16(g, _mm256_sign_epi8(x, sgn));
                 isum[r] = _mm256_add_epi32(isum[r], _mm256_madd_epi16(p, sc));
             }
@@ -9608,8 +9629,9 @@ unsafe fn gemm_tile4_iq2_batch_flat_avx2<const F: u8, const N: usize>(
         for b in 0..bpr {
             let tile = &tiles[j * bpr + b];
             for r in 0..4 {
+                let dup = iq2_scales_dup(tile, r);
                 for ib in 0..8 {
-                    (g[r][ib], sg[r][ib], sc[r][ib]) = iq2_decode(tile, r, ib);
+                    (g[r][ib], sg[r][ib], sc[r][ib]) = iq2_decode(tile, r, ib, &dup);
                 }
             }
             let d4 = _mm_mul_ps(_mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16.as_ptr() as *const __m128i)), dmul);

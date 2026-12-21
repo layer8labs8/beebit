@@ -18,3 +18,7 @@ Qwen3-30B-A3B-Q4_K_M.gguf	wikitext2	4096	2	b13559	9.1490	0.42981	Kaggle beebit-c
 DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf	wikitext2	4096	4	b13559	29.6610	1.1960	Kaggle beebit-ctx-deepseek 2026-12-21
 qwen2.5-0.5b-instruct-q4_k_m.gguf	wikitext2	4096	4	b13559	12.8446	0.39186	Kaggle beebit-ctx-qwen05 2026-12-21
 Llama-3.2-3B-Instruct-Q4_K_M.gguf	wikitext2	4096	4	b13559	8.2659	0.22869	Kaggle beebit-ctx-llama3b 2026-12-21
+Qwen3-0.6B-Q3_K_M.gguf	wikitext2	4096	4	b13563	19.1330	0.68357	Kaggle beebit-lowq 2026-12-21
+Qwen3-0.6B-Q2_K.gguf	wikitext2	4096	4	b13563	32.5543	1.2017	Kaggle beebit-lowq 2026-12-21
+qwen2.5-1.5b-instruct-q3_k_m.gguf	wikitext2	4096	4	b13563	9.1612	0.25729	Kaggle beebit-lowq 2026-12-21
+qwen2.5-1.5b-instruct-q2_k.gguf	wikitext2	4096	4	b13563	13.5658	0.39538	Kaggle beebit-lowq 2026-12-21

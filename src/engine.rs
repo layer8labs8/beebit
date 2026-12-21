@@ -16,7 +16,7 @@ use crate::gpu::{GpuEngine, GpuLayersMode};
 use crate::memory::{ChunkDescriptor, MiniChunkRing};
 use crate::moe::{ExpertStore, MoeFfn, MoeParams, MoeScratch};
 use crate::simd::{
-    attn_multi8_f16, attn_multi8_q8, axpy_f16_to_f32, axpy_q8_to_f32, dot_f32_f16, dot_f32_q8,
+    attn_multi8_f16, attn_multi8_q8, axpy_f16_to_f32, ATTN_MAX_SETS, axpy_q8_to_f32, dot_f32_f16, dot_f32_q8,
     f32_slice_to_f16, gemv_raw_q4_bytes, quantize_kv_q8, KV_Q8_GROUP,
     quantize_f32_to_q8_0, quantize_f32_to_q8k, relu2_mul_inplace_f32, rmsnorm, rmsnorm_inplace,
     rope_neox_inplace, rope_norm_inplace, silu, silu_mul_inplace_f32, transpose_q8k_subblocks,
@@ -2891,7 +2891,9 @@ impl Engine {
         let gqa_mul = cfg.num_heads / cfg.num_kv_heads;
         let inv_sqrt_hd = 1.0 / (hd as f32).sqrt();
         let q_per_kv = b * gqa_mul;
-        let blocks_per_kv = (q_per_kv + 7) / 8;
+        // Prefill attention takes up to `ATTN_MAX_SETS` sets of 8 queries per K/V pass.
+        let q_per_blk = 8 * ATTN_MAX_SETS;
+        let blocks_per_kv = q_per_kv.div_ceil(q_per_blk);
 
         let d_groups = d / 4;
         let d_step = if b >= 256 { 8usize } else { 16usize };
@@ -3182,15 +3184,16 @@ impl Engine {
                 pool.parallel_for(cfg.num_kv_heads * blocks_per_kv, |_tid, task| {
                     let hkv = task / blocks_per_kv;
                     let blk = task % blocks_per_kv;
-                    let n_real = (q_per_kv - blk * 8).min(8);
+                    let n_real = (q_per_kv - blk * q_per_blk).min(q_per_blk);
+                    let nq = n_real.div_ceil(8) * 8;
 
-                    let mut q8 = [0.0f32; 8 * 256];
-                    let mut out8 = [0.0f32; 8 * 256];
-                    let mut lens = [1usize; 8];
-                    let mut q_offs = [0usize; 8];
+                    let mut q8 = [0.0f32; 8 * ATTN_MAX_SETS * 256];
+                    let mut out8 = [0.0f32; 8 * ATTN_MAX_SETS * 256];
+                    let mut lens = [1usize; 8 * ATTN_MAX_SETS];
+                    let mut q_offs = [0usize; 8 * ATTN_MAX_SETS];
                     let q_all = unsafe { q_batch.as_slice() };
-                    for j in 0..8 {
-                        let qi = blk * 8 + j.min(n_real - 1);
+                    for j in 0..nq {
+                        let qi = blk * q_per_blk + j.min(n_real - 1);
                         let bi = qi / gqa_mul;
                         let hq = hkv * gqa_mul + qi % gqa_mul;
                         let q_off = bi * q_dim + hq * hd;
@@ -3202,8 +3205,8 @@ impl Engine {
                     ATTN_SCORES.with(|sc| {
                         if kv_ref.is_q8() {
                             attn_multi8_q8(
-                                &q8[..8 * hd],
-                                &lens,
+                                &q8[..nq * hd],
+                                &lens[..nq],
                                 &kv_ref.kq,
                                 &kv_ref.ks,
                                 &kv_ref.vq,
@@ -3213,12 +3216,12 @@ impl Engine {
                                 hd,
                                 inv_sqrt_hd,
                                 &mut sc.borrow_mut(),
-                                &mut out8[..8 * hd],
+                                &mut out8[..nq * hd],
                             );
                         } else {
                             attn_multi8_f16(
-                                &q8[..8 * hd],
-                                &lens,
+                                &q8[..nq * hd],
+                                &lens[..nq],
                                 &kv_ref.k,
                                 &kv_ref.v,
                                 layer_kv_base + hkv * hd,
@@ -3226,7 +3229,7 @@ impl Engine {
                                 hd,
                                 inv_sqrt_hd,
                                 &mut sc.borrow_mut(),
-                                &mut out8[..8 * hd],
+                                &mut out8[..nq * hd],
                             );
                         }
                     });

@@ -2008,8 +2008,15 @@ fn upload_tiled_matrix(
         }
         TiledMatrix::Q3 { .. } => Err("Q3 tiles are not supported on GPU".to_string()),
         TiledMatrix::Q8_0 { .. } => Err("Q8_0 tiles are not supported on GPU yet".to_string()),
-        TiledMatrix::Q3K { .. } | TiledMatrix::Q2K { .. } | TiledMatrix::IQ4XS { .. } => {
-            Err("Q3_K/Q2_K/IQ4_XS tiles are not supported on GPU yet".to_string())
+        TiledMatrix::Q3K { .. }
+        | TiledMatrix::Q2K { .. }
+        | TiledMatrix::IQ4XS { .. }
+        | TiledMatrix::IQ3XXS { .. }
+        | TiledMatrix::IQ3S { .. }
+        | TiledMatrix::IQ2XXS { .. }
+        | TiledMatrix::IQ2XS { .. }
+        | TiledMatrix::IQ2S { .. } => {
+            Err("Q3_K/Q2_K/IQ4_XS/IQ3/IQ2 tiles are not supported on GPU yet".to_string())
         }
     }
 }

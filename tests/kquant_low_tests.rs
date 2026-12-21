@@ -1,4 +1,4 @@
-//! `Q3_K`, `Q2_K` and `IQ4_XS` weights keep their GGUF bits and scales and take `Q8_K` activations, as
+//! `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S` and the `IQ2` weights keep their GGUF bits and scales and take `Q8_K` activations, as
 //! llama.cpp does. Checked against an f64 reference, scalar against SIMD, and batch against decode.
 
 use beebit::gguf::{dequantize_row_slice, f32_to_f16, GgmlType};
@@ -17,14 +17,17 @@ fn bytes(n: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-/// GGUF rows of `dtype` (`Q3_K`: 110, `Q2_K`: 84, `IQ4_XS`: 136 bytes per 256) with random bits and sane
+/// GGUF rows of `dtype` (`d` first for the `IQ` types, last for the K-quants) with random bits and sane
 /// FP16 scales.
 fn rows_raw(dtype: GgmlType, rows: usize, cols: usize) -> Vec<u8> {
     let bs = dtype.block_geometry().1;
     let mut raw = bytes(rows * cols / 256 * bs, 7 + bs as u64);
     for (i, blk) in raw.chunks_exact_mut(bs).enumerate() {
         let d = f32_to_f16(0.002 + (i % 13) as f32 * 0.0005).to_le_bytes();
-        if dtype == GgmlType::IQ4XS {
+        if matches!(
+            dtype,
+            GgmlType::IQ4XS | GgmlType::IQ3XXS | GgmlType::IQ3S | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S
+        ) {
             blk[0..2].copy_from_slice(&d);
         } else if dtype == GgmlType::Q3K {
             blk[108..110].copy_from_slice(&d);
@@ -95,4 +98,29 @@ fn q2_k_exact() {
 #[test]
 fn iq4_xs_exact() {
     check(GgmlType::IQ4XS);
+}
+
+#[test]
+fn iq3_xxs_exact() {
+    check(GgmlType::IQ3XXS);
+}
+
+#[test]
+fn iq3_s_exact() {
+    check(GgmlType::IQ3S);
+}
+
+#[test]
+fn iq2_xxs_exact() {
+    check(GgmlType::IQ2XXS);
+}
+
+#[test]
+fn iq2_xs_exact() {
+    check(GgmlType::IQ2XS);
+}
+
+#[test]
+fn iq2_s_exact() {
+    check(GgmlType::IQ2S);
 }

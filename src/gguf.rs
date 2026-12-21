@@ -23,7 +23,12 @@ pub enum GgmlType {
     Q5K = 13,
     Q6K = 14,
     Q8K = 15,
+    IQ2XXS = 16,
+    IQ2XS = 17,
+    IQ3XXS = 18,
     IQ4NL = 20,
+    IQ3S = 21,
+    IQ2S = 22,
     IQ4XS = 23,
     BF16 = 30,
     I2S = 36,
@@ -45,7 +50,12 @@ impl GgmlType {
             13 => Ok(Self::Q5K),
             14 => Ok(Self::Q6K),
             15 => Ok(Self::Q8K),
+            16 => Ok(Self::IQ2XXS),
+            17 => Ok(Self::IQ2XS),
+            18 => Ok(Self::IQ3XXS),
             20 => Ok(Self::IQ4NL),
+            21 => Ok(Self::IQ3S),
+            22 => Ok(Self::IQ2S),
             23 => Ok(Self::IQ4XS),
             30 => Ok(Self::BF16),
             36 => Ok(Self::I2S),
@@ -74,6 +84,11 @@ impl GgmlType {
             Self::Q6K => (256, 210),
             Self::Q8K => (256, 292),
             Self::IQ4NL => (32, 18),
+            Self::IQ3XXS => (256, 98),
+            Self::IQ2XXS => (256, 66),
+            Self::IQ2XS => (256, 74),
+            Self::IQ2S => (256, 82),
+            Self::IQ3S => (256, 110),
             Self::IQ4XS => (256, 136),
             Self::I2S => (128, 32),
         }
@@ -562,6 +577,47 @@ pub fn try_dequantize_row_slice(raw: &[u8], dtype: GgmlType, out: &mut [f32]) ->
                 }
             }
         }
+        GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S => {
+            let bs = dtype.block_geometry().1;
+            for (bi, blk) in raw.chunks_exact(bs).enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dst = &mut out[bi * 256..bi * 256 + 256];
+                for ib in 0..8 {
+                    let (w, ls) = iq2_sub_block(dtype, &blk[2..], ib);
+                    for k in 0..32 {
+                        dst[ib * 32 + k] = d * (0.5 + (ls[k / 16] >> 1) as f32) * 0.25 * w[k] as f32;
+                    }
+                }
+            }
+        }
+        GgmlType::IQ3XXS => {
+            // block: d (f16), 64 grid indices, 8 x u32 (4 x 7-bit sign groups + 4-bit scale).
+            for (bi, blk) in raw.chunks_exact(98).enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dst = &mut out[bi * 256..bi * 256 + 256];
+                for ib in 0..8 {
+                    let (w, ls) = iq3xxs_sub_block(&blk[2..98], ib);
+                    let db = d * (0.5 + (ls >> 1) as f32) * 0.5;
+                    for k in 0..32 {
+                        dst[ib * 32 + k] = db * w[k] as f32;
+                    }
+                }
+            }
+        }
+        GgmlType::IQ3S => {
+            // block: d (f16), qs[64], qh[8], signs[32], scales[4] = 110 bytes.
+            for (bi, blk) in raw.chunks_exact(110).enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dst = &mut out[bi * 256..bi * 256 + 256];
+                for ib in 0..8 {
+                    let (w, ls) = iq3s_sub_block(&blk[2..110], ib);
+                    let db = d * ls as f32;
+                    for k in 0..32 {
+                        dst[ib * 32 + k] = db * w[k] as f32;
+                    }
+                }
+            }
+        }
         GgmlType::IQ4NL => {
             // block: d (f16), qs[16] = 18 bytes per 32 values (non-linear 4-bit grid).
             for (bi, blk) in raw.chunks_exact(18).enumerate() {
@@ -669,6 +725,79 @@ pub fn dequantize_row_slice(raw: &[u8], dtype: GgmlType, out: &mut [f32]) {
         eprintln!("[BeeBit] Warning: {err}");
         out.fill(0.0);
     }
+}
+
+/// Signed grid values and the odd scales `2 * s + 1` of the two 16-value halves of 32-value
+/// sub-block `ib` of one `IQ2_XXS`, `IQ2_XS` or `IQ2_S` block (`body` = the bytes after `d`), as
+/// llama.cpp's `dequantize_row_iq2_*`. The weight is `d * scale / 8 * value`.
+pub fn iq2_sub_block(dtype: GgmlType, body: &[u8], ib: usize) -> ([i8; 32], [i32; 2]) {
+    use crate::iq_tables::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
+    let mut w = [0i8; 32];
+    let mut ls = [0i32; 2];
+    for l in 0..4 {
+        let (grid, signs) = match dtype {
+            GgmlType::IQ2XXS => {
+                let q = &body[ib * 8..ib * 8 + 8];
+                let aux = u32::from_le_bytes([q[4], q[5], q[6], q[7]]);
+                ls = [2 * (aux >> 28) as i32 + 1; 2];
+                (IQ2XXS_GRID[q[l] as usize], KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize])
+            }
+            GgmlType::IQ2XS => {
+                let v = u16::from_le_bytes([body[ib * 8 + 2 * l], body[ib * 8 + 2 * l + 1]]);
+                let sc = body[64 + ib];
+                ls = [2 * (sc & 15) as i32 + 1, 2 * (sc >> 4) as i32 + 1];
+                (IQ2XS_GRID[(v & 511) as usize], KSIGNS_IQ2XS[(v >> 9) as usize])
+            }
+            _ => {
+                let idx = body[ib * 4 + l] as usize | ((((body[64 + ib] >> (2 * l)) & 3) as usize) << 8);
+                let sc = body[72 + ib];
+                ls = [2 * (sc & 15) as i32 + 1, 2 * (sc >> 4) as i32 + 1];
+                (IQ2S_GRID[idx], body[32 + ib * 4 + l])
+            }
+        };
+        let g = grid.to_le_bytes();
+        for j in 0..8 {
+            let neg = signs & (1 << j) != 0;
+            w[l * 8 + j] = if neg { -(g[j] as i8) } else { g[j] as i8 };
+        }
+    }
+    (w, ls)
+}
+
+/// Signed grid values and odd scale `2 * s + 1` of 32-value sub-block `ib` of one `IQ3_XXS` block
+/// (`body` = the 96 bytes after `d`). The weight is `d * scale / 4 * value`.
+pub fn iq3xxs_sub_block(body: &[u8], ib: usize) -> ([i8; 32], i32) {
+    use crate::iq_tables::{IQ3XXS_GRID, KSIGNS_IQ2XS};
+    let aux = u32::from_le_bytes([body[64 + 4 * ib], body[65 + 4 * ib], body[66 + 4 * ib], body[67 + 4 * ib]]);
+    let mut w = [0i8; 32];
+    for k in 0..8 {
+        let g = IQ3XXS_GRID[body[ib * 8 + k] as usize].to_le_bytes();
+        let signs = KSIGNS_IQ2XS[((aux >> (7 * (k / 2))) & 127) as usize];
+        for j in 0..4 {
+            let neg = signs & (1 << ((k % 2) * 4 + j)) != 0;
+            w[k * 4 + j] = if neg { -(g[j] as i8) } else { g[j] as i8 };
+        }
+    }
+    (w, 2 * (aux >> 28) as i32 + 1)
+}
+
+/// Signed grid values and odd scale `2 * s + 1` of 32-value sub-block `ib` of one `IQ3_S` block
+/// (`body` = the 108 bytes after `d`). The weight is `d * scale * value`.
+pub fn iq3s_sub_block(body: &[u8], ib: usize) -> ([i8; 32], i32) {
+    use crate::iq_tables::IQ3S_GRID;
+    let (qs, qh, signs, scales) = (&body[0..64], &body[64..72], &body[72..104], &body[104..108]);
+    let mut w = [0i8; 32];
+    for k in 0..8 {
+        let idx = qs[ib * 8 + k] as usize | ((((qh[ib] >> k) & 1) as usize) << 8);
+        let g = IQ3S_GRID[idx].to_le_bytes();
+        let sg = signs[ib * 4 + k / 2];
+        for j in 0..4 {
+            let neg = sg & (1 << ((k % 2) * 4 + j)) != 0;
+            w[k * 4 + j] = if neg { -(g[j] as i8) } else { g[j] as i8 };
+        }
+    }
+    let s = (scales[ib / 2] >> (4 * (ib % 2))) & 0x0F;
+    (w, 2 * s as i32 + 1)
 }
 
 /// The 16 values of the non-linear 4-bit grid shared by `IQ4_NL` and `IQ4_XS` (llama.cpp's

@@ -4,6 +4,7 @@ pub mod fast_head;
 pub mod gguf;
 pub mod gpu;
 pub mod gui;
+pub mod iq_tables;
 pub mod mcp;
 pub mod memory;
 pub mod moe;

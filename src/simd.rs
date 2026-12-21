@@ -225,6 +225,43 @@ pub struct Tile4x256Q3K {
     _pad: [u8; 24],
 }
 
+/// Native exact-repack 4-row x 256-col GGUF `IQ2_XXS` (`F = 0`, `N = 64`), `IQ2_XS` (`F = 1`,
+/// `N = 72`) or `IQ2_S` (`F = 2`, `N = 80`) super-tile: per row the block bytes after `d`,
+/// unchanged. `w = d * (2s + 1) / 8 * grid * sign`, one scale per 16 values.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct Tile4x256IQ2<const F: u8, const N: usize> {
+    pub body: [[u8; N]; 4],
+    pub d_f16: [u16; 4],
+}
+
+/// `IQ2_XXS` tile.
+pub type Tile4x256IQ2XXS = Tile4x256IQ2<0, 64>;
+/// `IQ2_XS` tile.
+pub type Tile4x256IQ2XS = Tile4x256IQ2<1, 72>;
+/// `IQ2_S` tile.
+pub type Tile4x256IQ2S = Tile4x256IQ2<2, 80>;
+
+/// Native exact-repack 4-row x 256-col GGUF `IQ3_XXS` (`S = false`) or `IQ3_S` (`S = true`)
+/// super-tile (480 bytes). Per row and 32-value sub-block `ib`: 8 grid indices (`IQ3_S` adds bit
+/// `k` of `qh[ib]` as bit 8 of index `k`), a 32-bit sign mask and the odd scale `2s + 1`.
+/// `IQ3_XXS`: `w = d * sc / 4 * grid * sign`; `IQ3_S`: `w = d * sc * grid * sign`.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct Tile4x256IQ3<const S: bool> {
+    pub qs: [[u8; 64]; 4],
+    pub signs: [[u32; 8]; 4],
+    pub qh: [[u8; 8]; 4],
+    pub sc: [[u8; 8]; 4],
+    pub d_f16: [u16; 4],
+    _pad: [u8; 24],
+}
+
+/// `IQ3_XXS` tile.
+pub type Tile4x256IQ3XXS = Tile4x256IQ3<false>;
+/// `IQ3_S` tile.
+pub type Tile4x256IQ3S = Tile4x256IQ3<true>;
+
 /// Native exact-repack 4-row x 256-col GGUF `IQ4_XS` super-tile (576 bytes): the original 4-bit
 /// grid indices, sub-block scales (as `scale - 32`) and FP16 `d` of 4 rows.
 /// `w = d * sc[e / 32] * KVALUES_IQ4NL[idx]`; sub-block `ib` keeps llama.cpp's nibble order
@@ -817,6 +854,44 @@ impl TileFormat for Tile4x256Q2K {
     }
 }
 
+impl<const F: u8, const N: usize> TileFormat for Tile4x256IQ2<F, N> {
+    #[inline]
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
+        gemv_tile4_iq2::<F, N>(tiles, act)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8KBlock],
+        _acts_t_flat: &[Q8KBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_iq2_batch_flat::<F, N>(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
+}
+
+impl<const S: bool> TileFormat for Tile4x256IQ3<S> {
+    #[inline]
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
+        gemv_tile4_iq3::<S>(tiles, act)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8KBlock],
+        _acts_t_flat: &[Q8KBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_iq3_batch_flat::<S>(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
+}
+
 impl TileFormat for Tile4x256IQ4XS {
     #[inline]
     fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
@@ -1065,6 +1140,46 @@ pub enum TiledMatrix {
         blocks_per_row: usize,
         data: AlignedBytes,
     },
+    /// Exact GGUF `IQ2_XXS` (raw block bytes kept), dotted with `Q8_K` activations.
+    IQ2XXS {
+        rows: usize,
+        cols: usize,
+        padded_rows: usize,
+        blocks_per_row: usize,
+        data: AlignedBytes,
+    },
+    /// Exact GGUF `IQ2_XS` (raw block bytes kept), dotted with `Q8_K` activations.
+    IQ2XS {
+        rows: usize,
+        cols: usize,
+        padded_rows: usize,
+        blocks_per_row: usize,
+        data: AlignedBytes,
+    },
+    /// Exact GGUF `IQ2_S` (raw block bytes kept), dotted with `Q8_K` activations.
+    IQ2S {
+        rows: usize,
+        cols: usize,
+        padded_rows: usize,
+        blocks_per_row: usize,
+        data: AlignedBytes,
+    },
+    /// Exact GGUF `IQ3_XXS` (grid indices, signs and scales kept), dotted with `Q8_K` activations.
+    IQ3XXS {
+        rows: usize,
+        cols: usize,
+        padded_rows: usize,
+        blocks_per_row: usize,
+        data: AlignedBytes,
+    },
+    /// Exact GGUF `IQ3_S` (grid indices, signs and scales kept), dotted with `Q8_K` activations.
+    IQ3S {
+        rows: usize,
+        cols: usize,
+        padded_rows: usize,
+        blocks_per_row: usize,
+        data: AlignedBytes,
+    },
     /// Exact GGUF `Q8_0` (scales and int8 weights kept), dotted with `Q8_0` activations.
     Q8_0 {
         rows: usize,
@@ -1121,6 +1236,11 @@ impl TiledMatrix {
             | Self::Q3K { rows, .. }
             | Self::Q2K { rows, .. }
             | Self::IQ4XS { rows, .. }
+            | Self::IQ2XXS { rows, .. }
+            | Self::IQ2XS { rows, .. }
+            | Self::IQ2S { rows, .. }
+            | Self::IQ3XXS { rows, .. }
+            | Self::IQ3S { rows, .. }
             | Self::Q5K { rows, .. }
             | Self::Q6 { rows, .. }
             | Self::Q8 { rows, .. } => rows,
@@ -1140,6 +1260,11 @@ impl TiledMatrix {
             | Self::Q3K { cols, .. }
             | Self::Q2K { cols, .. }
             | Self::IQ4XS { cols, .. }
+            | Self::IQ2XXS { cols, .. }
+            | Self::IQ2XS { cols, .. }
+            | Self::IQ2S { cols, .. }
+            | Self::IQ3XXS { cols, .. }
+            | Self::IQ3S { cols, .. }
             | Self::Q5K { cols, .. }
             | Self::Q6 { cols, .. }
             | Self::Q8 { cols, .. } => cols,
@@ -1159,6 +1284,11 @@ impl TiledMatrix {
             | Self::Q3K { data, .. }
             | Self::Q2K { data, .. }
             | Self::IQ4XS { data, .. }
+            | Self::IQ2XXS { data, .. }
+            | Self::IQ2XS { data, .. }
+            | Self::IQ2S { data, .. }
+            | Self::IQ3XXS { data, .. }
+            | Self::IQ3S { data, .. }
             | Self::Q5K { data, .. }
             | Self::Q6 { data, .. }
             | Self::Q8 { data, .. } => data.len(),
@@ -1178,6 +1308,11 @@ impl TiledMatrix {
             | Self::Q3K { blocks_per_row, .. }
             | Self::Q2K { blocks_per_row, .. }
             | Self::IQ4XS { blocks_per_row, .. }
+            | Self::IQ2XXS { blocks_per_row, .. }
+            | Self::IQ2XS { blocks_per_row, .. }
+            | Self::IQ2S { blocks_per_row, .. }
+            | Self::IQ3XXS { blocks_per_row, .. }
+            | Self::IQ3S { blocks_per_row, .. }
             | Self::Q5K { blocks_per_row, .. }
             | Self::Q6 { blocks_per_row, .. }
             | Self::Q8 { blocks_per_row, .. } => blocks_per_row,
@@ -1219,6 +1354,11 @@ impl TiledMatrix {
                 | (Self::Q3K { .. }, Self::Q3K { .. })
                 | (Self::Q2K { .. }, Self::Q2K { .. })
                 | (Self::IQ4XS { .. }, Self::IQ4XS { .. })
+                | (Self::IQ2XXS { .. }, Self::IQ2XXS { .. })
+                | (Self::IQ2XS { .. }, Self::IQ2XS { .. })
+                | (Self::IQ2S { .. }, Self::IQ2S { .. })
+                | (Self::IQ3XXS { .. }, Self::IQ3XXS { .. })
+                | (Self::IQ3S { .. }, Self::IQ3S { .. })
                 | (Self::Q5K { .. }, Self::Q5K { .. })
                 | (Self::Q3 { .. }, Self::Q3 { .. })
         )
@@ -1237,6 +1377,11 @@ impl TiledMatrix {
             | Self::Q3K { padded_rows, .. }
             | Self::Q2K { padded_rows, .. }
             | Self::IQ4XS { padded_rows, .. }
+            | Self::IQ2XXS { padded_rows, .. }
+            | Self::IQ2XS { padded_rows, .. }
+            | Self::IQ2S { padded_rows, .. }
+            | Self::IQ3XXS { padded_rows, .. }
+            | Self::IQ3S { padded_rows, .. }
             | Self::Q5K { padded_rows, .. }
             | Self::Q6 { padded_rows, .. }
             | Self::Q8 { padded_rows, .. } => padded_rows / 4,
@@ -1273,6 +1418,16 @@ impl TiledMatrix {
             Self::pack_q5_0_from_raw(raw, rows, cols)
         } else if dtype == GgmlType::Q3K && cols % 256 == 0 {
             Self::pack_q3k_tiles_from_raw(raw, rows, cols)
+        } else if dtype == GgmlType::IQ2XXS && cols % 256 == 0 {
+            Self::pack_iq2_tiles_from_raw::<0, 64>(raw, rows, cols)
+        } else if dtype == GgmlType::IQ2XS && cols % 256 == 0 {
+            Self::pack_iq2_tiles_from_raw::<1, 72>(raw, rows, cols)
+        } else if dtype == GgmlType::IQ2S && cols % 256 == 0 {
+            Self::pack_iq2_tiles_from_raw::<2, 80>(raw, rows, cols)
+        } else if dtype == GgmlType::IQ3XXS && cols % 256 == 0 {
+            Self::pack_iq3_tiles_from_raw::<false>(raw, rows, cols)
+        } else if dtype == GgmlType::IQ3S && cols % 256 == 0 {
+            Self::pack_iq3_tiles_from_raw::<true>(raw, rows, cols)
         } else if dtype == GgmlType::IQ4XS && cols % 256 == 0 {
             Self::pack_iq4xs_tiles_from_raw(raw, rows, cols)
         } else if dtype == GgmlType::Q2K && cols % 256 == 0 {
@@ -1528,6 +1683,92 @@ impl TiledMatrix {
             }
         }
         Self::Q3K { rows, cols, padded_rows, blocks_per_row, data }
+    }
+
+    /// Exact repack of GGUF `IQ2_XXS` (`F = 0`), `IQ2_XS` (`F = 1`) or `IQ2_S` (`F = 2`) rows into
+    /// `Tile4x256IQ2<F, N>`: each row's block bytes after `d` are kept unchanged.
+    pub fn pack_iq2_tiles_from_raw<const F: u8, const N: usize>(raw: &[u8], rows: usize, cols: usize) -> Self {
+        assert_eq!(cols % 256, 0);
+        let bs = N + 2;
+        let padded_rows = (rows + 3) & !3;
+        let blocks_per_row = cols / 256;
+        let n_tiles = (padded_rows / 4) * blocks_per_row;
+        let mut data = AlignedBytes::zeroed(n_tiles * std::mem::size_of::<Tile4x256IQ2<F, N>>());
+        let tiles = unsafe {
+            std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut Tile4x256IQ2<F, N>, n_tiles)
+        };
+        for rg in 0..(padded_rows / 4) {
+            for b in 0..blocks_per_row {
+                let tile = &mut tiles[rg * blocks_per_row + b];
+                for r_local in 0..4 {
+                    let r = rg * 4 + r_local;
+                    if r >= rows {
+                        continue;
+                    }
+                    let o = (r * blocks_per_row + b) * bs;
+                    tile.d_f16[r_local] = u16::from_le_bytes([raw[o], raw[o + 1]]);
+                    tile.body[r_local].copy_from_slice(&raw[o + 2..o + bs]);
+                }
+            }
+        }
+        match F {
+            0 => Self::IQ2XXS { rows, cols, padded_rows, blocks_per_row, data },
+            1 => Self::IQ2XS { rows, cols, padded_rows, blocks_per_row, data },
+            _ => Self::IQ2S { rows, cols, padded_rows, blocks_per_row, data },
+        }
+    }
+
+    /// Exact repack of GGUF `IQ3_XXS` (`S = false`, 98 bytes per 256) or `IQ3_S` (`S = true`, 110
+    /// bytes per 256) rows into `Tile4x256IQ3<S>`: grid indices kept, the sign bits of each 32-value
+    /// sub-block expanded to one 32-bit mask (bit `v` = value `v` is negative), scales kept as `2s + 1`.
+    pub fn pack_iq3_tiles_from_raw<const S: bool>(raw: &[u8], rows: usize, cols: usize) -> Self {
+        use crate::iq_tables::KSIGNS_IQ2XS;
+        assert_eq!(cols % 256, 0);
+        let bs = if S { 110 } else { 98 };
+        let padded_rows = (rows + 3) & !3;
+        let blocks_per_row = cols / 256;
+        let n_tiles = (padded_rows / 4) * blocks_per_row;
+        let mut data = AlignedBytes::zeroed(n_tiles * std::mem::size_of::<Tile4x256IQ3<S>>());
+        let tiles = unsafe {
+            std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut Tile4x256IQ3<S>, n_tiles)
+        };
+        for rg in 0..(padded_rows / 4) {
+            for b in 0..blocks_per_row {
+                let tile = &mut tiles[rg * blocks_per_row + b];
+                for r_local in 0..4 {
+                    let r = rg * 4 + r_local;
+                    if r >= rows {
+                        continue;
+                    }
+                    let o = (r * blocks_per_row + b) * bs;
+                    let blk = &raw[o..o + bs];
+                    tile.d_f16[r_local] = u16::from_le_bytes([blk[0], blk[1]]);
+                    tile.qs[r_local].copy_from_slice(&blk[2..66]);
+                    for ib in 0..8 {
+                        if S {
+                            tile.qh[r_local][ib] = blk[66 + ib];
+                            let sg = &blk[74 + 4 * ib..78 + 4 * ib];
+                            tile.signs[r_local][ib] = u32::from_le_bytes([sg[0], sg[1], sg[2], sg[3]]);
+                            tile.sc[r_local][ib] = 2 * ((blk[106 + ib / 2] >> (4 * (ib % 2))) & 0x0F) + 1;
+                        } else {
+                            let a = &blk[66 + 4 * ib..70 + 4 * ib];
+                            let aux = u32::from_le_bytes([a[0], a[1], a[2], a[3]]);
+                            let mut m = 0u32;
+                            for l in 0..4 {
+                                m |= (KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize] as u32) << (8 * l);
+                            }
+                            tile.signs[r_local][ib] = m;
+                            tile.sc[r_local][ib] = (2 * (aux >> 28) + 1) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        if S {
+            Self::IQ3S { rows, cols, padded_rows, blocks_per_row, data }
+        } else {
+            Self::IQ3XXS { rows, cols, padded_rows, blocks_per_row, data }
+        }
     }
 
     /// Exact repack of GGUF `IQ4_XS` rows (136 bytes per 256) into `Tile4x256IQ4XS`.
@@ -2041,6 +2282,11 @@ impl TiledMatrix {
                 | Self::Q3K { data, .. }
                 | Self::Q2K { data, .. }
                 | Self::IQ4XS { data, .. }
+                | Self::IQ2XXS { data, .. }
+                | Self::IQ2XS { data, .. }
+                | Self::IQ2S { data, .. }
+                | Self::IQ3XXS { data, .. }
+                | Self::IQ3S { data, .. }
                 | Self::Q5K { data, .. }
                 | Self::Q3 { data, .. }) = p
                 else {
@@ -2106,6 +2352,41 @@ impl TiledMatrix {
                 blocks_per_row,
                 data: concat_tile_slabs::<Tile4x256IQ4XS>(&slab_refs, blocks_per_row),
             },
+            Self::IQ2XXS { .. } => Self::IQ2XXS {
+                rows: total_rows,
+                cols,
+                padded_rows: total_rows,
+                blocks_per_row,
+                data: concat_tile_slabs::<Tile4x256IQ2XXS>(&slab_refs, blocks_per_row),
+            },
+            Self::IQ2XS { .. } => Self::IQ2XS {
+                rows: total_rows,
+                cols,
+                padded_rows: total_rows,
+                blocks_per_row,
+                data: concat_tile_slabs::<Tile4x256IQ2XS>(&slab_refs, blocks_per_row),
+            },
+            Self::IQ2S { .. } => Self::IQ2S {
+                rows: total_rows,
+                cols,
+                padded_rows: total_rows,
+                blocks_per_row,
+                data: concat_tile_slabs::<Tile4x256IQ2S>(&slab_refs, blocks_per_row),
+            },
+            Self::IQ3XXS { .. } => Self::IQ3XXS {
+                rows: total_rows,
+                cols,
+                padded_rows: total_rows,
+                blocks_per_row,
+                data: concat_tile_slabs::<Tile4x256IQ3XXS>(&slab_refs, blocks_per_row),
+            },
+            Self::IQ3S { .. } => Self::IQ3S {
+                rows: total_rows,
+                cols,
+                padded_rows: total_rows,
+                blocks_per_row,
+                data: concat_tile_slabs::<Tile4x256IQ3S>(&slab_refs, blocks_per_row),
+            },
             Self::Q5K { .. } => Self::Q5K {
                 rows: total_rows,
                 cols,
@@ -2170,6 +2451,21 @@ impl TiledMatrix {
             Self::IQ4XS { blocks_per_row, data, .. } => {
                 slab_gemv_q8k::<Tile4x256IQ4XS>(data, *blocks_per_row, rg, act)
             }
+            Self::IQ2XXS { blocks_per_row, data, .. } => {
+                slab_gemv_q8k::<Tile4x256IQ2XXS>(data, *blocks_per_row, rg, act)
+            }
+            Self::IQ2XS { blocks_per_row, data, .. } => {
+                slab_gemv_q8k::<Tile4x256IQ2XS>(data, *blocks_per_row, rg, act)
+            }
+            Self::IQ2S { blocks_per_row, data, .. } => {
+                slab_gemv_q8k::<Tile4x256IQ2S>(data, *blocks_per_row, rg, act)
+            }
+            Self::IQ3XXS { blocks_per_row, data, .. } => {
+                slab_gemv_q8k::<Tile4x256IQ3XXS>(data, *blocks_per_row, rg, act)
+            }
+            Self::IQ3S { blocks_per_row, data, .. } => {
+                slab_gemv_q8k::<Tile4x256IQ3S>(data, *blocks_per_row, rg, act)
+            }
             Self::Q5K { blocks_per_row, data, .. } => {
                 slab_gemv_q8k::<Tile4x256Q5K>(data, *blocks_per_row, rg, act)
             }
@@ -2197,6 +2493,26 @@ impl TiledMatrix {
             Self::IQ4XS { blocks_per_row, data, .. } => {
                 let t = tiles_from_bytes::<Tile4x256IQ4XS>(data);
                 Some(gemv_tile4_iq4xs_scalar(&t[rg * blocks_per_row..(rg + 1) * blocks_per_row], act))
+            }
+            Self::IQ2XXS { blocks_per_row, data, .. } => {
+                let t = tiles_from_bytes::<Tile4x256IQ2XXS>(data);
+                Some(gemv_tile4_iq2xxs_scalar(&t[rg * blocks_per_row..(rg + 1) * blocks_per_row], act))
+            }
+            Self::IQ2XS { blocks_per_row, data, .. } => {
+                let t = tiles_from_bytes::<Tile4x256IQ2XS>(data);
+                Some(gemv_tile4_iq2xs_scalar(&t[rg * blocks_per_row..(rg + 1) * blocks_per_row], act))
+            }
+            Self::IQ2S { blocks_per_row, data, .. } => {
+                let t = tiles_from_bytes::<Tile4x256IQ2S>(data);
+                Some(gemv_tile4_iq2s_scalar(&t[rg * blocks_per_row..(rg + 1) * blocks_per_row], act))
+            }
+            Self::IQ3XXS { blocks_per_row, data, .. } => {
+                let t = tiles_from_bytes::<Tile4x256IQ3XXS>(data);
+                Some(gemv_tile4_iq3xxs_scalar(&t[rg * blocks_per_row..(rg + 1) * blocks_per_row], act))
+            }
+            Self::IQ3S { blocks_per_row, data, .. } => {
+                let t = tiles_from_bytes::<Tile4x256IQ3S>(data);
+                Some(gemv_tile4_iq3s_scalar(&t[rg * blocks_per_row..(rg + 1) * blocks_per_row], act))
             }
             _ => None,
         }
@@ -2451,6 +2767,31 @@ impl TiledMatrix {
                     data, *blocks_per_row, rg0, n_rg, batch_acts, batch_acts_t, out_batch,
                 );
             }
+            Self::IQ2XXS { blocks_per_row, data, .. } => {
+                slab_gemm_batch_multi_q8k::<Tile4x256IQ2XXS>(
+                    data, *blocks_per_row, rg0, n_rg, batch_acts, batch_acts_t, out_batch,
+                );
+            }
+            Self::IQ2XS { blocks_per_row, data, .. } => {
+                slab_gemm_batch_multi_q8k::<Tile4x256IQ2XS>(
+                    data, *blocks_per_row, rg0, n_rg, batch_acts, batch_acts_t, out_batch,
+                );
+            }
+            Self::IQ2S { blocks_per_row, data, .. } => {
+                slab_gemm_batch_multi_q8k::<Tile4x256IQ2S>(
+                    data, *blocks_per_row, rg0, n_rg, batch_acts, batch_acts_t, out_batch,
+                );
+            }
+            Self::IQ3XXS { blocks_per_row, data, .. } => {
+                slab_gemm_batch_multi_q8k::<Tile4x256IQ3XXS>(
+                    data, *blocks_per_row, rg0, n_rg, batch_acts, batch_acts_t, out_batch,
+                );
+            }
+            Self::IQ3S { blocks_per_row, data, .. } => {
+                slab_gemm_batch_multi_q8k::<Tile4x256IQ3S>(
+                    data, *blocks_per_row, rg0, n_rg, batch_acts, batch_acts_t, out_batch,
+                );
+            }
             Self::Q5K { blocks_per_row, data, .. } => {
                 slab_gemm_batch_multi_q8k::<Tile4x256Q5K>(
                     data, *blocks_per_row, rg0, n_rg, batch_acts, batch_acts_t, out_batch,
@@ -2521,6 +2862,31 @@ impl TiledMatrix {
             }
             Self::IQ4XS { blocks_per_row, data, .. } => {
                 slab_gemm_batch_flat_q8k::<Tile4x256IQ4XS>(
+                    data, *blocks_per_row, rg0, n_rg, b_cnt, acts_block_major, acts_t_block_major, out_batch,
+                );
+            }
+            Self::IQ2XXS { blocks_per_row, data, .. } => {
+                slab_gemm_batch_flat_q8k::<Tile4x256IQ2XXS>(
+                    data, *blocks_per_row, rg0, n_rg, b_cnt, acts_block_major, acts_t_block_major, out_batch,
+                );
+            }
+            Self::IQ2XS { blocks_per_row, data, .. } => {
+                slab_gemm_batch_flat_q8k::<Tile4x256IQ2XS>(
+                    data, *blocks_per_row, rg0, n_rg, b_cnt, acts_block_major, acts_t_block_major, out_batch,
+                );
+            }
+            Self::IQ2S { blocks_per_row, data, .. } => {
+                slab_gemm_batch_flat_q8k::<Tile4x256IQ2S>(
+                    data, *blocks_per_row, rg0, n_rg, b_cnt, acts_block_major, acts_t_block_major, out_batch,
+                );
+            }
+            Self::IQ3XXS { blocks_per_row, data, .. } => {
+                slab_gemm_batch_flat_q8k::<Tile4x256IQ3XXS>(
+                    data, *blocks_per_row, rg0, n_rg, b_cnt, acts_block_major, acts_t_block_major, out_batch,
+                );
+            }
+            Self::IQ3S { blocks_per_row, data, .. } => {
+                slab_gemm_batch_flat_q8k::<Tile4x256IQ3S>(
                     data, *blocks_per_row, rg0, n_rg, b_cnt, acts_block_major, acts_t_block_major, out_batch,
                 );
             }
@@ -2683,6 +3049,41 @@ impl TiledMatrix {
                 padded_rows: total_rows,
                 blocks_per_row: bpr,
                 data: interleave_tile_slabs::<Tile4x256IQ4XS>(da, db, n_groups, bpr, strip_groups),
+            },
+            (Self::IQ2XXS { data: da, .. }, Self::IQ2XXS { data: db, .. }) => Self::IQ2XXS {
+                rows: total_rows,
+                cols,
+                padded_rows: total_rows,
+                blocks_per_row: bpr,
+                data: interleave_tile_slabs::<Tile4x256IQ2XXS>(da, db, n_groups, bpr, strip_groups),
+            },
+            (Self::IQ2XS { data: da, .. }, Self::IQ2XS { data: db, .. }) => Self::IQ2XS {
+                rows: total_rows,
+                cols,
+                padded_rows: total_rows,
+                blocks_per_row: bpr,
+                data: interleave_tile_slabs::<Tile4x256IQ2XS>(da, db, n_groups, bpr, strip_groups),
+            },
+            (Self::IQ2S { data: da, .. }, Self::IQ2S { data: db, .. }) => Self::IQ2S {
+                rows: total_rows,
+                cols,
+                padded_rows: total_rows,
+                blocks_per_row: bpr,
+                data: interleave_tile_slabs::<Tile4x256IQ2S>(da, db, n_groups, bpr, strip_groups),
+            },
+            (Self::IQ3XXS { data: da, .. }, Self::IQ3XXS { data: db, .. }) => Self::IQ3XXS {
+                rows: total_rows,
+                cols,
+                padded_rows: total_rows,
+                blocks_per_row: bpr,
+                data: interleave_tile_slabs::<Tile4x256IQ3XXS>(da, db, n_groups, bpr, strip_groups),
+            },
+            (Self::IQ3S { data: da, .. }, Self::IQ3S { data: db, .. }) => Self::IQ3S {
+                rows: total_rows,
+                cols,
+                padded_rows: total_rows,
+                blocks_per_row: bpr,
+                data: interleave_tile_slabs::<Tile4x256IQ3S>(da, db, n_groups, bpr, strip_groups),
             },
             (Self::Q5K { data: da, .. }, Self::Q5K { data: db, .. }) => Self::Q5K {
                 rows: total_rows,
@@ -8728,6 +9129,400 @@ unsafe fn gemm_tile4_q2k_batch_flat_avx2(
                 let m = _mm_mul_ps(dm4, ad);
                 let o = out.as_mut_ptr().add(bi) as *mut f32;
                 _mm_storeu_ps(o, _mm_add_ps(_mm_loadu_ps(o), _mm_sub_ps(_mm_mul_ps(d, i4), _mm_mul_ps(m, m4))));
+            }
+        }
+    }
+}
+
+/// Grid entries (8 magnitudes each), 32-bit sign mask (bit `v` = value `v` negative) and the odd
+/// scales of the two 16-value halves of sub-block `ib` of row `r`.
+#[inline(always)]
+fn iq2_parts<const F: u8, const N: usize>(t: &Tile4x256IQ2<F, N>, r: usize, ib: usize) -> ([u64; 4], u32, [u8; 2]) {
+    use crate::iq_tables::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
+    let b = &t.body[r];
+    let mut g = [0u64; 4];
+    let mut mask = 0u32;
+    let sc;
+    match F {
+        0 => {
+            let aux = u32::from_le_bytes([b[ib * 8 + 4], b[ib * 8 + 5], b[ib * 8 + 6], b[ib * 8 + 7]]);
+            for l in 0..4 {
+                g[l] = IQ2XXS_GRID[b[ib * 8 + l] as usize];
+                mask |= (KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize] as u32) << (8 * l);
+            }
+            let s = (2 * (aux >> 28) + 1) as u8;
+            sc = [s, s];
+        }
+        1 => {
+            for l in 0..4 {
+                let v = u16::from_le_bytes([b[ib * 8 + 2 * l], b[ib * 8 + 2 * l + 1]]);
+                g[l] = IQ2XS_GRID[(v & 511) as usize];
+                mask |= (KSIGNS_IQ2XS[(v >> 9) as usize] as u32) << (8 * l);
+            }
+            sc = [2 * (b[64 + ib] & 15) + 1, 2 * (b[64 + ib] >> 4) + 1];
+        }
+        _ => {
+            for l in 0..4 {
+                g[l] = IQ2S_GRID[b[ib * 4 + l] as usize | ((((b[64 + ib] >> (2 * l)) & 3) as usize) << 8)];
+            }
+            mask = u32::from_le_bytes([b[32 + ib * 4], b[33 + ib * 4], b[34 + ib * 4], b[35 + ib * 4]]);
+            sc = [2 * (b[72 + ib] & 15) + 1, 2 * (b[72 + ib] >> 4) + 1];
+        }
+    }
+    (g, mask, sc)
+}
+
+/// Scalar reference for [`gemv_tile4_iq2`] (same integer math, same float order).
+pub fn gemv_tile4_iq2_scalar<const F: u8, const N: usize>(tiles: &[Tile4x256IQ2<F, N>], act: &[Q8KBlock]) -> [f32; 4] {
+    let mut sum = [0.0f32; 4];
+    for (tile, a) in tiles.iter().zip(act.iter()) {
+        for r in 0..4 {
+            let mut isum = 0i32;
+            for ib in 0..8 {
+                let (g, mask, sc) = iq2_parts(tile, r, ib);
+                for h in 0..2 {
+                    let mut dot = 0i32;
+                    for v in h * 16..h * 16 + 16 {
+                        let p = g[v / 8].to_le_bytes()[v % 8] as i32 * a.qs[ib * 32 + v] as i32;
+                        dot += if mask >> v & 1 != 0 { -p } else { p };
+                    }
+                    isum += sc[h] as i32 * dot;
+                }
+            }
+            sum[r] += (f16_to_f32(tile.d_f16[r]) * 0.125 * a.d) * isum as f32;
+        }
+    }
+    sum
+}
+
+/// `IQ2_XXS` scalar reference (test hook).
+pub fn gemv_tile4_iq2xxs_scalar(tiles: &[Tile4x256IQ2XXS], act: &[Q8KBlock]) -> [f32; 4] {
+    gemv_tile4_iq2_scalar(tiles, act)
+}
+
+/// `IQ2_XS` scalar reference (test hook).
+pub fn gemv_tile4_iq2xs_scalar(tiles: &[Tile4x256IQ2XS], act: &[Q8KBlock]) -> [f32; 4] {
+    gemv_tile4_iq2_scalar(tiles, act)
+}
+
+/// `IQ2_S` scalar reference (test hook).
+pub fn gemv_tile4_iq2s_scalar(tiles: &[Tile4x256IQ2S], act: &[Q8KBlock]) -> [f32; 4] {
+    gemv_tile4_iq2_scalar(tiles, act)
+}
+
+/// 4 dot products `W[4 rows, :] * x_q8k` over native `Tile4x256IQ2<F, N>`.
+#[inline(always)]
+pub fn gemv_tile4_iq2<const F: u8, const N: usize>(tiles: &[Tile4x256IQ2<F, N>], act: &[Q8KBlock]) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma_f16c() {
+            return unsafe { gemv_tile4_iq2_avx2(tiles, act) };
+        }
+    }
+    gemv_tile4_iq2_scalar(tiles, act)
+}
+
+/// Unsigned grid magnitudes, `+-1` signs and i16 scales of sub-block `ib` of row `r`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn iq2_decode<const F: u8, const N: usize>(t: &Tile4x256IQ2<F, N>, r: usize, ib: usize) -> (__m256i, __m256i, __m256i) {
+    let (g, mask, sc) = iq2_parts(t, r, ib);
+    let gv = _mm256_setr_epi64x(g[0] as i64, g[1] as i64, g[2] as i64, g[3] as i64);
+    (gv, iq_sign_pm1(mask), scale_pair_epi16(sc[0] as i16, sc[1] as i16))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn gemv_tile4_iq2_avx2<const F: u8, const N: usize>(tiles: &[Tile4x256IQ2<F, N>], act: &[Q8KBlock]) -> [f32; 4] {
+    let mut acc_f32 = _mm_setzero_ps();
+    let dmul = _mm_set1_ps(0.125);
+    let n = tiles.len();
+    for b in 0..n {
+        if b + 1 < n {
+            let next_ptr = tiles.as_ptr().add(b + 1) as *const i8;
+            for o in (0..std::mem::size_of::<Tile4x256IQ2<F, N>>()).step_by(64) {
+                _mm_prefetch(next_ptr.add(o), _MM_HINT_T0);
+            }
+        }
+        let tile = &tiles[b];
+        let a = &act[b];
+        let mut isum = [_mm256_setzero_si256(); 4];
+        for ib in 0..8 {
+            let x = _mm256_loadu_si256(a.qs.as_ptr().add(ib * 32) as *const __m256i);
+            for r in 0..4 {
+                let (g, sgn, sc) = iq2_decode(tile, r, ib);
+                let p = _mm256_maddubs_epi16(g, _mm256_sign_epi8(x, sgn));
+                isum[r] = _mm256_add_epi32(isum[r], _mm256_madd_epi16(p, sc));
+            }
+        }
+        let i4 = hsum4_epi32_avx2(isum[0], isum[1], isum[2], isum[3]);
+        let d4 = _mm_mul_ps(_mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16.as_ptr() as *const __m128i)), dmul);
+        let d = _mm_mul_ps(d4, _mm_set1_ps(a.d));
+        acc_f32 = _mm_add_ps(acc_f32, _mm_mul_ps(d, _mm_cvtepi32_ps(i4)));
+    }
+    let mut out = [0.0f32; 4];
+    _mm_storeu_ps(out.as_mut_ptr(), acc_f32);
+    out
+}
+
+/// Block-major batched GEMM over `Tile4x256IQ2<F, N>`: each tile is decoded once for all tokens,
+/// with the integer sums and float order of [`gemv_tile4_iq2`] (decode bits for every token).
+pub fn gemm_tile4_iq2_batch_flat<const F: u8, const N: usize>(
+    tiles: &[Tile4x256IQ2<F, N>],
+    bpr: usize,
+    b_cnt: usize,
+    acts_flat: &[Q8KBlock],
+    out_batch: &mut [[f32; 4]],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma_f16c() {
+            let n_rg = tiles.len() / bpr;
+            assert!(n_rg * bpr == tiles.len() && out_batch.len() >= n_rg * b_cnt);
+            assert!(acts_flat.len() >= bpr * b_cnt);
+            unsafe { gemm_tile4_iq2_batch_flat_avx2(tiles, bpr, b_cnt, acts_flat, out_batch) };
+            return;
+        }
+    }
+    gemm_tile4_q8k_by_gemv(tiles, bpr, b_cnt, acts_flat, out_batch, gemv_tile4_iq2::<F, N>);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn gemm_tile4_iq2_batch_flat_avx2<const F: u8, const N: usize>(
+    tiles: &[Tile4x256IQ2<F, N>],
+    bpr: usize,
+    b_cnt: usize,
+    acts_flat: &[Q8KBlock],
+    out_batch: &mut [[f32; 4]],
+) {
+    let n_rg = tiles.len() / bpr;
+    let dmul = _mm_set1_ps(0.125);
+    let mut g = [[_mm256_setzero_si256(); 8]; 4];
+    let mut sg = [[_mm256_setzero_si256(); 8]; 4];
+    let mut sc = [[_mm256_setzero_si256(); 8]; 4];
+    for j in 0..n_rg {
+        let out = &mut out_batch[j * b_cnt..(j + 1) * b_cnt];
+        out.fill([0.0; 4]);
+        for b in 0..bpr {
+            let tile = &tiles[j * bpr + b];
+            for r in 0..4 {
+                for ib in 0..8 {
+                    (g[r][ib], sg[r][ib], sc[r][ib]) = iq2_decode(tile, r, ib);
+                }
+            }
+            let d4 = _mm_mul_ps(_mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16.as_ptr() as *const __m128i)), dmul);
+            let acts = &acts_flat[b * b_cnt..(b + 1) * b_cnt];
+            for (bi, a) in acts.iter().enumerate() {
+                let mut isum = [_mm256_setzero_si256(); 4];
+                for ib in 0..8 {
+                    let x = _mm256_loadu_si256(a.qs.as_ptr().add(ib * 32) as *const __m256i);
+                    for r in 0..4 {
+                        let p = _mm256_maddubs_epi16(g[r][ib], _mm256_sign_epi8(x, sg[r][ib]));
+                        isum[r] = _mm256_add_epi32(isum[r], _mm256_madd_epi16(p, sc[r][ib]));
+                    }
+                }
+                let i4 = hsum4_epi32_avx2(isum[0], isum[1], isum[2], isum[3]);
+                let d = _mm_mul_ps(d4, _mm_set1_ps(a.d));
+                let o = out.as_mut_ptr().add(bi) as *mut f32;
+                _mm_storeu_ps(o, _mm_add_ps(_mm_loadu_ps(o), _mm_mul_ps(d, _mm_cvtepi32_ps(i4))));
+            }
+        }
+    }
+}
+
+/// Grid index `k` (`0..8`) of sub-block `ib` of row `r`.
+#[inline(always)]
+fn iq3_grid<const S: bool>(t: &Tile4x256IQ3<S>, r: usize, ib: usize, k: usize) -> u32 {
+    let q = t.qs[r][ib * 8 + k] as usize;
+    if S {
+        crate::iq_tables::IQ3S_GRID[q | ((((t.qh[r][ib] >> k) & 1) as usize) << 8)]
+    } else {
+        crate::iq_tables::IQ3XXS_GRID[q]
+    }
+}
+
+/// `IQ3_XXS` folds the `1/4` of its scale into `d` (exact: a power of two).
+#[inline(always)]
+const fn iq3_d_mul<const S: bool>() -> f32 {
+    if S { 1.0 } else { 0.25 }
+}
+
+/// Scalar reference for [`gemv_tile4_iq3`] (same integer math, same float order).
+pub fn gemv_tile4_iq3_scalar<const S: bool>(tiles: &[Tile4x256IQ3<S>], act: &[Q8KBlock]) -> [f32; 4] {
+    let mut sum = [0.0f32; 4];
+    for (tile, a) in tiles.iter().zip(act.iter()) {
+        for r in 0..4 {
+            let mut isum = 0i32;
+            for ib in 0..8 {
+                let mut dot = 0i32;
+                for k in 0..8 {
+                    let g = iq3_grid(tile, r, ib, k).to_le_bytes();
+                    for j in 0..4 {
+                        let v = k * 4 + j;
+                        let x = a.qs[ib * 32 + v] as i32;
+                        let p = g[j] as i32 * x;
+                        dot += if tile.signs[r][ib] >> v & 1 != 0 { -p } else { p };
+                    }
+                }
+                isum += tile.sc[r][ib] as i32 * dot;
+            }
+            sum[r] += (f16_to_f32(tile.d_f16[r]) * iq3_d_mul::<S>() * a.d) * isum as f32;
+        }
+    }
+    sum
+}
+
+/// `IQ3_XXS` scalar reference (test hook).
+pub fn gemv_tile4_iq3xxs_scalar(tiles: &[Tile4x256IQ3XXS], act: &[Q8KBlock]) -> [f32; 4] {
+    gemv_tile4_iq3_scalar::<false>(tiles, act)
+}
+
+/// `IQ3_S` scalar reference (test hook).
+pub fn gemv_tile4_iq3s_scalar(tiles: &[Tile4x256IQ3S], act: &[Q8KBlock]) -> [f32; 4] {
+    gemv_tile4_iq3_scalar::<true>(tiles, act)
+}
+
+/// 4 dot products `W[4 rows, :] * x_q8k` over native `Tile4x256IQ3<S>`.
+#[inline(always)]
+pub fn gemv_tile4_iq3<const S: bool>(tiles: &[Tile4x256IQ3<S>], act: &[Q8KBlock]) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma_f16c() {
+            return unsafe { gemv_tile4_iq3_avx2::<S>(tiles, act) };
+        }
+    }
+    gemv_tile4_iq3_scalar::<S>(tiles, act)
+}
+
+/// Unsigned grid magnitudes, `+-1` signs and broadcast i16 scale of sub-block `ib` of row `r`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn iq3_decode<const S: bool>(t: &Tile4x256IQ3<S>, r: usize, ib: usize) -> (__m256i, __m256i, __m256i) {
+    let g = _mm256_setr_epi32(
+        iq3_grid(t, r, ib, 0) as i32,
+        iq3_grid(t, r, ib, 1) as i32,
+        iq3_grid(t, r, ib, 2) as i32,
+        iq3_grid(t, r, ib, 3) as i32,
+        iq3_grid(t, r, ib, 4) as i32,
+        iq3_grid(t, r, ib, 5) as i32,
+        iq3_grid(t, r, ib, 6) as i32,
+        iq3_grid(t, r, ib, 7) as i32,
+    );
+    (g, iq_sign_pm1(t.signs[r][ib]), _mm256_set1_epi16(t.sc[r][ib] as i16))
+}
+
+/// i8 lanes `-1` where bit `v` of `mask` is set, `+1` elsewhere.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn iq_sign_pm1(mask: u32) -> __m256i {
+    let m = _mm256_set1_epi32(mask as i32);
+    let shuf = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+    );
+    let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+    let neg = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(m, shuf), bits), bits);
+    _mm256_or_si256(neg, _mm256_set1_epi8(1))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn gemv_tile4_iq3_avx2<const S: bool>(tiles: &[Tile4x256IQ3<S>], act: &[Q8KBlock]) -> [f32; 4] {
+    let mut acc_f32 = _mm_setzero_ps();
+    let dmul = _mm_set1_ps(iq3_d_mul::<S>());
+    let n = tiles.len();
+    for b in 0..n {
+        if b + 1 < n {
+            let next_ptr = tiles.as_ptr().add(b + 1) as *const i8;
+            for o in (0..std::mem::size_of::<Tile4x256IQ3<S>>()).step_by(64) {
+                _mm_prefetch(next_ptr.add(o), _MM_HINT_T0);
+            }
+        }
+        let tile = &tiles[b];
+        let a = &act[b];
+        let mut isum = [_mm256_setzero_si256(); 4];
+        for ib in 0..8 {
+            let x = _mm256_loadu_si256(a.qs.as_ptr().add(ib * 32) as *const __m256i);
+            for r in 0..4 {
+                let (g, sgn, sc) = iq3_decode(tile, r, ib);
+                let p = _mm256_maddubs_epi16(g, _mm256_sign_epi8(x, sgn));
+                isum[r] = _mm256_add_epi32(isum[r], _mm256_madd_epi16(p, sc));
+            }
+        }
+        let i4 = hsum4_epi32_avx2(isum[0], isum[1], isum[2], isum[3]);
+        let d4 = _mm_mul_ps(_mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16.as_ptr() as *const __m128i)), dmul);
+        let d = _mm_mul_ps(d4, _mm_set1_ps(a.d));
+        acc_f32 = _mm_add_ps(acc_f32, _mm_mul_ps(d, _mm_cvtepi32_ps(i4)));
+    }
+    let mut out = [0.0f32; 4];
+    _mm_storeu_ps(out.as_mut_ptr(), acc_f32);
+    out
+}
+
+/// Block-major batched GEMM over `Tile4x256IQ3<S>`: each tile is decoded once for all tokens,
+/// with the integer sums and float order of [`gemv_tile4_iq3`] (decode bits for every token).
+pub fn gemm_tile4_iq3_batch_flat<const S: bool>(
+    tiles: &[Tile4x256IQ3<S>],
+    bpr: usize,
+    b_cnt: usize,
+    acts_flat: &[Q8KBlock],
+    out_batch: &mut [[f32; 4]],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma_f16c() {
+            let n_rg = tiles.len() / bpr;
+            assert!(n_rg * bpr == tiles.len() && out_batch.len() >= n_rg * b_cnt);
+            assert!(acts_flat.len() >= bpr * b_cnt);
+            unsafe { gemm_tile4_iq3_batch_flat_avx2::<S>(tiles, bpr, b_cnt, acts_flat, out_batch) };
+            return;
+        }
+    }
+    gemm_tile4_q8k_by_gemv(tiles, bpr, b_cnt, acts_flat, out_batch, gemv_tile4_iq3::<S>);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn gemm_tile4_iq3_batch_flat_avx2<const S: bool>(
+    tiles: &[Tile4x256IQ3<S>],
+    bpr: usize,
+    b_cnt: usize,
+    acts_flat: &[Q8KBlock],
+    out_batch: &mut [[f32; 4]],
+) {
+    let n_rg = tiles.len() / bpr;
+    let dmul = _mm_set1_ps(iq3_d_mul::<S>());
+    let mut g = [[_mm256_setzero_si256(); 8]; 4];
+    let mut sg = [[_mm256_setzero_si256(); 8]; 4];
+    let mut sc = [[_mm256_setzero_si256(); 8]; 4];
+    for j in 0..n_rg {
+        let out = &mut out_batch[j * b_cnt..(j + 1) * b_cnt];
+        out.fill([0.0; 4]);
+        for b in 0..bpr {
+            let tile = &tiles[j * bpr + b];
+            for r in 0..4 {
+                for ib in 0..8 {
+                    (g[r][ib], sg[r][ib], sc[r][ib]) = iq3_decode(tile, r, ib);
+                }
+            }
+            let d4 = _mm_mul_ps(_mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16.as_ptr() as *const __m128i)), dmul);
+            let acts = &acts_flat[b * b_cnt..(b + 1) * b_cnt];
+            for (bi, a) in acts.iter().enumerate() {
+                let mut isum = [_mm256_setzero_si256(); 4];
+                for ib in 0..8 {
+                    let x = _mm256_loadu_si256(a.qs.as_ptr().add(ib * 32) as *const __m256i);
+                    for r in 0..4 {
+                        let p = _mm256_maddubs_epi16(g[r][ib], _mm256_sign_epi8(x, sg[r][ib]));
+                        isum[r] = _mm256_add_epi32(isum[r], _mm256_madd_epi16(p, sc[r][ib]));
+                    }
+                }
+                let i4 = hsum4_epi32_avx2(isum[0], isum[1], isum[2], isum[3]);
+                let d = _mm_mul_ps(d4, _mm_set1_ps(a.d));
+                let o = out.as_mut_ptr().add(bi) as *mut f32;
+                _mm_storeu_ps(o, _mm_add_ps(_mm_loadu_ps(o), _mm_mul_ps(d, _mm_cvtepi32_ps(i4))));
             }
         }
     }

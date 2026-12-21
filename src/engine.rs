@@ -281,6 +281,47 @@ pub fn fit_context(requested: usize, train_ctx: usize, kv_bytes_per_token: usize
     ctx
 }
 
+/// Decode-time split per token with `BEEBIT_PROFILE=1`: attention part of each layer, FFN/MoE part
+/// of each layer, and the whole `forward_hidden` (the rest of a token is the LM head and sampling).
+pub mod profile {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::OnceLock;
+    pub static ATTN_NS: AtomicU64 = AtomicU64::new(0);
+    pub static FFN_NS: AtomicU64 = AtomicU64::new(0);
+    pub static HIDDEN_NS: AtomicU64 = AtomicU64::new(0);
+    pub fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("BEEBIT_PROFILE").is_ok_and(|v| v == "1"))
+    }
+    pub fn add(c: &AtomicU64, since: Option<std::time::Instant>) {
+        if let Some(t) = since {
+            c.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+    pub fn now() -> Option<std::time::Instant> {
+        on().then(std::time::Instant::now)
+    }
+    pub fn reset() {
+        for c in [&ATTN_NS, &FFN_NS, &HIDDEN_NS] {
+            c.store(0, Relaxed);
+        }
+    }
+    /// Milliseconds per token of each part for `tokens` decoded tokens that took `total_s`.
+    pub fn report(tokens: usize, total_s: f64) -> Option<String> {
+        if !on() || tokens == 0 {
+            return None;
+        }
+        let ms = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e6 / tokens as f64;
+        let total = total_s * 1e3 / tokens as f64;
+        let (a, f, h) = (ms(&ATTN_NS), ms(&FFN_NS), ms(&HIDDEN_NS));
+        Some(format!(
+            "[BeeBit Profile] per token: attention {a:.2} ms, ffn/moe {f:.2} ms, other layer work {:.2} ms, head+sampling {:.2} ms, total {total:.2} ms",
+            (h - a - f).max(0.0),
+            (total - h).max(0.0)
+        ))
+    }
+}
+
 #[inline(always)]
 fn relu2(x: f32) -> f32 {
     let r = x.max(0.0);
@@ -2028,6 +2069,7 @@ impl Engine {
         }
         // `_mode` is kept for API stability: the weight format is fixed at load time and every
         // remaining mode runs the same dense per-token path.
+        let t_hidden = profile::now();
         self.token_embd_q8
             .dequantize_row(token_id as usize, &mut scratch.x);
 
@@ -2069,6 +2111,7 @@ impl Engine {
                 }
             }
         }
+        profile::add(&profile::HIDDEN_NS, t_hidden);
     }
 
     fn run_layer_inmem(
@@ -2083,6 +2126,7 @@ impl Engine {
         let cfg = &self.cfg;
         let hd = cfg.head_dim;
         let groups_per_head = hd / 4;
+        let t_attn = profile::now();
 
         // 1. Attention RMSNorm + Activation Quantize (W1.58A8 per-vector for BitNet, Q8K for Qwen/Llama)
         rmsnorm(
@@ -2279,6 +2323,8 @@ impl Engine {
             scratch.x[i] += proj_out[i];
         }
 
+        profile::add(&profile::ATTN_NS, t_attn);
+        let t_ffn = profile::now();
         // 5. FFN RMSNorm + Activation Quantize
         rmsnorm(
             &scratch.x,
@@ -2512,6 +2558,7 @@ impl Engine {
                 scratch.x[i] += dn_out[i];
             }
         }
+        profile::add(&profile::FFN_NS, t_ffn);
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -31,6 +31,16 @@ const STRIP_GROUPS: usize = 8;
 const DOWN_GROUPS: usize = 16;
 /// Batches with at least this many (token, expert) slots read the next layer's experts ahead.
 const PREFETCH_MIN_SLOTS: usize = 128;
+/// Router logits are split across threads by expert when a batch has at most this many tokens.
+const ROUTER_SPLIT_MAX_B: usize = 2;
+/// Experts per router task in that split.
+const ROUTER_SPLIT_EXPERTS: usize = 8;
+
+/// `BEEBIT_MOE_ROUTER_SPLIT=0` turns the decode router split off (for A/B speed checks).
+fn router_split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BEEBIT_MOE_ROUTER_SPLIT").map_or(true, |v| v != "0"))
+}
 
 /// Concurrent expert reads when many experts are missing (`BEEBIT_MOE_IO_THREADS`, default 16).
 fn io_threads() -> usize {
@@ -909,7 +919,25 @@ impl MoeFfn {
         scratch.ensure(b, k, ne, d);
 
         // 1. Router: per token logits -> probabilities -> top-k (descending) -> weights.
+        // Decode has one or two tokens: one thread per token would read the whole f32 router
+        // (n_expert x d, 1 MiB per layer on Qwen3-30B-A3B) alone, so the logits are split across
+        // threads by expert first. Every dot product is the same, so results are bit-identical.
+        let split = b <= ROUTER_SPLIT_MAX_B && router_split_on();
+        if split {
+            grow(&mut scratch.logits, b * ne);
+            let chunks = ne.div_ceil(ROUTER_SPLIT_EXPERTS);
+            let xn = SyncPtr(scratch.xn.as_mut_ptr());
+            let lg = SyncPtr(scratch.logits.as_mut_ptr());
+            pool.parallel_for(b * chunks, |_tid, t| {
+                let (bi, c) = (t / chunks, t % chunks);
+                let x = std::slice::from_raw_parts(xn.get().add(bi * d), d);
+                for e in c * ROUTER_SPLIT_EXPERTS..((c + 1) * ROUTER_SPLIT_EXPERTS).min(ne) {
+                    *lg.get().add(bi * ne + e) = dot_f32(&self.router[e * d..(e + 1) * d], x);
+                }
+            });
+        }
         {
+            let lg = SyncPtr(scratch.logits.as_mut_ptr());
             let xn = SyncPtr(scratch.xn.as_mut_ptr());
             let sel_e = SyncPtr(scratch.sel_e.as_mut_ptr());
             let sel_w = SyncPtr(scratch.sel_w.as_mut_ptr());
@@ -919,7 +947,11 @@ impl MoeFfn {
                 ROUTER_TMP.with(|cell| {
                     let mut probs = cell.borrow_mut();
                     probs.clear();
-                    probs.extend((0..ne).map(|e| dot_f32(&self.router[e * d..(e + 1) * d], x)));
+                    if split {
+                        probs.extend_from_slice(std::slice::from_raw_parts(lg.get().add(bi * ne), ne));
+                    } else {
+                        probs.extend((0..ne).map(|e| dot_f32(&self.router[e * d..(e + 1) * d], x)));
+                    }
                     match self.gating {
                         MoeGating::Softmax => {
                             let mx = probs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -1096,6 +1128,7 @@ pub struct BankScratch {
 pub struct MoeScratch {
     /// `[b][d]` normalized FFN inputs, filled by the caller before `MoeFfn::forward`.
     pub xn: Vec<f32>,
+    logits: Vec<f32>,
     sel_e: Vec<u32>,
     sel_w: Vec<f32>,
     shared_w: Vec<f32>,

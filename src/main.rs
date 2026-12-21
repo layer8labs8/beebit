@@ -1329,6 +1329,7 @@ fn cmd_bench(args: &[String]) {
         let dt_pp = t_pp.elapsed().as_secs_f64();
         pp_rates.push(opts.n_prompt_bench as f64 / dt_pp);
 
+        beebit::engine::profile::reset();
         let t_tg = Instant::now();
         for step in 0..opts.n_predict {
             let synth_tok = ((step * 257 + 42) % vmax) as u32;
@@ -1344,6 +1345,9 @@ fn cmd_bench(args: &[String]) {
         }
         let dt_tg = t_tg.elapsed().as_secs_f64();
         tg_rates.push(opts.n_predict as f64 / dt_tg);
+        if let Some(r) = beebit::engine::profile::report(opts.n_predict, dt_tg) {
+            eprintln!("{r}");
+        }
     }
     if use_cpu_burst {
         pool.exit_burst();

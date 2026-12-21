@@ -8315,6 +8315,58 @@ unsafe fn scale_pair_epi16(lo: i16, hi: i16) -> __m256i {
     _mm256_set_m128i(_mm_set1_epi16(hi), _mm_set1_epi16(lo))
 }
 
+/// The 16 sub-block scales of a row as two vectors of i32 lanes `(s, s)` (two i16 each):
+/// `.0` holds `s0..s7`, `.1` holds `s8..s15`. [`kq_scale_for_chunk`] then picks chunk `c`'s pair.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn kq_scales_dup(sc16: __m128i, signed: bool) -> (__m256i, __m256i) {
+    let (a, b) = if signed {
+        (_mm256_cvtepi8_epi32(sc16), _mm256_cvtepi8_epi32(_mm_srli_si128(sc16, 8)))
+    } else {
+        (_mm256_cvtepu8_epi32(sc16), _mm256_cvtepu8_epi32(_mm_srli_si128(sc16, 8)))
+    };
+    let lo = _mm256_set1_epi32(0xFFFF);
+    (
+        _mm256_or_si256(_mm256_and_si256(a, lo), _mm256_slli_epi32(a, 16)),
+        _mm256_or_si256(_mm256_and_si256(b, lo), _mm256_slli_epi32(b, 16)),
+    )
+}
+
+/// i16 scales of chunk `c` (`0..8`): sub-block `2c` in the low 128 bits, `2c + 1` in the high.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn kq_scale_for_chunk(dup: &(__m256i, __m256i), c: usize) -> __m256i {
+    let k = (2 * (c % 4)) as i32;
+    let idx = _mm256_setr_epi32(k, k, k, k, k + 1, k + 1, k + 1, k + 1);
+    _mm256_permutevar8x32_epi32(if c < 4 { dup.0 } else { dup.1 }, idx)
+}
+
+/// Sums of each 16-value sub-block of a `Q8_K` block from the 8 per-chunk pair sums
+/// (`maddubs(1, x)`), as i32 lanes `[S0 S2 S4 S6 | S1 S3 S5 S7]` and `[S8 .. S14 | S9 .. S15]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn kq_sub16_sums(xs: &[__m256i; 8]) -> (__m256i, __m256i) {
+    let ones16 = _mm256_set1_epi16(1);
+    let q = |c: usize| _mm256_madd_epi16(xs[c], ones16);
+    let a = _mm256_hadd_epi32(_mm256_hadd_epi32(q(0), q(1)), _mm256_hadd_epi32(q(2), q(3)));
+    let b = _mm256_hadd_epi32(_mm256_hadd_epi32(q(4), q(5)), _mm256_hadd_epi32(q(6), q(7)));
+    (a, b)
+}
+
+/// `Q2_K` mins (`scale >> 4`) of one row in the lane order of [`kq_sub16_sums`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn q2k_mins_even_odd(sc: &[u8; 16]) -> (__m256i, __m256i) {
+    let raw = _mm_loadu_si128(sc.as_ptr() as *const __m128i);
+    let m = _mm_and_si128(_mm_srli_epi16(raw, 4), _mm_set1_epi8(0x0F));
+    let m = _mm_shuffle_epi8(m, _mm_setr_epi8(0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15));
+    (_mm256_cvtepu8_epi32(m), _mm256_cvtepu8_epi32(_mm_srli_si128(m, 8)))
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn gemv_tile4_q3k_avx2(tiles: &[Tile4x256Q3K], act: &[Q8KBlock]) -> [f32; 4] {
@@ -8334,8 +8386,10 @@ unsafe fn gemv_tile4_q3k_avx2(tiles: &[Tile4x256Q3K], act: &[Q8KBlock]) -> [f32;
         let a = &act[b];
         let mut isum = [_mm256_setzero_si256(); 4];
         let mut hm = [_mm256_setzero_si256(); 4];
+        let mut dup = [(_mm256_setzero_si256(), _mm256_setzero_si256()); 4];
         for r in 0..4 {
             hm[r] = _mm256_loadu_si256(tile.hm[r].as_ptr() as *const __m256i);
+            dup[r] = kq_scales_dup(_mm_loadu_si128(tile.sc[r].as_ptr() as *const __m128i), true);
         }
         for c in 0..8 {
             let (nh, j) = (c / 4, c % 4);
@@ -8350,8 +8404,7 @@ unsafe fn gemv_tile4_q3k_avx2(tiles: &[Tile4x256Q3K], act: &[Q8KBlock]) -> [f32;
                 let hi = _mm256_and_si256(_mm256_srl_epi16(hm[r], shc), m1);
                 let qu = _mm256_or_si256(lo, _mm256_slli_epi16(hi, 2));
                 let p = _mm256_sub_epi16(_mm256_maddubs_epi16(qu, x), x4);
-                let sc = scale_pair_epi16(tile.sc[r][2 * c] as i16, tile.sc[r][2 * c + 1] as i16);
-                isum[r] = _mm256_add_epi32(isum[r], _mm256_madd_epi16(p, sc));
+                isum[r] = _mm256_add_epi32(isum[r], _mm256_madd_epi16(p, kq_scale_for_chunk(&dup[r], c)));
             }
         }
         let i4 = hsum4_epi32_avx2(isum[0], isum[1], isum[2], isum[3]);
@@ -8381,20 +8434,28 @@ unsafe fn gemv_tile4_q2k_avx2(tiles: &[Tile4x256Q2K], act: &[Q8KBlock]) -> [f32;
         let a = &act[b];
         let mut isum = [_mm256_setzero_si256(); 4];
         let mut msum = [_mm256_setzero_si256(); 4];
+        let mut dup = [(_mm256_setzero_si256(), _mm256_setzero_si256()); 4];
+        let m0f = _mm_set1_epi8(0x0F);
+        for r in 0..4 {
+            let raw = _mm_loadu_si128(tile.sc[r].as_ptr() as *const __m128i);
+            dup[r] = kq_scales_dup(_mm_and_si128(raw, m0f), false);
+        }
+        let mut xs = [_mm256_setzero_si256(); 8];
         for c in 0..8 {
             let (nh, j) = (c / 4, c % 4);
             let x = _mm256_loadu_si256(a.qs.as_ptr().add(c * 32) as *const __m256i);
-            let xs = _mm256_maddubs_epi16(ones8, x);
+            xs[c] = _mm256_maddubs_epi16(ones8, x);
             let sh = _mm_cvtsi32_si128((2 * j) as i32);
             for r in 0..4 {
                 let raw = _mm256_loadu_si256(tile.qs[r].as_ptr().add(nh * 32) as *const __m256i);
                 let q = _mm256_and_si256(_mm256_srl_epi16(raw, sh), m3);
-                let (s0, s1) = (tile.sc[r][2 * c], tile.sc[r][2 * c + 1]);
-                let sc = scale_pair_epi16((s0 & 0x0F) as i16, (s1 & 0x0F) as i16);
-                let mn = scale_pair_epi16((s0 >> 4) as i16, (s1 >> 4) as i16);
-                isum[r] = _mm256_add_epi32(isum[r], _mm256_madd_epi16(_mm256_maddubs_epi16(q, x), sc));
-                msum[r] = _mm256_add_epi32(msum[r], _mm256_madd_epi16(xs, mn));
+                isum[r] = _mm256_add_epi32(isum[r], _mm256_madd_epi16(_mm256_maddubs_epi16(q, x), kq_scale_for_chunk(&dup[r], c)));
             }
+        }
+        let (sa, sb) = kq_sub16_sums(&xs);
+        for r in 0..4 {
+            let (ma, mb) = q2k_mins_even_odd(&tile.sc[r]);
+            msum[r] = _mm256_add_epi32(_mm256_mullo_epi32(sa, ma), _mm256_mullo_epi32(sb, mb));
         }
         let i4 = _mm_cvtepi32_ps(hsum4_epi32_avx2(isum[0], isum[1], isum[2], isum[3]));
         let m4 = _mm_cvtepi32_ps(hsum4_epi32_avx2(msum[0], msum[1], msum[2], msum[3]));
@@ -8517,7 +8578,7 @@ unsafe fn gemm_tile4_q2k_batch_flat_avx2(
     let ones8 = _mm256_set1_epi8(1);
     let mut w = [[_mm256_setzero_si256(); 8]; 4];
     let mut sc = [[_mm256_setzero_si256(); 8]; 4];
-    let mut mn = [[_mm256_setzero_si256(); 8]; 4];
+    let mut mn = [(_mm256_setzero_si256(), _mm256_setzero_si256()); 4];
     for j in 0..n_rg {
         let out = &mut out_batch[j * b_cnt..(j + 1) * b_cnt];
         out.fill([0.0; 4]);
@@ -8530,8 +8591,8 @@ unsafe fn gemm_tile4_q2k_batch_flat_avx2(
                     w[r][c] = _mm256_and_si256(_mm256_srl_epi16(raw, _mm_cvtsi32_si128((2 * jj) as i32)), m3);
                     let (s0, s1) = (tile.sc[r][2 * c], tile.sc[r][2 * c + 1]);
                     sc[r][c] = scale_pair_epi16((s0 & 0x0F) as i16, (s1 & 0x0F) as i16);
-                    mn[r][c] = scale_pair_epi16((s0 >> 4) as i16, (s1 >> 4) as i16);
                 }
+                mn[r] = q2k_mins_even_odd(&tile.sc[r]);
             }
             let d4 = _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16.as_ptr() as *const __m128i));
             let dm4 = _mm_cvtph_ps(_mm_loadl_epi64(tile.dmin_f16.as_ptr() as *const __m128i));
@@ -8539,13 +8600,17 @@ unsafe fn gemm_tile4_q2k_batch_flat_avx2(
             for (bi, a) in acts.iter().enumerate() {
                 let mut isum = [_mm256_setzero_si256(); 4];
                 let mut msum = [_mm256_setzero_si256(); 4];
+                let mut xs = [_mm256_setzero_si256(); 8];
                 for c in 0..8 {
                     let x = _mm256_loadu_si256(a.qs.as_ptr().add(c * 32) as *const __m256i);
-                    let xs = _mm256_maddubs_epi16(ones8, x);
+                    xs[c] = _mm256_maddubs_epi16(ones8, x);
                     for r in 0..4 {
                         isum[r] = _mm256_add_epi32(isum[r], _mm256_madd_epi16(_mm256_maddubs_epi16(w[r][c], x), sc[r][c]));
-                        msum[r] = _mm256_add_epi32(msum[r], _mm256_madd_epi16(xs, mn[r][c]));
                     }
+                }
+                let (sa, sb) = kq_sub16_sums(&xs);
+                for r in 0..4 {
+                    msum[r] = _mm256_add_epi32(_mm256_mullo_epi32(sa, mn[r].0), _mm256_mullo_epi32(sb, mn[r].1));
                 }
                 let i4 = _mm_cvtepi32_ps(hsum4_epi32_avx2(isum[0], isum[1], isum[2], isum[3]));
                 let m4 = _mm_cvtepi32_ps(hsum4_epi32_avx2(msum[0], msum[1], msum[2], msum[3]));

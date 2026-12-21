@@ -690,6 +690,11 @@ unsafe fn dot_i2s_row_w158a8_avx2(row_i2s: &[u8], act: &ActI8, scale: f32) -> f3
 /// For chunk `c` (`32` elements `32c..32c+32`, `8` bytes `p[0..8]`):
 ///   - byte `j` (`0..8`) holds `[elem 0+j (bits 7:6), elem 8+j (bits 5:4), elem 16+j (bits 3:2), elem 24+j (bits 1:0)]`
 ///   -> ONE `u64` load unpacks 32 weights into 4 AVX2 `f32x8` vectors cleanly!
+/// Columns of the BitNet `W_down` are summed in fixed ranges of this many columns, and the
+/// range sums are added in order. Decode (parallel over ranges) and the batched kernel
+/// (parallel over output rows) both use these ranges, so they produce the same bits.
+pub const I2S_DOWN_RANGE: usize = 256;
+
 #[derive(Clone)]
 pub struct ColumnMajorI2S {
     pub num_cols: usize,
@@ -924,24 +929,32 @@ impl ColumnMajorI2S {
         }
 
         let sl = self.data.as_slice();
-        for m in 0..self.num_cols {
-            let col = &sl[m * self.col_bytes..(m + 1) * self.col_bytes];
-            for bi in 0..b_cnt {
-                let v = ffn_batch[bi * self.num_cols + m];
-                if v == 0.0 {
-                    continue;
-                }
-                let a = v * self.scale;
-                for c in c_start..c_end {
-                    let chunk = &col[c * 8..c * 8 + 8];
-                    let dst = proj_ptr.add(bi * d + c * 32);
-                    for j in 0..8 {
-                        let byte = chunk[j];
-                        *dst.add(j) += (((byte >> 6) & 3) as i32 - 1) as f32 * a;
-                        *dst.add(8 + j) += (((byte >> 4) & 3) as i32 - 1) as f32 * a;
-                        *dst.add(16 + j) += (((byte >> 2) & 3) as i32 - 1) as f32 * a;
-                        *dst.add(24 + j) += ((byte & 3) as i32 - 1) as f32 * a;
+        let mut local = vec![0.0f32; row_cnt];
+        for bi in 0..b_cnt {
+            for r0 in (0..self.num_cols).step_by(I2S_DOWN_RANGE) {
+                local.fill(0.0);
+                for m in r0..(r0 + I2S_DOWN_RANGE).min(self.num_cols) {
+                    let v = ffn_batch[bi * self.num_cols + m];
+                    if v == 0.0 {
+                        continue;
                     }
+                    let col = &sl[m * self.col_bytes..(m + 1) * self.col_bytes];
+                    let a = v * self.scale;
+                    for c in c_start..c_end {
+                        let chunk = &col[c * 8..c * 8 + 8];
+                        let dst = &mut local[(c - c_start) * 32..(c - c_start) * 32 + 32];
+                        for j in 0..8 {
+                            let byte = chunk[j];
+                            dst[j] += (((byte >> 6) & 3) as i32 - 1) as f32 * a;
+                            dst[8 + j] += (((byte >> 4) & 3) as i32 - 1) as f32 * a;
+                            dst[16 + j] += (((byte >> 2) & 3) as i32 - 1) as f32 * a;
+                            dst[24 + j] += ((byte & 3) as i32 - 1) as f32 * a;
+                        }
+                    }
+                }
+                let out = std::slice::from_raw_parts_mut(proj_ptr.add(bi * d + row_start), row_cnt);
+                for (o, v) in out.iter_mut().zip(&local) {
+                    *o += v;
                 }
             }
         }
@@ -989,7 +1002,12 @@ unsafe fn gemm_sparse_strip_i2s_avx2(
         local_y[..b_chunk * strip_rows].fill(0.0);
         let mut active = [(0usize, 0.0f32); 32];
 
+        let mut dirty = false;
         for m in 0..num_cols {
+            if dirty && m % I2S_DOWN_RANGE == 0 {
+                flush_i2s_tile(local_y, b_chunk, strip_rows, proj_ptr, b_off, col_len, c_start * 32);
+                dirty = false;
+            }
             let mut n_act = 0usize;
             for k in 0..b_chunk {
                 let v = *ffn_ptr.add((b_off + k) * num_cols + m);
@@ -1001,6 +1019,7 @@ unsafe fn gemm_sparse_strip_i2s_avx2(
             if n_act == 0 {
                 continue;
             }
+            dirty = true;
             let cp = base_ptr.add(m * col_bytes);
             if m + 1 < num_cols {
                 _mm_prefetch(
@@ -1074,16 +1093,31 @@ unsafe fn gemm_sparse_strip_i2s_avx2(
             }
         }
 
-        // Write completed L1 tile ONCE back to `proj_batch`!
-        let row_start = c_start * 32;
-        for k in 0..b_chunk {
-            std::ptr::copy_nonoverlapping(
-                ly_ptr.add(k * strip_rows),
-                proj_ptr.add((b_off + k) * col_len + row_start),
-                strip_rows,
-            );
+        if dirty {
+            flush_i2s_tile(local_y, b_chunk, strip_rows, proj_ptr, b_off, col_len, c_start * 32);
         }
         b_off += b_chunk;
+    }
+}
+
+/// Adds one range's sums (`local_y`, `b_chunk` tokens x `strip_rows`) onto `proj` and clears them.
+#[inline]
+unsafe fn flush_i2s_tile(
+    local_y: &mut [f32],
+    b_chunk: usize,
+    strip_rows: usize,
+    proj_ptr: *mut f32,
+    b_off: usize,
+    col_len: usize,
+    row_start: usize,
+) {
+    for k in 0..b_chunk {
+        let dst = std::slice::from_raw_parts_mut(proj_ptr.add((b_off + k) * col_len + row_start), strip_rows);
+        let src = &mut local_y[k * strip_rows..(k + 1) * strip_rows];
+        for (d, v) in dst.iter_mut().zip(src.iter_mut()) {
+            *d += *v;
+            *v = 0.0;
+        }
     }
 }
 

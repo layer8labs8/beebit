@@ -23,7 +23,7 @@ use crate::simd::{
     Q8KBlock, Q8_0SuperBlock, RowMatrixQ8, Tile4x256Q4, TiledMatrix,
 };
 use crate::threadpool::SubCorePool;
-use crate::tmac::{ActI8, ColumnMajorI2S, RowMatrixI2S};
+use crate::tmac::{ActI8, ColumnMajorI2S, RowMatrixI2S, I2S_DOWN_RANGE};
 use std::cell::UnsafeCell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -853,9 +853,9 @@ pub struct DecodeScratch {
 }
 
 impl DecodeScratch {
-    pub fn new(cfg: &ModelConfig, n_threads: usize) -> Self {
+    pub fn new(cfg: &ModelConfig, _n_threads: usize) -> Self {
         let partials_len = if cfg.is_relu2 {
-            RELU2_RANGES_PER_THREAD * n_threads.max(1) * cfg.hidden_size
+            cfg.intermediate_size.div_ceil(I2S_DOWN_RANGE) * cfg.hidden_size
         } else {
             0
         };
@@ -910,9 +910,6 @@ pub struct Engine {
     /// Set when routed experts are read from the GGUF on demand instead of kept in RAM.
     pub moe_store: Option<Arc<ExpertStore>>,
 }
-
-/// Fixed column ranges per thread for BitNet's sparse `W_down` (deterministic, load-balanced).
-const RELU2_RANGES_PER_THREAD: usize = 4;
 
 /// Control and user-defined token ids from GGUF `tokenizer.ggml.token_type` (types 3 and 4),
 /// capped at 1024: chat-format tokens the fast LM head must always score exactly.
@@ -2381,49 +2378,35 @@ impl Engine {
                 }
             });
 
-            // Exact `ffn_sub_norm` + collect active non-zero indices (exact `h != 0.0`)
-            let ffn_slice = unsafe { &*ffn_sync.get() };
+            // `ffn_sub_norm` with the batched path's kernel, then collect the active columns
+            // (zeros stay exact 0.0 and are skipped).
+            if let Some(ref sub_n) = layer.norms.ffn_sub_norm {
+                rmsnorm_inplace(unsafe { &mut *ffn_sync.get() }, sub_n, cfg.rms_eps);
+            }
+            let ffn_slice = unsafe { &(&*ffn_sync.get())[..cfg.intermediate_size] };
             scratch.active_ffn_idx.clear();
             scratch.active_ffn_val.clear();
-            let mut sum_sq = 0.0f32;
             for (m, &val) in ffn_slice.iter().enumerate() {
                 if val != 0.0 {
-                    sum_sq += val * val;
                     scratch.active_ffn_idx.push(m);
                     scratch.active_ffn_val.push(val);
                 }
             }
             if !scratch.active_ffn_idx.is_empty() {
-                let inv_rms = 1.0 / (sum_sq / (cfg.intermediate_size as f32) + cfg.rms_eps).sqrt();
-                if let Some(ref sub_n) = layer.norms.ffn_sub_norm {
-                    for i in 0..scratch.active_ffn_idx.len() {
-                        let m = scratch.active_ffn_idx[i];
-                        scratch.active_ffn_val[i] *= inv_rms * sub_n[m];
-                    }
-                } else {
-                    for v in &mut scratch.active_ffn_val {
-                        *v *= inv_rms;
-                    }
-                }
-
-                // One fixed contiguous range of active columns per partial row, indexed by task
-                // (not by whichever thread runs it): the summation order is the same on every run,
-                // so greedy output is deterministic with any thread count.
-                let n_threads = pool.num_threads();
+                // W_down: one partial sum per fixed column range (`I2S_DOWN_RANGE`), ranges then
+                // added in order. The batched kernel uses the same ranges, so decode, prefill and
+                // speculative verify give the same bits, with any thread count.
+                let d = cfg.hidden_size;
+                let n_ranges = cfg.intermediate_size.div_ceil(I2S_DOWN_RANGE);
                 let partials_sync = &scratch.thread_partials;
                 let act_idx = &scratch.active_ffn_idx;
                 let act_val = &scratch.active_ffn_val;
-                let n_act = act_idx.len();
-                let chunk = n_act.div_ceil(RELU2_RANGES_PER_THREAD * n_threads).max(1);
-                let n_tasks = n_act.div_ceil(chunk);
 
-                pool.parallel_for(n_tasks, |_tid, t_idx| {
-                    let s = t_idx * chunk;
-                    let e = (s + chunk).min(n_act);
-                    let y_local = unsafe {
-                        &mut (&mut *partials_sync.get())
-                            [t_idx * cfg.hidden_size..(t_idx + 1) * cfg.hidden_size]
-                    };
+                pool.parallel_for(n_ranges, |_tid, k| {
+                    let lo = k * I2S_DOWN_RANGE;
+                    let s = act_idx.partition_point(|&c| c < lo);
+                    let e = act_idx.partition_point(|&c| c < lo + I2S_DOWN_RANGE);
+                    let y_local = unsafe { &mut (&mut *partials_sync.get())[k * d..(k + 1) * d] };
                     y_local.fill(0.0);
                     let mut i = s;
                     while i + 4 <= e {
@@ -2440,20 +2423,20 @@ impl Engine {
                     }
                 });
 
-                // Parallel fixed-order reduction over disjoint 256-float strips of `x`.
+                // Sum the ranges in order per output, then the residual add (as the batch path).
                 let partials = unsafe { &*partials_sync.get() };
                 let x_ptr = scratch.x.as_mut_ptr() as usize;
-                let d = cfg.hidden_size;
                 let strip = 256usize;
                 pool.parallel_for(d.div_ceil(strip), |_tid, si| {
                     let s0 = si * strip;
                     let s1 = (s0 + strip).min(d);
                     let x = unsafe { std::slice::from_raw_parts_mut((x_ptr as *mut f32).add(s0), s1 - s0) };
-                    for t in 0..n_tasks {
-                        let row = &partials[t * d + s0..t * d + s1];
-                        for (xi, ri) in x.iter_mut().zip(row) {
-                            *xi += ri;
+                    for (i, xi) in x.iter_mut().enumerate() {
+                        let mut t = 0.0f32;
+                        for k in 0..n_ranges {
+                            t += partials[k * d + s0 + i];
                         }
+                        *xi += t;
                     }
                 });
             }

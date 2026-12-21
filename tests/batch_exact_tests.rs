@@ -72,4 +72,7 @@ fn batched_pass_matches_decode_on_real_models() {
     }
     eprintln!("\n{}", report.iter().map(|r| r.0.clone()).collect::<Vec<_>>().join("\n"));
     assert!(!report.is_empty(), "no model in {dir}");
+    // Speculative decoding must give exactly the plain-decode text, so batch == decode bit for bit.
+    let bad: Vec<&str> = report.iter().filter(|r| r.1 != 0.0).map(|r| r.0.as_str()).collect();
+    assert!(bad.is_empty(), "batched pass differs from decode:\n{}", bad.join("\n"));
 }

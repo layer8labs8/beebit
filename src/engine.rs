@@ -3100,27 +3100,69 @@ impl Engine {
             let kv_ref: &KvCache = unsafe { *kv_sync.get() };
             let layer_kv_base = l * cfg.max_seq_len * cfg.kv_dim;
             if decode_exact_attention {
-                pool.parallel_for(b * cfg.num_heads, |_tid, task| {
-                    let bi = task / cfg.num_heads;
-                    let hq = task % cfg.num_heads;
-                    let q_off = bi * q_dim + hq * hd;
-                    let q_slice = unsafe { &q_batch.as_slice()[q_off..q_off + hd] };
-                    let mut out_head = [0.0f32; 256];
-                    attention_online_head(
-                        q_slice,
+                // Group the queries that share a KV head: `tb` tokens x all `gqa_mul` heads.
+                let tb = (ATTN_MULTI_MAX_Q / gqa_mul).max(1);
+                let tok_blocks = b.div_ceil(tb);
+                pool.parallel_for(cfg.num_kv_heads * tok_blocks, |_tid, task| {
+                    let hkv = task / tok_blocks;
+                    let t0 = (task % tok_blocks) * tb;
+                    let t1 = (t0 + tb).min(b);
+                    let q_all = unsafe { q_batch.as_slice() };
+                    let mut qs: [&[f32]; ATTN_MULTI_MAX_Q] = [&[]; ATTN_MULTI_MAX_Q];
+                    let mut lens = [0usize; ATTN_MULTI_MAX_Q];
+                    let mut q_offs = [0usize; ATTN_MULTI_MAX_Q];
+                    let mut nq = 0;
+                    'fill: for bi in t0..t1 {
+                        for g in 0..gqa_mul {
+                            if nq == ATTN_MULTI_MAX_Q {
+                                break 'fill;
+                            }
+                            let q_off = bi * q_dim + (hkv * gqa_mul + g) * hd;
+                            qs[nq] = &q_all[q_off..q_off + hd];
+                            lens[nq] = start_pos + bi + 1;
+                            q_offs[nq] = q_off;
+                            nq += 1;
+                        }
+                    }
+                    let mut outs = [[0.0f32; 256]; ATTN_MULTI_MAX_Q];
+                    attention_online_multi(
+                        &qs[..nq],
+                        &lens[..nq],
                         kv_ref,
-                        layer_kv_base + (hq / gqa_mul) * hd,
+                        layer_kv_base + hkv * hd,
                         cfg.kv_dim,
-                        start_pos + bi + 1,
                         inv_sqrt_hd,
-                        &mut out_head[..hd],
+                        &mut outs,
+                        hd,
                     );
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            out_head.as_ptr(),
-                            attn_batch.as_mut_ptr().add(q_off),
-                            hd,
-                        );
+                    for j in 0..nq {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(outs[j].as_ptr(), attn_batch.as_mut_ptr().add(q_offs[j]), hd);
+                        }
+                    }
+                    // gqa_mul > ATTN_MULTI_MAX_Q: the remaining heads of these tokens, one at a time.
+                    if gqa_mul > ATTN_MULTI_MAX_Q {
+                        for bi in t0..t1 {
+                            for g in 0..gqa_mul {
+                                if (bi - t0) * gqa_mul + g < ATTN_MULTI_MAX_Q {
+                                    continue;
+                                }
+                                let q_off = bi * q_dim + (hkv * gqa_mul + g) * hd;
+                                let mut out_head = [0.0f32; 256];
+                                attention_online_head(
+                                    &q_all[q_off..q_off + hd],
+                                    kv_ref,
+                                    layer_kv_base + hkv * hd,
+                                    cfg.kv_dim,
+                                    start_pos + bi + 1,
+                                    inv_sqrt_hd,
+                                    &mut out_head[..hd],
+                                );
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(out_head.as_ptr(), attn_batch.as_mut_ptr().add(q_off), hd);
+                                }
+                            }
+                        }
                     }
                 });
             } else {
@@ -3729,6 +3771,66 @@ impl SuffixDrafter {
 /// Online-softmax attention of one query head over `seq_len` cached keys
 /// (key/value `t` at `base + t * stride`). Single-token decode and speculative verification
 /// both use exactly this operation order, so verification reproduces decode bit for bit.
+/// Most queries one [`attention_online_multi`] call handles.
+const ATTN_MULTI_MAX_Q: usize = 16;
+
+/// [`attention_online_head`] for up to [`ATTN_MULTI_MAX_Q`] queries that share one KV head.
+/// Every query gets exactly the arithmetic of `attention_online_head` (same operations in the
+/// same order), so outputs are bit-identical to decode; the difference is that each K/V row is
+/// read from memory once for all queries while it sits in L1, instead of once per query.
+/// `lens[j]` is the number of keys query `j` sees; `outs[j][..hd]` receives its output.
+#[allow(clippy::too_many_arguments)]
+fn attention_online_multi(
+    qs: &[&[f32]],
+    lens: &[usize],
+    kv: &KvCache,
+    base: usize,
+    stride: usize,
+    scale: f32,
+    outs: &mut [[f32; 256]],
+    hd: usize,
+) {
+    let nq = qs.len();
+    debug_assert!(nq <= ATTN_MULTI_MAX_Q && lens.len() == nq && outs.len() >= nq);
+    let mut max_score = [f32::NEG_INFINITY; ATTN_MULTI_MAX_Q];
+    let mut sum_exp = [0.0f32; ATTN_MULTI_MAX_Q];
+    for o in outs.iter_mut().take(nq) {
+        o[..hd].fill(0.0);
+    }
+    let max_len = lens.iter().copied().max().unwrap_or(0);
+    for t in 0..max_len {
+        let off = base + t * stride;
+        for j in 0..nq {
+            if t >= lens[j] {
+                continue;
+            }
+            let out = &mut outs[j][..hd];
+            let score = kv.dot_k(qs[j], off) * scale;
+            if score > max_score[j] {
+                let rescale = (max_score[j] - score).exp();
+                if sum_exp[j] > 0.0 {
+                    for val in out.iter_mut() {
+                        *val *= rescale;
+                    }
+                }
+                sum_exp[j] = sum_exp[j] * rescale + 1.0;
+                max_score[j] = score;
+                kv.axpy_v(1.0, off, out);
+            } else {
+                let w = (score - max_score[j]).exp();
+                sum_exp[j] += w;
+                kv.axpy_v(w, off, out);
+            }
+        }
+    }
+    for j in 0..nq {
+        let inv_sum = 1.0 / sum_exp[j];
+        for val in outs[j][..hd].iter_mut() {
+            *val *= inv_sum;
+        }
+    }
+}
+
 #[inline]
 fn attention_online_head(
     q: &[f32],

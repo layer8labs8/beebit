@@ -322,11 +322,19 @@ pub mod profile {
     }
 }
 
+/// `act(g) * u` for one 4-row group in decode, with the same kernels as the batched path, so both
+/// give the same bits.
 #[inline(always)]
-fn relu2(x: f32) -> f32 {
-    let r = x.max(0.0);
-    r * r
+fn gated4(relu2_act: bool, g: [f32; 4], u: [f32; 4]) -> [f32; 4] {
+    let mut g = g;
+    if relu2_act {
+        crate::simd::relu2_mul_inplace_f32(&mut g, &u);
+    } else {
+        crate::simd::silu_mul_inplace_f32(&mut g, &u);
+    }
+    g
 }
+
 
 struct LayerNorms {
     attn_norm: Vec<f32>,
@@ -2483,13 +2491,7 @@ impl Engine {
                             )
                         };
                         let g = gs + local_g;
-                        let act_fn = if cfg.is_relu2 { relu2 } else { silu };
-                        let out4 = [
-                            act_fn(vg[0]) * vu[0],
-                            act_fn(vg[1]) * vu[1],
-                            act_fn(vg[2]) * vu[2],
-                            act_fn(vg[3]) * vu[3],
-                        ];
+                        let out4 = gated4(cfg.is_relu2, vg, vu);
                         unsafe {
                             (&mut *ffn_sync.get())[g * 4..g * 4 + 4].copy_from_slice(&out4);
                         }
@@ -2507,13 +2509,7 @@ impl Engine {
                                 layer.w_up.gemv_row_group(g, act_d),
                             )
                         };
-                        let act_fn = if cfg.is_relu2 { relu2 } else { silu };
-                        let out4 = [
-                            act_fn(vg[0]) * vu[0],
-                            act_fn(vg[1]) * vu[1],
-                            act_fn(vg[2]) * vu[2],
-                            act_fn(vg[3]) * vu[3],
-                        ];
+                        let out4 = gated4(cfg.is_relu2, vg, vu);
                         unsafe {
                             (&mut *ffn_sync.get())[g * 4..g * 4 + 4].copy_from_slice(&out4);
                         }

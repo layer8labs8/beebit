@@ -5762,7 +5762,10 @@ pub fn silu_mul_inplace_f32(g: &mut [f32], u: &[f32]) {
     debug_assert_eq!(n, u.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if has_avx2_fma() && n >= 8 {
+        // Any length: the tail goes through the same 8-wide code (padded), so every element gets
+        // the same bits whether it sits in a batch row or a 4-value decode group. Decode and
+        // batched prefill / speculative verification then agree exactly.
+        if has_avx2_fma() {
             unsafe { silu_mul_inplace_f32_avx2(g, u) };
             return;
         }
@@ -5790,9 +5793,16 @@ unsafe fn silu_mul_inplace_f32_avx2(g: &mut [f32], u: &[f32]) {
         _mm256_storeu_ps(gp.add(i), res);
         i += 8;
     }
-    while i < n {
-        *gp.add(i) = silu(*gp.add(i)) * *up.add(i);
-        i += 1;
+    if i < n {
+        let rem = n - i;
+        let (mut tg, mut tu) = ([0.0f32; 8], [0.0f32; 8]);
+        std::ptr::copy_nonoverlapping(gp.add(i), tg.as_mut_ptr(), rem);
+        std::ptr::copy_nonoverlapping(up.add(i), tu.as_mut_ptr(), rem);
+        let vg = _mm256_loadu_ps(tg.as_ptr());
+        let vu = _mm256_loadu_ps(tu.as_ptr());
+        let denom = _mm256_add_ps(one, exp256_ps(_mm256_sub_ps(zero, vg)));
+        _mm256_storeu_ps(tg.as_mut_ptr(), _mm256_div_ps(_mm256_mul_ps(vg, vu), denom));
+        std::ptr::copy_nonoverlapping(tg.as_ptr(), gp.add(i), rem);
     }
 }
 

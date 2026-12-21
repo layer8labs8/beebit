@@ -6407,6 +6407,8 @@ const ATTN_KEY_BLOCK: usize = 64;
 /// - `q8`: the queries, contiguous (`lens.len() * hd` floats). Pad unused slots by repeating a
 ///   real query.
 /// - `lens[j]`: number of visible keys for query `j` (`>= 1`); `lens.len()` is 8 per query set.
+/// - `starts[j]`: first visible key of query `j` (sliding window; 0 = all), `< lens[j]`. Hidden
+///   keys get probability exactly 0.
 /// - Key/value `t` live at `k[off0 + t * stride ..][..hd]` / `v[...]` (f16).
 /// - `scores`: reusable scratch (resized to `lens.len() * max(lens)`).
 /// - `out8`: receives the attention outputs (`lens.len() * hd` floats).
@@ -6417,6 +6419,7 @@ const ATTN_KEY_BLOCK: usize = 64;
 pub fn attn_multi8_f16(
     q8: &[f32],
     lens: &[usize],
+    starts: &[usize],
     k: &[u16],
     v: &[u16],
     off0: usize,
@@ -6438,17 +6441,18 @@ pub fn attn_multi8_f16(
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2_fma_f16c() {
-            unsafe { attn_multi8_f16_avx2(q8, lens, k, v, off0, stride, hd, scale, n_keys, scores, out8) };
+            unsafe { attn_multi8_f16_avx2(q8, lens, starts, k, v, off0, stride, hd, scale, n_keys, scores, out8) };
             return;
         }
     }
-    attn_multi8_f16_scalar(q8, lens, k, v, off0, stride, hd, scale, n_keys, scores, out8);
+    attn_multi8_f16_scalar(q8, lens, starts, k, v, off0, stride, hd, scale, n_keys, scores, out8);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn attn_multi8_f16_scalar(
     q8: &[f32],
     lens: &[usize],
+    starts: &[usize],
     k: &[u16],
     v: &[u16],
     off0: usize,
@@ -6463,9 +6467,10 @@ fn attn_multi8_f16_scalar(
     for j in 0..nq {
         let q = &q8[j * hd..(j + 1) * hd];
         let len = lens[j];
+        let start = starts[j];
         let mut m = f32::NEG_INFINITY;
         for t in 0..n_keys {
-            let s = if t < len {
+            let s = if t < len && t >= start {
                 let kt = &k[off0 + t * stride..off0 + t * stride + hd];
                 q.iter().zip(kt).map(|(&a, &b)| a * f16_to_f32(b)).sum::<f32>() * scale
             } else {
@@ -6476,7 +6481,7 @@ fn attn_multi8_f16_scalar(
         }
         let mut sum = 0.0f32;
         for t in 0..n_keys {
-            let p = if t < len { (scores[t * nq + j] - m).exp() } else { 0.0 };
+            let p = if t < len && t >= start { (scores[t * nq + j] - m).exp() } else { 0.0 };
             scores[t * nq + j] = p;
             sum += p;
         }
@@ -6540,6 +6545,7 @@ unsafe fn hsum8_ps(a: [__m256; 8]) -> __m256 {
 unsafe fn attn_multi8_f16_avx2(
     q8: &[f32],
     lens: &[usize],
+    starts: &[usize],
     k: &[u16],
     v: &[u16],
     off0: usize,
@@ -6561,6 +6567,14 @@ unsafe fn attn_multi8_f16_avx2(
     for (si, lv) in lens_v.iter_mut().enumerate().take(ns) {
         let l = &lens[si * 8..si * 8 + 8];
         *lv = _mm256_setr_epi32(
+            l[0] as i32, l[1] as i32, l[2] as i32, l[3] as i32,
+            l[4] as i32, l[5] as i32, l[6] as i32, l[7] as i32,
+        );
+    }
+    let mut starts_v = [_mm256_setzero_si256(); ATTN_MAX_SETS];
+    for (si, sv) in starts_v.iter_mut().enumerate().take(ns) {
+        let l = &starts[si * 8..si * 8 + 8];
+        *sv = _mm256_setr_epi32(
             l[0] as i32, l[1] as i32, l[2] as i32, l[3] as i32,
             l[4] as i32, l[5] as i32, l[6] as i32, l[7] as i32,
         );
@@ -6587,7 +6601,11 @@ unsafe fn attn_multi8_f16_avx2(
                     c += 8;
                 }
                 let s = _mm256_mul_ps(hsum8_ps(acc), vscale);
-                let valid = _mm256_castsi256_ps(_mm256_cmpgt_epi32(lens_v[si], _mm256_set1_epi32(t as i32)));
+                let tv = _mm256_set1_epi32(t as i32);
+                let valid = _mm256_castsi256_ps(_mm256_andnot_si256(
+                    _mm256_cmpgt_epi32(starts_v[si], tv),
+                    _mm256_cmpgt_epi32(lens_v[si], tv),
+                ));
                 let s = _mm256_blendv_ps(neg_inf, s, valid);
                 vmax[si] = _mm256_max_ps(vmax[si], s);
                 _mm256_storeu_ps(ss.add(t * 8), s);
@@ -6758,6 +6776,7 @@ unsafe fn axpy_q8_to_f32_avx2(weight: f32, v: &[i8], scales: &[f32], out: &mut [
 pub fn attn_multi8_q8(
     q8: &[f32],
     lens: &[usize],
+    starts: &[usize],
     k: &[i8],
     ks: &[f32],
     v: &[i8],
@@ -6782,16 +6801,17 @@ pub fn attn_multi8_q8(
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2_fma() {
-            unsafe { attn_multi8_q8_avx2(q8, lens, k, ks, v, vs, off0, stride, hd, scale, n_keys, scores, out8) };
+            unsafe { attn_multi8_q8_avx2(q8, lens, starts, k, ks, v, vs, off0, stride, hd, scale, n_keys, scores, out8) };
             return;
         }
     }
     for j in 0..nq {
         let q = &q8[j * hd..(j + 1) * hd];
         let len = lens[j];
+        let start = starts[j];
         let mut m = f32::NEG_INFINITY;
         for t in 0..n_keys {
-            let s = if t < len {
+            let s = if t < len && t >= start {
                 let o = off0 + t * stride;
                 dot_f32_q8(q, &k[o..o + hd], &ks[o / KV_Q8_GROUP..]) * scale
             } else {
@@ -6802,7 +6822,7 @@ pub fn attn_multi8_q8(
         }
         let mut sum = 0.0f32;
         for t in 0..n_keys {
-            let p = if t < len { (scores[t * nq + j] - m).exp() } else { 0.0 };
+            let p = if t < len && t >= start { (scores[t * nq + j] - m).exp() } else { 0.0 };
             scores[t * nq + j] = p;
             sum += p;
         }
@@ -6825,6 +6845,7 @@ pub fn attn_multi8_q8(
 unsafe fn attn_multi8_q8_avx2(
     q8: &[f32],
     lens: &[usize],
+    starts: &[usize],
     k: &[i8],
     ks: &[f32],
     v: &[i8],
@@ -6846,6 +6867,14 @@ unsafe fn attn_multi8_q8_avx2(
     for (si, lv) in lens_v.iter_mut().enumerate().take(ns) {
         let l = &lens[si * 8..si * 8 + 8];
         *lv = _mm256_setr_epi32(
+            l[0] as i32, l[1] as i32, l[2] as i32, l[3] as i32,
+            l[4] as i32, l[5] as i32, l[6] as i32, l[7] as i32,
+        );
+    }
+    let mut starts_v = [_mm256_setzero_si256(); ATTN_MAX_SETS];
+    for (si, sv) in starts_v.iter_mut().enumerate().take(ns) {
+        let l = &starts[si * 8..si * 8 + 8];
+        *sv = _mm256_setr_epi32(
             l[0] as i32, l[1] as i32, l[2] as i32, l[3] as i32,
             l[4] as i32, l[5] as i32, l[6] as i32, l[7] as i32,
         );
@@ -6874,7 +6903,11 @@ unsafe fn attn_multi8_q8_avx2(
                     c += 8;
                 }
                 let s = _mm256_mul_ps(hsum8_ps(acc), vscale);
-                let valid = _mm256_castsi256_ps(_mm256_cmpgt_epi32(lens_v[si], _mm256_set1_epi32(t as i32)));
+                let tv = _mm256_set1_epi32(t as i32);
+                let valid = _mm256_castsi256_ps(_mm256_andnot_si256(
+                    _mm256_cmpgt_epi32(starts_v[si], tv),
+                    _mm256_cmpgt_epi32(lens_v[si], tv),
+                ));
                 let s = _mm256_blendv_ps(neg_inf, s, valid);
                 vmax[si] = _mm256_max_ps(vmax[si], s);
                 _mm256_storeu_ps(ss.add(t * 8), s);
@@ -6980,6 +7013,62 @@ pub fn silu(x: f32) -> f32 {
 /// Vectorized in-place SwiGLU activation: `g[i] = silu(g[i]) * u[i]` (`8`-wide AVX2 `exp256_ps`
 /// with scalar fallback, max relative error ~2e-7).
 #[inline]
+/// `g[i] = gelu(g[i]) * u[i]` with the tanh form of GELU (as llama.cpp's `geglu`):
+/// `0.5 * x * (1 + tanh(y))`, `y = sqrt(2/pi) * x * (1 + 0.044715 * x^2)`, computed as the equal
+/// `x / (1 + exp(-2y))` (no cancellation for negative `x`).
+/// Like [`silu_mul_inplace_f32`], every element gets the same bits at any length or position.
+pub fn gelu_mul_inplace_f32(g: &mut [f32], u: &[f32]) {
+    let n = g.len();
+    debug_assert_eq!(n, u.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            unsafe { gelu_mul_inplace_f32_avx2(g, u) };
+            return;
+        }
+    }
+    for i in 0..n {
+        let x = g[i];
+        let y = 0.797_884_6 * x * (1.0 + 0.044_715 * x * x);
+        g[i] = (x * u[i]) / (1.0 + (-(y + y)).exp());
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gelu8(vg: __m256, vu: __m256) -> __m256 {
+    let one = _mm256_set1_ps(1.0);
+    let x2 = _mm256_mul_ps(vg, vg);
+    let inner = _mm256_mul_ps(
+        _mm256_mul_ps(_mm256_set1_ps(0.797_884_6), vg),
+        _mm256_fmadd_ps(_mm256_set1_ps(0.044_715), x2, one),
+    );
+    let e = exp256_ps(_mm256_sub_ps(_mm256_setzero_ps(), _mm256_add_ps(inner, inner)));
+    _mm256_div_ps(_mm256_mul_ps(vg, vu), _mm256_add_ps(one, e))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gelu_mul_inplace_f32_avx2(g: &mut [f32], u: &[f32]) {
+    let n = g.len();
+    let gp = g.as_mut_ptr();
+    let up = u.as_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        _mm256_storeu_ps(gp.add(i), gelu8(_mm256_loadu_ps(gp.add(i)), _mm256_loadu_ps(up.add(i))));
+        i += 8;
+    }
+    if i < n {
+        let rem = n - i;
+        let (mut tg, mut tu) = ([0.0f32; 8], [0.0f32; 8]);
+        std::ptr::copy_nonoverlapping(gp.add(i), tg.as_mut_ptr(), rem);
+        std::ptr::copy_nonoverlapping(up.add(i), tu.as_mut_ptr(), rem);
+        let r = gelu8(_mm256_loadu_ps(tg.as_ptr()), _mm256_loadu_ps(tu.as_ptr()));
+        _mm256_storeu_ps(tg.as_mut_ptr(), r);
+        std::ptr::copy_nonoverlapping(tg.as_ptr(), gp.add(i), rem);
+    }
+}
+
 pub fn silu_mul_inplace_f32(g: &mut [f32], u: &[f32]) {
     let n = g.len();
     debug_assert_eq!(n, u.len());

@@ -843,7 +843,7 @@ fn test_attn_multi8_matches_f64_reference() {
 
     let mut scores = Vec::new();
     let mut out8 = vec![0.0f32; 8 * hd];
-    attn_multi8_f16(&q8, &lens, &k, &v, off0, stride, hd, scale, &mut scores, &mut out8);
+    attn_multi8_f16(&q8, &lens, &[0; 8], &k, &v, off0, stride, hd, scale, &mut scores, &mut out8);
 
     let (mut err_new, mut err_old) = (0.0f64, 0.0f64);
     for j in 0..8 {
@@ -1022,6 +1022,13 @@ fn test_radix_kv_cache_disk_persistence_and_exact_restore() {
         train_ctx: 0,
         kv_q8: false,
         is_relu2: false,
+        gelu: false,
+        embed_scale: 1.0,
+        attn_scale: 0.125,
+        swa_window: 0,
+        swa_period: 0,
+        rope_theta_swa: 10_000.0,
+        rope_linear_scale: 1.0,
     };
 
     let tmp_dir = std::env::temp_dir().join("beebit_radix_kv_test");
@@ -1174,7 +1181,7 @@ fn test_kv_q8_kernels_match_reference() {
     let lens = [257usize, 256, 1, 2, 100, 257, 33, 128];
     let mut scores = Vec::new();
     let mut out8 = vec![0.0f32; 8 * hd];
-    attn_multi8_q8(&q8, &lens, &kq, &ks, &vq, &vs, off0, stride, hd, scale, &mut scores, &mut out8);
+    attn_multi8_q8(&q8, &lens, &vec![0; lens.len()], &kq, &ks, &vq, &vs, off0, stride, hd, scale, &mut scores, &mut out8);
     let mut err = 0.0f64;
     for j in 0..8 {
         let qj = &q8[j * hd..(j + 1) * hd];
@@ -4052,4 +4059,77 @@ fn test_v090_models_dir_resolution_icon_and_web_ui_sanitizer() {
         assert!((a - b).abs() < 1e-4, "eval_chunk_nlls diverged at pos {idx}: seq={a} vs batch={b}");
     }
     let _ = std::fs::remove_dir_all(&ppl_dir);
+}
+
+/// Sliding window in the prefill attention kernel: hiding keys `0..start` with `starts` gives the
+/// same bits as leaving them out of the call (shifted `off0`, shorter `lens`).
+#[test]
+fn test_attn_multi8_window_equals_shifted_range() {
+    use beebit::simd::attn_multi8_f16;
+
+    let hd = 64;
+    let stride = 2 * hd;
+    let n_keys = 200;
+    let k: Vec<u16> = det_rand(21, n_keys * stride, 3.0).iter().map(|&x| f32_to_f16(x)).collect();
+    let v: Vec<u16> = det_rand(22, n_keys * stride, 1.0).iter().map(|&x| f32_to_f16(x)).collect();
+    let q8 = det_rand(23, 8 * hd, 3.0);
+    let lens = [200usize, 199, 198, 197, 196, 195, 194, 193];
+    let s0 = 70usize;
+    let starts = [s0; 8];
+    let (mut sc, mut a, mut b) = (Vec::new(), vec![0.0f32; 8 * hd], vec![0.0f32; 8 * hd]);
+    attn_multi8_f16(&q8, &lens, &starts, &k, &v, 0, stride, hd, 0.125, &mut sc, &mut a);
+    let lens_s: Vec<usize> = lens.iter().map(|&l| l - s0).collect();
+    attn_multi8_f16(&q8, &lens_s, &[0; 8], &k, &v, s0 * stride, stride, hd, 0.125, &mut sc, &mut b);
+    for i in 0..8 * hd {
+        assert_eq!(a[i].to_bits(), b[i].to_bits(), "value {i}: {} vs {}", a[i], b[i]);
+    }
+}
+
+/// GELU gate: the same bits in 4-value decode groups as in long batch rows, close to f64.
+#[test]
+fn test_gelu_mul_same_bits_any_length() {
+    use beebit::simd::gelu_mul_inplace_f32;
+
+    let g = det_rand(31, 37, 6.0);
+    let u = det_rand(32, 37, 2.0);
+    let mut long = g.clone();
+    gelu_mul_inplace_f32(&mut long, &u);
+    for i in 0..37 {
+        let x = g[i] as f64;
+        let want = 0.5 * x * (1.0 + ((2.0f64 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).tanh()) * u[i] as f64;
+        assert!((long[i] as f64 - want).abs() <= 1e-5 * want.abs().max(1e-3), "{i}: {} vs {want}", long[i]);
+    }
+    for c in 0..9 {
+        let mut four = [g[c * 4], g[c * 4 + 1], g[c * 4 + 2], g[c * 4 + 3]];
+        gelu_mul_inplace_f32(&mut four, &u[c * 4..c * 4 + 4]);
+        for k in 0..4 {
+            assert_eq!(four[k].to_bits(), long[c * 4 + k].to_bits());
+        }
+    }
+}
+
+/// SentencePiece (Gemma 3) tokenization equals llama.cpp's `llama-tokenize` ids (with BOS), on text
+/// with user-defined whitespace tokens, multi-byte chars, byte fallback and chat control tokens.
+#[test]
+fn test_gemma3_spm_tokens_match_llama_cpp() {
+    let dirs = [std::env::var("BEEBIT_MODELS_DIR").unwrap_or_default(), r"D:\models".into(), "models".into()];
+    let Some(path) = dirs.iter().map(|d| Path::new(d).join("gemma-3-1b-it-Q4_K_M.gguf")).find(|p| p.exists()) else {
+        eprintln!("SKIPPED: gemma-3-1b-it-Q4_K_M.gguf not found");
+        return;
+    };
+    let g = GgufFile::open(&path).unwrap();
+    let tok = BpeTokenizer::from_gguf(&g).unwrap();
+    let text = "Hello  world!\n\n\nMulti   spaces, émojis 🦀, Azərbaycan dili: Çörək, ağac. <start_of_turn>user\nhi<end_of_turn>\n  leading\ttab 12345 3.14159 x²";
+    let want: [u32; 52] = [
+        9259, 138, 12392, 236888, 109, 27915, 139, 35220, 236764, 1559, 1289, 92467, 236743, 248714, 236764, 162119,
+        69272, 236787, 18599, 4010, 96260, 236764, 57134, 552, 236761, 236743, 105, 2364, 107, 2202, 106, 107, 138,
+        26016, 255968, 4823, 236743, 236770, 236778, 236800, 236812, 236810, 236743, 236800, 236761, 236770, 236812,
+        236770, 236810, 236819, 1123, 238131,
+    ];
+    assert_eq!(tok.encode(text), want);
+    assert_eq!(tok.bos_token_id, Some(2));
+    assert!(tok.add_bos_token);
+    // Control tokens print nothing; everything else decodes back.
+    let plain = "Hello  world!\n\n émojis 🦀, Çörək x²";
+    assert_eq!(tok.decode(&tok.encode(plain)), plain);
 }

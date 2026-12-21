@@ -39,7 +39,13 @@ fn batched_pass_matches_decode_on_real_models() {
             ids.insert(0, b);
         }
         let pool = SubCorePool::new(4);
-        let eng = Engine::load(&g, &pool, EngineMode::Exact, 512, None).unwrap();
+        let mut eng = Engine::load(&g, &pool, EngineMode::Exact, 512, None).unwrap();
+        // Sliding-window models: also check a window shorter than the text.
+        let windows: Vec<usize> = if eng.cfg.swa_period > 0 { vec![eng.cfg.swa_window, 8] } else { vec![0] };
+        for &w in &windows {
+        if eng.cfg.swa_period > 0 {
+            eng.cfg.swa_window = w;
+        }
         // Decode, one token at a time.
         let mut kv = eng.new_kv_cache();
         let mut sc = eng.new_scratch(&pool);
@@ -64,11 +70,13 @@ fn batched_pass_matches_decode_on_real_models() {
             eprintln!("  mean nll decode {:.4} batch {:.4}", dec[..n].iter().sum::<f64>() / n as f64, nlls[..n].iter().sum::<f64>() / n as f64);
         }
         let line = format!(
-            "{:<45} {n} tokens: bit-identical {exact}/{n}, max |nll diff| {max_diff:.2e}",
-            path.file_name().unwrap().to_string_lossy()
+            "{:<45} {n} tokens: bit-identical {exact}/{n}, max |nll diff| {max_diff:.2e}{}",
+            path.file_name().unwrap().to_string_lossy(),
+            if w > 0 { format!(" (window {w})") } else { String::new() }
         );
         eprintln!("{line}");
         report.push((line, max_diff));
+        }
     }
     eprintln!("\n{}", report.iter().map(|r| r.0.clone()).collect::<Vec<_>>().join("\n"));
     assert!(!report.is_empty(), "no model in {dir}");

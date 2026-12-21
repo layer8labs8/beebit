@@ -154,6 +154,24 @@ impl ModelConfig {
             .and_then(|v| v.as_f32())
             .unwrap_or(if arch.starts_with("bitnet") { 500_000.0 } else { 1_000_000.0 });
         let is_relu2 = arch.starts_with("bitnet");
+        // Gemma 3: GELU gate, embedding times sqrt(d), 5 of every 6 layers use a sliding window
+        // with their own RoPE base (10000); the global layers may use linear RoPE scaling.
+        let is_gemma3 = arch == "gemma3";
+        let swa_window = if is_gemma3 {
+            get_meta("attention.sliding_window").and_then(|v| v.as_usize()).unwrap_or(0)
+        } else {
+            0
+        };
+        let rope_linear_scale = match get_meta("rope.scaling.type").and_then(|v| v.as_str()) {
+            Some("linear") => get_meta("rope.scaling.factor").and_then(|v| v.as_f32()).unwrap_or(1.0),
+            _ => 1.0,
+        };
+        // llama.cpp: Gemma 3 27B scales queries by 1/sqrt(d / heads), the others by 1/sqrt(head_dim).
+        let attn_scale = if is_gemma3 && num_layers == 62 {
+            1.0 / ((hidden_size / num_heads) as f32).sqrt()
+        } else {
+            1.0 / (head_dim as f32).sqrt()
+        };
         let train_ctx = get_meta("context_length").and_then(|v| v.as_usize()).unwrap_or(0);
         let kv_dim = num_kv_heads * head_dim;
 
@@ -190,6 +208,13 @@ impl ModelConfig {
             train_ctx,
             kv_q8: false,
             is_relu2,
+            gelu: is_gemma3,
+            embed_scale: if is_gemma3 { (hidden_size as f32).sqrt() } else { 1.0 },
+            attn_scale,
+            swa_window,
+            swa_period: if is_gemma3 && swa_window > 0 { 6 } else { 0 },
+            rope_theta_swa: 10_000.0,
+            rope_linear_scale,
         })
     }
 }
@@ -215,9 +240,46 @@ pub struct ModelConfig {
     /// KV cache stored as int8 + per-32 scales instead of f16.
     pub kv_q8: bool,
     pub is_relu2: bool,
+    /// GELU (tanh form) gate instead of SiLU (Gemma).
+    pub gelu: bool,
+    /// Multiplier on the token embedding (Gemma: `sqrt(hidden_size)`), 1.0 otherwise.
+    pub embed_scale: f32,
+    /// Attention score scale (`1/sqrt(head_dim)` unless the model says otherwise).
+    pub attn_scale: f32,
+    /// Sliding-window attention: window in tokens, 0 = none.
+    pub swa_window: usize,
+    /// Every `swa_period`-th layer attends globally, the others use the window (0 = none).
+    pub swa_period: usize,
+    /// RoPE base of the sliding-window layers.
+    pub rope_theta_swa: f32,
+    /// Linear RoPE scaling of the global layers (1.0 = none).
+    pub rope_linear_scale: f32,
 }
 
 impl ModelConfig {
+    /// True when layer `l` attends only to the last `swa_window` tokens.
+    #[inline]
+    pub fn is_swa_layer(&self, l: usize) -> bool {
+        self.swa_period > 0 && (l + 1) % self.swa_period != 0
+    }
+
+    /// First key position the query at `pos` sees in layer `l` (llama.cpp's standard window:
+    /// keys with `pos - key < swa_window`).
+    #[inline]
+    pub fn attn_window_start(&self, l: usize, pos: usize) -> usize {
+        if self.is_swa_layer(l) {
+            (pos + 1).saturating_sub(self.swa_window)
+        } else {
+            0
+        }
+    }
+
+    /// Model features only the CPU path implements (no GPU offload or layer streaming).
+    #[inline]
+    pub fn needs_cpu_layers(&self) -> bool {
+        self.gelu || self.swa_period > 0 || self.embed_scale != 1.0
+    }
+
     /// KV-cache memory per token of context, in bytes.
     pub fn kv_bytes_per_token(&self) -> usize {
         let per_value = if self.kv_q8 { 1.0 + 4.0 / KV_Q8_GROUP as f64 } else { 2.0 };
@@ -335,10 +397,12 @@ pub mod profile {
 /// `act(g) * u` for one 4-row group in decode, with the same kernels as the batched path, so both
 /// give the same bits.
 #[inline(always)]
-fn gated4(relu2_act: bool, g: [f32; 4], u: [f32; 4]) -> [f32; 4] {
+fn gated4(relu2_act: bool, gelu_act: bool, g: [f32; 4], u: [f32; 4]) -> [f32; 4] {
     let mut g = g;
     if relu2_act {
         crate::simd::relu2_mul_inplace_f32(&mut g, &u);
+    } else if gelu_act {
+        crate::simd::gelu_mul_inplace_f32(&mut g, &u);
     } else {
         crate::simd::silu_mul_inplace_f32(&mut g, &u);
     }
@@ -356,6 +420,10 @@ struct LayerNorms {
     attn_sub_norm: Option<Vec<f32>>,
     ffn_norm: Vec<f32>,
     ffn_sub_norm: Option<Vec<f32>>,
+    /// Gemma: RMSNorm of the attention output before the residual add.
+    post_attn_norm: Option<Vec<f32>>,
+    /// Gemma: RMSNorm of the FFN output before the residual add.
+    post_ffn_norm: Option<Vec<f32>>,
 }
 
 struct InMemoryLayer {
@@ -907,6 +975,8 @@ pub struct Engine {
     pub output_norm: Vec<f32>,
     pub fast_head: FastLmHead,
     pub rope: RopeTables,
+    /// RoPE of the sliding-window layers when their base differs (Gemma 3).
+    pub rope_swa: Option<RopeTables>,
     layers: LayerBackend,
     gpu: Option<Mutex<GpuEngine>>,
     pub gpu_layers: usize,
@@ -1034,18 +1104,21 @@ impl Engine {
             None
         };
         let is_norm_rope = cfg.arch == "llama";
+        let linear_factors = (cfg.rope_linear_scale != 1.0).then(|| vec![cfg.rope_linear_scale; head_dim / 2]);
         let rope = RopeTables::new(
             head_dim,
             max_seq_len,
             rope_theta,
             is_norm_rope,
-            rope_freqs.as_deref(),
+            rope_freqs.as_deref().or(linear_factors.as_deref()),
         );
+        let rope_swa = (cfg.swa_period > 0)
+            .then(|| RopeTables::new(head_dim, max_seq_len, cfg.rope_theta_swa, is_norm_rope, None));
 
         let prefer_q4 = matches!(mode, EngineMode::TurboQ4);
         // Mixture-of-experts models run on the CPU with all layers in RAM (no GPU or streaming yet).
         let moe_params = MoeParams::from_gguf(gguf, &cfg.arch, num_layers)?;
-        let gpu_mode = if moe_params.is_some() { GpuLayersMode::CpuOnly } else { gpu_mode };
+        let gpu_mode = if moe_params.is_some() || cfg.needs_cpu_layers() { GpuLayersMode::CpuOnly } else { gpu_mode };
 
         // Initialize universal OpenCL GPU backend if requested & available
         let mut gpu_opt = match GpuEngine::try_init(&cfg, &rope, gpu_mode, gpu_device, pool) {
@@ -1068,6 +1141,7 @@ impl Engine {
         let est_layer_mb = (num_layers * params_per_layer * 9) / (16 * 1024 * 1024);
         let use_streaming = gpu_opt.is_none()
             && moe_params.is_none()
+            && !cfg.needs_cpu_layers()
             && ram_budget_mb.is_some_and(|mb| mb < est_layer_mb + 64);
         let moe_store = match moe_params {
             Some(ref p) => moe_expert_store(gguf, p, num_layers, ram_budget_mb, (max_seq_len * cfg.kv_bytes_per_token()) as u64)?,
@@ -1301,6 +1375,7 @@ impl Engine {
                 output_norm,
                 fast_head,
                 rope,
+                rope_swa,
                 layers: LayerBackend::InMemory(layers),
                 gpu: gpu_opt.map(Mutex::new),
                 gpu_layers,
@@ -1420,6 +1495,7 @@ impl Engine {
             output_norm,
             fast_head,
             rope,
+            rope_swa: None,
             layers: LayerBackend::MiniChunkStream {
                 ring,
                 norms,
@@ -1435,6 +1511,27 @@ impl Engine {
             moe_experts: None,
             moe_store: None,
         })
+    }
+
+    /// RoPE tables of layer `l`.
+    #[inline]
+    fn rope_for(&self, l: usize) -> &RopeTables {
+        match self.rope_swa {
+            Some(ref r) if self.cfg.is_swa_layer(l) => r,
+            _ => &self.rope,
+        }
+    }
+
+    /// Token embedding row into `dst`, times the model's embedding scale.
+    #[inline]
+    fn embed_into(&self, token: u32, dst: &mut [f32]) {
+        self.token_embd_q8.dequantize_row(token as usize, dst);
+        if self.cfg.embed_scale != 1.0 {
+            let s = self.cfg.embed_scale;
+            for v in dst.iter_mut() {
+                *v *= s;
+            }
+        }
     }
 
     /// Returns `true` when all transformer layers and the LM head run on the GPU
@@ -2087,8 +2184,7 @@ impl Engine {
         // `_mode` is kept for API stability: the weight format is fixed at load time and every
         // remaining mode runs the same dense per-token path.
         let t_hidden = profile::now();
-        self.token_embd_q8
-            .dequantize_row(token_id as usize, &mut scratch.x);
+        self.embed_into(token_id, &mut scratch.x);
 
         // GPU layers `0..self.gpu_layers` (followed seamlessly by CPU layers `self.gpu_layers..num_layers`!)
         if let Some(ref g_mtx) = self.gpu {
@@ -2164,8 +2260,10 @@ impl Engine {
 
         // 2. SINGLE-BARRIER CONTIGUOUS QKV + QK-RMSNorm + RoPE + F16 KV-Cache Write!
         let gqa_mul = cfg.num_heads / cfg.num_kv_heads;
-        let inv_sqrt_hd = 1.0 / (hd as f32).sqrt();
+        let inv_sqrt_hd = cfg.attn_scale;
         let seq_len = pos + 1;
+        let w0 = cfg.attn_window_start(layer_idx, pos);
+        let rope = self.rope_for(layer_idx);
         let layer_kv_base = layer_idx * cfg.max_seq_len * cfg.kv_dim;
         let kv_base_off = layer_kv_base + pos * cfg.kv_dim;
         let act_d = &scratch.act_d;
@@ -2239,7 +2337,7 @@ impl Engine {
                 if let Some(ref qn) = layer.norms.q_norm {
                     rmsnorm_inplace(&mut head_buf[..hd], qn, cfg.rms_eps);
                 }
-                self.rope.apply_inplace(&mut head_buf[..hd], pos);
+                rope.apply_inplace(&mut head_buf[..hd], pos);
                 unsafe {
                     let q_dst = &mut (&mut *q_sync.get())[h_task * hd..(h_task + 1) * hd];
                     q_dst.copy_from_slice(&head_buf[..hd]);
@@ -2255,7 +2353,7 @@ impl Engine {
                 if let Some(ref kn) = layer.norms.k_norm {
                     rmsnorm_inplace(&mut head_buf[..hd], kn, cfg.rms_eps);
                 }
-                self.rope.apply_inplace(&mut head_buf[..hd], pos);
+                rope.apply_inplace(&mut head_buf[..hd], pos);
                 unsafe {
                     let kv_mut = &mut **kv_sync.get();
                     let off = kv_base_off + hk * hd;
@@ -2285,9 +2383,9 @@ impl Engine {
             attention_online_head(
                 q_slice,
                 kv_ref,
-                layer_kv_base + hkv * hd,
+                layer_kv_base + w0 * cfg.kv_dim + hkv * hd,
                 cfg.kv_dim,
-                seq_len,
+                seq_len - w0,
                 inv_sqrt_hd,
                 &mut out_head[..hd],
             );
@@ -2335,6 +2433,9 @@ impl Engine {
                 }
             }
         });
+        if let Some(ref pn) = layer.norms.post_attn_norm {
+            rmsnorm_inplace(unsafe { &mut (&mut *proj_sync.get())[..cfg.hidden_size] }, pn, cfg.rms_eps);
+        }
         let proj_out = unsafe { &*proj_sync.get() };
         for i in 0..cfg.hidden_size {
             scratch.x[i] += proj_out[i];
@@ -2486,7 +2587,7 @@ impl Engine {
                             )
                         };
                         let g = gs + local_g;
-                        let out4 = gated4(cfg.is_relu2, vg, vu);
+                        let out4 = gated4(cfg.is_relu2, cfg.gelu, vg, vu);
                         unsafe {
                             (&mut *ffn_sync.get())[g * 4..g * 4 + 4].copy_from_slice(&out4);
                         }
@@ -2504,7 +2605,7 @@ impl Engine {
                                 layer.w_up.gemv_row_group(g, act_d),
                             )
                         };
-                        let out4 = gated4(cfg.is_relu2, vg, vu);
+                        let out4 = gated4(cfg.is_relu2, cfg.gelu, vg, vu);
                         unsafe {
                             (&mut *ffn_sync.get())[g * 4..g * 4 + 4].copy_from_slice(&out4);
                         }
@@ -2544,6 +2645,9 @@ impl Engine {
                     }
                 }
             });
+            if let Some(ref pn) = layer.norms.post_ffn_norm {
+                rmsnorm_inplace(unsafe { &mut (&mut *proj_sync.get())[..cfg.hidden_size] }, pn, cfg.rms_eps);
+            }
             let dn_out = unsafe { &*proj_sync.get() };
             for i in 0..cfg.hidden_size {
                 scratch.x[i] += dn_out[i];
@@ -2603,7 +2707,7 @@ impl Engine {
                 if let Some(ref qn) = norms.q_norm {
                     rmsnorm_inplace(&mut head_buf[..hd], qn, cfg.rms_eps);
                 }
-                self.rope.apply_inplace(&mut head_buf[..hd], pos);
+                self.rope_for(layer_idx).apply_inplace(&mut head_buf[..hd], pos);
                 unsafe {
                     (&mut *q_sync.get())[h_task * hd..(h_task + 1) * hd]
                         .copy_from_slice(&head_buf[..hd]);
@@ -2619,7 +2723,7 @@ impl Engine {
                 if let Some(ref kn) = norms.k_norm {
                     rmsnorm_inplace(&mut head_buf[..hd], kn, cfg.rms_eps);
                 }
-                self.rope.apply_inplace(&mut head_buf[..hd], pos);
+                self.rope_for(layer_idx).apply_inplace(&mut head_buf[..hd], pos);
                 unsafe {
                     let kv_mut = &mut **kv_sync.get();
                     let off = kv_base_off + hk * hd;
@@ -2810,12 +2914,12 @@ impl Engine {
         if b >= 16 {
             pool.parallel_for(b, |_tid, bi| {
                 let dst = unsafe { std::slice::from_raw_parts_mut(xs.as_mut_ptr().add(bi * d), d) };
-                self.token_embd_q8.dequantize_row(tokens[bi] as usize, dst);
+                self.embed_into(tokens[bi], dst);
             });
         } else {
             for (bi, &tok) in tokens.iter().enumerate() {
                 let dst = unsafe { std::slice::from_raw_parts_mut(xs.as_mut_ptr().add(bi * d), d) };
-                self.token_embd_q8.dequantize_row(tok as usize, dst);
+                self.embed_into(tok, dst);
             }
         }
 
@@ -2889,7 +2993,7 @@ impl Engine {
         let total_head_tasks = cfg.num_heads + 2 * cfg.num_kv_heads;
         let groups_per_head = hd / 4;
         let gqa_mul = cfg.num_heads / cfg.num_kv_heads;
-        let inv_sqrt_hd = 1.0 / (hd as f32).sqrt();
+        let inv_sqrt_hd = cfg.attn_scale;
         let q_per_kv = b * gqa_mul;
         // Prefill attention takes up to `ATTN_MAX_SETS` sets of 8 queries per K/V pass.
         let q_per_blk = 8 * ATTN_MAX_SETS;
@@ -3065,7 +3169,7 @@ impl Engine {
                                 if let Some(ref qn) = layer.norms.q_norm {
                                     rmsnorm_inplace(&mut head_bufs[bi][..hd], qn, cfg.rms_eps);
                                 }
-                                self.rope.apply_inplace(&mut head_bufs[bi][..hd], pos);
+                                self.rope_for(l).apply_inplace(&mut head_bufs[bi][..hd], pos);
                                 unsafe {
                                     let off = bi * q_dim + h_task * hd;
                                     std::ptr::copy_nonoverlapping(
@@ -3085,7 +3189,7 @@ impl Engine {
                                 if let Some(ref kn) = layer.norms.k_norm {
                                     rmsnorm_inplace(&mut head_bufs[bi][..hd], kn, cfg.rms_eps);
                                 }
-                                self.rope.apply_inplace(&mut head_bufs[bi][..hd], pos);
+                                self.rope_for(l).apply_inplace(&mut head_bufs[bi][..hd], pos);
                                 unsafe {
                                     let kv_mut = &mut **kv_sync.get();
                                     let off = kv_base + hk * hd;
@@ -3125,6 +3229,7 @@ impl Engine {
                     let q_all = unsafe { q_batch.as_slice() };
                     let mut qs: [&[f32]; ATTN_MULTI_MAX_Q] = [&[]; ATTN_MULTI_MAX_Q];
                     let mut lens = [0usize; ATTN_MULTI_MAX_Q];
+                    let mut starts = [0usize; ATTN_MULTI_MAX_Q];
                     let mut q_offs = [0usize; ATTN_MULTI_MAX_Q];
                     let mut nq = 0;
                     'fill: for bi in t0..t1 {
@@ -3135,6 +3240,7 @@ impl Engine {
                             let q_off = bi * q_dim + (hkv * gqa_mul + g) * hd;
                             qs[nq] = &q_all[q_off..q_off + hd];
                             lens[nq] = start_pos + bi + 1;
+                            starts[nq] = cfg.attn_window_start(l, start_pos + bi);
                             q_offs[nq] = q_off;
                             nq += 1;
                         }
@@ -3143,6 +3249,7 @@ impl Engine {
                     attention_online_multi(
                         &qs[..nq],
                         &lens[..nq],
+                        &starts[..nq],
                         kv_ref,
                         layer_kv_base + hkv * hd,
                         cfg.kv_dim,
@@ -3164,12 +3271,13 @@ impl Engine {
                                 }
                                 let q_off = bi * q_dim + (hkv * gqa_mul + g) * hd;
                                 let mut out_head = [0.0f32; 256];
+                                let w0 = cfg.attn_window_start(l, start_pos + bi);
                                 attention_online_head(
                                     &q_all[q_off..q_off + hd],
                                     kv_ref,
-                                    layer_kv_base + hkv * hd,
+                                    layer_kv_base + w0 * cfg.kv_dim + hkv * hd,
                                     cfg.kv_dim,
-                                    start_pos + bi + 1,
+                                    start_pos + bi + 1 - w0,
                                     inv_sqrt_hd,
                                     &mut out_head[..hd],
                                 );
@@ -3190,6 +3298,7 @@ impl Engine {
                     let mut q8 = [0.0f32; 8 * ATTN_MAX_SETS * 256];
                     let mut out8 = [0.0f32; 8 * ATTN_MAX_SETS * 256];
                     let mut lens = [1usize; 8 * ATTN_MAX_SETS];
+                    let mut starts = [0usize; 8 * ATTN_MAX_SETS];
                     let mut q_offs = [0usize; 8 * ATTN_MAX_SETS];
                     let q_all = unsafe { q_batch.as_slice() };
                     for j in 0..nq {
@@ -3199,19 +3308,28 @@ impl Engine {
                         let q_off = bi * q_dim + hq * hd;
                         q_offs[j] = q_off;
                         lens[j] = start_pos + bi + 1;
+                        starts[j] = cfg.attn_window_start(l, start_pos + bi);
                         q8[j * hd..(j + 1) * hd].copy_from_slice(&q_all[q_off..q_off + hd]);
                     }
+                    // Sliding window: skip the keys no query of this block sees.
+                    let s0 = starts[..nq].iter().copied().min().unwrap_or(0);
+                    for j in 0..nq {
+                        lens[j] -= s0;
+                        starts[j] -= s0;
+                    }
+                    let kv_off0 = layer_kv_base + s0 * cfg.kv_dim + hkv * hd;
 
                     ATTN_SCORES.with(|sc| {
                         if kv_ref.is_q8() {
                             attn_multi8_q8(
                                 &q8[..nq * hd],
                                 &lens[..nq],
+                                &starts[..nq],
                                 &kv_ref.kq,
                                 &kv_ref.ks,
                                 &kv_ref.vq,
                                 &kv_ref.vs,
-                                layer_kv_base + hkv * hd,
+                                kv_off0,
                                 cfg.kv_dim,
                                 hd,
                                 inv_sqrt_hd,
@@ -3222,9 +3340,10 @@ impl Engine {
                             attn_multi8_f16(
                                 &q8[..nq * hd],
                                 &lens[..nq],
+                                &starts[..nq],
                                 &kv_ref.k,
                                 &kv_ref.v,
-                                layer_kv_base + hkv * hd,
+                                kv_off0,
                                 cfg.kv_dim,
                                 hd,
                                 inv_sqrt_hd,
@@ -3349,7 +3468,10 @@ impl Engine {
                     let x_mut =
                         unsafe { std::slice::from_raw_parts_mut(xs.as_mut_ptr().add(bi * d), d) };
                     let p_src =
-                        unsafe { std::slice::from_raw_parts(proj_batch.as_mut_ptr().add(bi * d_stride), d) };
+                        unsafe { std::slice::from_raw_parts_mut(proj_batch.as_mut_ptr().add(bi * d_stride), d) };
+                    if let Some(ref pn) = layer.norms.post_attn_norm {
+                        rmsnorm_inplace(p_src, pn, cfg.rms_eps);
+                    }
                     for i in 0..d {
                         x_mut[i] += p_src[i];
                     }
@@ -3564,6 +3686,8 @@ impl Engine {
                                     );
                                     if cfg.is_relu2 {
                                         relu2_mul_inplace_f32(g_f32, u_f32);
+                                    } else if cfg.gelu {
+                                        crate::simd::gelu_mul_inplace_f32(g_f32, u_f32);
                                     } else {
                                         silu_mul_inplace_f32(g_f32, u_f32);
                                     }
@@ -3620,6 +3744,8 @@ impl Engine {
                                 let u_f32 = std::slice::from_raw_parts(vu.as_ptr() as *const f32, n_floats);
                                 if cfg.is_relu2 {
                                     relu2_mul_inplace_f32(g_f32, u_f32);
+                                } else if cfg.gelu {
+                                    crate::simd::gelu_mul_inplace_f32(g_f32, u_f32);
                                 } else {
                                     silu_mul_inplace_f32(g_f32, u_f32);
                                 }
@@ -3733,7 +3859,10 @@ impl Engine {
                 let x_mut =
                     unsafe { std::slice::from_raw_parts_mut(xs.as_mut_ptr().add(bi * d), d) };
                 let p_src =
-                    unsafe { std::slice::from_raw_parts(proj_batch.as_mut_ptr().add(bi * d_stride), d) };
+                    unsafe { std::slice::from_raw_parts_mut(proj_batch.as_mut_ptr().add(bi * d_stride), d) };
+                if let Some(ref pn) = layer.norms.post_ffn_norm {
+                    rmsnorm_inplace(p_src, pn, cfg.rms_eps);
+                }
                 for i in 0..d {
                     x_mut[i] += p_src[i];
                 }
@@ -3800,6 +3929,7 @@ const ATTN_MULTI_MAX_Q: usize = 16;
 fn attention_online_multi(
     qs: &[&[f32]],
     lens: &[usize],
+    starts: &[usize],
     kv: &KvCache,
     base: usize,
     stride: usize,
@@ -3815,10 +3945,11 @@ fn attention_online_multi(
         o[..hd].fill(0.0);
     }
     let max_len = lens.iter().copied().max().unwrap_or(0);
-    for t in 0..max_len {
+    let min_start = starts.iter().copied().min().unwrap_or(0);
+    for t in min_start..max_len {
         let off = base + t * stride;
         for j in 0..nq {
-            if t >= lens[j] {
+            if t >= lens[j] || t < starts[j] {
                 continue;
             }
             let out = &mut outs[j][..hd];
@@ -3921,6 +4052,8 @@ fn read_layer_norms(
     let v_bias = read_opt(gguf, file, format!("blk.{l}.attn_v.bias"), cfg.kv_dim)?;
     let attn_sub_norm = read_opt(gguf, file, format!("blk.{l}.attn_sub_norm.weight"), cfg.q_dim)?;
     let ffn_sub_norm = read_opt(gguf, file, format!("blk.{l}.ffn_sub_norm.weight"), cfg.intermediate_size)?;
+    let post_attn_norm = read_opt(gguf, file, format!("blk.{l}.post_attention_norm.weight"), cfg.hidden_size)?;
+    let post_ffn_norm = read_opt(gguf, file, format!("blk.{l}.post_ffw_norm.weight"), cfg.hidden_size)?;
     Ok(LayerNorms {
         attn_norm,
         q_norm,
@@ -3931,6 +4064,8 @@ fn read_layer_norms(
         attn_sub_norm,
         ffn_norm,
         ffn_sub_norm,
+        post_attn_norm,
+        post_ffn_norm,
     })
 }
 

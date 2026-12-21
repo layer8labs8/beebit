@@ -121,6 +121,15 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         sha256: "4221b252fdd5fd25e15847adfeb5ee88886506ba50b8a34548374492884c2162",
         summary: "Microsoft BitNet b1.58 2B-4T I2_S (1.11 GiB, 1.58-bit)",
     },
+    ModelCatalogEntry {
+        name: "gemma3-1b",
+        aliases: &["gemma3:1b", "gemma-3-1b"],
+        filename: "gemma-3-1b-it-Q4_K_M.gguf",
+        url: "https://huggingface.co/unsloth/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q4_K_M.gguf",
+        size_bytes: 806_058_272,
+        sha256: "8270790f3ab69fdfe860b7b64008d9a19986d8df7e407bb018184caa08798ebd",
+        summary: "Gemma 3 1B Instruct Q4_K_M (769 MiB)",
+    },
 ];
 
 pub fn lookup_catalog(spec: &str) -> Option<&'static ModelCatalogEntry> {

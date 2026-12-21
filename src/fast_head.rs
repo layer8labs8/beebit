@@ -150,7 +150,7 @@ impl FastLmHead {
         strategy: LmHeadStrategy,
     ) -> (u32, f32) {
         match strategy {
-            LmHeadStrategy::FullDense => self.argmax_full_dense(act_h, vocab_q8, pool),
+            LmHeadStrategy::FullDense => self.argmax_full_dense(h, act_h, vocab_q8, pool),
             LmHeadStrategy::SubspaceTopK(k_verify) => {
                 self.argmax_dynamic_q2_topk(h, act_h, vocab_q8, pool, k_verify)
             }
@@ -271,6 +271,7 @@ impl FastLmHead {
         }
 
         let n_cand = merged.len();
+        let z = vocab_q8.head_act_q8_0(h);
         let out_sync = SyncMutVec(UnsafeCell::new(merged));
         let out_ref = &out_sync;
         let step = 32usize;
@@ -280,7 +281,7 @@ impl FastLmHead {
             let e = (s + step).min(n_cand);
             for i in s..e {
                 let v = unsafe { (&*out_ref.get())[i].0 as usize };
-                let exact = vocab_q8.dot_row_q8k(v, act_h);
+                let exact = vocab_q8.dot_row_exact(v, act_h, &z);
                 unsafe {
                     (&mut *out_ref.get())[i].1 = exact;
                 }
@@ -312,6 +313,7 @@ impl FastLmHead {
         pool: &SubCorePool,
     ) -> (u32, f32) {
         let h_norm = dot_f32(h, h).sqrt();
+        let z = vocab_q8.head_act_q8_0(h);
         let n_groups = self.padded_vocab / 4;
         let bpr = self.blocks_per_row;
         let chunk_groups = 128usize;
@@ -356,9 +358,9 @@ impl FastLmHead {
         let mut z_best = f32::NEG_INFINITY;
         for heap in seed_heaps.into_inner() {
             for (vid, _) in heap {
-                let z = vocab_q8.dot_row_q8k(vid as usize, act_h);
-                if z > z_best {
-                    z_best = z;
+                let zv = vocab_q8.dot_row_exact(vid as usize, act_h, &z);
+                if zv > z_best {
+                    z_best = zv;
                     best_id = vid;
                 }
             }
@@ -377,9 +379,9 @@ impl FastLmHead {
             for v in s..e {
                 let upper = coarse[v] + self.residual_norms[v] * h_norm;
                 if upper > local_best.1 {
-                    let z = vocab_q8.dot_row_q8k(v, act_h);
-                    if z > local_best.1 {
-                        local_best = (v as u32, z);
+                    let zv = vocab_q8.dot_row_exact(v, act_h, &z);
+                    if zv > local_best.1 {
+                        local_best = (v as u32, zv);
                     }
                 }
             }
@@ -399,6 +401,7 @@ impl FastLmHead {
 
     fn argmax_full_dense(
         &self,
+        h: &[f32],
         act_h: &[Q8KBlock],
         vocab_q8: &RowMatrixQ8,
         pool: &SubCorePool,
@@ -408,13 +411,14 @@ impl FastLmHead {
         let best_ref = &thread_best;
         let chunk = 512usize;
         let n_tasks = (self.vocab_size + chunk - 1) / chunk;
+        let zq = vocab_q8.head_act_q8_0(h);
 
         pool.parallel_for(n_tasks, |tid, t_idx| {
             let s = t_idx * chunk;
             let e = (s + chunk).min(self.vocab_size);
             let mut best = unsafe { (&*best_ref.get())[tid] };
             for v in s..e {
-                let z = vocab_q8.dot_row_q8k(v, act_h);
+                let z = vocab_q8.dot_row_exact(v, act_h, &zq);
                 if z > best.1 {
                     best = (v as u32, z);
                 }

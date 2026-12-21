@@ -1555,13 +1555,15 @@ impl Engine {
         logits.resize(vocab, 0.0);
         let out = SyncSliceF32(UnsafeCell::new(std::mem::take(logits)));
         let act = &scratch.act_d;
+        let z = head_q8.head_act_q8_0(&scratch.x_norm);
+        let z = &z;
         let chunk = 1024usize;
         pool.parallel_for((vocab + chunk - 1) / chunk, |_tid, t| {
             let s = t * chunk;
             let e = (s + chunk).min(vocab);
             let o = unsafe { &mut *out.get() };
             for v in s..e {
-                o[v] = head_q8.dot_row_q8k(v, act);
+                o[v] = head_q8.dot_row_exact(v, act, z);
             }
         });
         *logits = out.0.into_inner();

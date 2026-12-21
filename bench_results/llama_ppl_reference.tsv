@@ -1,0 +1,17 @@
+# llama.cpp perplexity references (CPU, -ngl 0). BeeBit is compared against these instead of
+# rerunning llama-perplexity: the value only depends on the GGUF file, the text and the settings.
+# text: wikitext2 = wiki.test.raw from wikitext-2-raw-v1 (ggml-org/ci). BOS as llama-perplexity.
+# Add a row when a model/setting is measured for the first time; never edit a measured value.
+model	text	ctx	chunks	llama_build	ppl	se	source
+Qwen3-0.6B-Q4_0.gguf	wikitext2	512	20	b13378	25.4543	1.1910	bench_results/kaggle_v0.9.1_linux_cpu.md
+Llama-3.2-1B-Instruct-Q4_K_M.gguf	wikitext2	512	20	b13378	16.2143	0.6622	bench_results/kaggle_v0.9.1_linux_cpu.md
+DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf	wikitext2	512	20	b13378	45.2577	2.3752	bench_results/kaggle_v0.9.1_linux_cpu.md
+Llama-3.2-3B-Instruct-Q4_K_M.gguf	wikitext2	512	20	b13378	11.8942	0.4663	bench_results/kaggle_v0.9.1_linux_cpu.md
+Qwen3-4B-Q4_K_M.gguf	wikitext2	512	20	b13378	16.3271	0.8290	bench_results/kaggle_v0.9.1_linux_cpu.md
+Qwen2.5-7B-Instruct-Q4_K_M.gguf	wikitext2	512	20	b13378	7.4142	0.2742	bench_results/kaggle_v0.9.1_linux_cpu.md
+Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf	wikitext2	512	20	b13378	8.4017	0.2930	bench_results/kaggle_v0.9.1_linux_cpu.md
+Qwen3-30B-A3B-Q4_K_M.gguf	wikitext2	512	10	b13523	9.7408	0.58027	bench_results/kaggle_moe_compare.md
+Qwen3-1.7B-Q4_K_M.gguf	wikitext2	4096	4	b13559	14.1602	0.5359	Kaggle beebit-ctx-qwen3 2026-12-21
+qwen2.5-1.5b-instruct-q4_k_m.gguf	wikitext2	4096	4	b13559	8.4322	0.23364	Kaggle beebit-ctx-qwen25 2026-12-21
+Llama-3.2-1B-Instruct-Q4_K_M.gguf	wikitext2	4096	4	b13559	11.4912	0.34025	Kaggle beebit-ctx-llama 2026-12-21
+Qwen3-30B-A3B-Q4_K_M.gguf	wikitext2	4096	2	b13559	9.1490	0.42981	Kaggle beebit-ctx-moe 2026-12-21

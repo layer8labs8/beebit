@@ -243,6 +243,19 @@ def needle(group, src, env, models, ctx, depths="0.1,0.5,0.9", llama=None, llama
     return p
 
 
+def llama_reference(bee, model_name, ctx, chunks):
+    """llama.cpp PPL from bench_results/llama_ppl_reference.tsv (WikiText-2), or None."""
+    tsv = bee.parents[2] / "bench_results" / "llama_ppl_reference.tsv"
+    if not tsv.exists():
+        return None
+    for line in tsv.read_text(encoding="utf-8").splitlines():
+        f = line.split("\t")
+        if len(f) >= 7 and not line.startswith(("#", "model\t")) and f[0] == model_name and f[1] == "wikitext2" \
+                and f[2] == str(ctx) and f[3] == str(chunks):
+            return {"ppl": float(f[5]), "se": float(f[6]), "secs": 0.0, "stored": f[4]}
+    return None
+
+
 def ppl(bee, lbins, model, text, chunks):
     res = {"chunks": chunks}
     t0 = time.time()
@@ -250,11 +263,16 @@ def ppl(bee, lbins, model, text, chunks):
              "--gpu-layers", "0"], timeout=4 * 3600)
     m = re.search(r"PPL\s*=\s*([0-9.]+)\s*\+/-\s*([0-9.]+)", p.stdout)
     res["beebit"] = {"ppl": float(m.group(1)), "se": float(m.group(2)), "secs": time.time() - t0} if m else None
-    t0 = time.time()
-    p2 = run([str(lbins["llama-perplexity"]), "-m", str(model), "-f", str(text), "-c", "4096", "--chunks", str(chunks),
-              "-t", str(THREADS), "-ngl", "0"], timeout=4 * 3600)
-    m = re.search(r"Final estimate:\s*PPL\s*=\s*([0-9.]+)\s*\+/-\s*([0-9.]+)", p2.stdout)
-    res["llama"] = {"ppl": float(m.group(1)), "se": float(m.group(2)), "secs": time.time() - t0} if m else None
+    ref = llama_reference(bee, model.name, 4096, chunks)
+    if ref:
+        # Stored llama.cpp value for the same file, text and settings: no need to rerun it.
+        res["llama"] = ref
+    else:
+        t0 = time.time()
+        p2 = run([str(lbins["llama-perplexity"]), "-m", str(model), "-f", str(text), "-c", "4096", "--chunks", str(chunks),
+                  "-t", str(THREADS), "-ngl", "0"], timeout=4 * 3600)
+        m = re.search(r"Final estimate:\s*PPL\s*=\s*([0-9.]+)\s*\+/-\s*([0-9.]+)", p2.stdout)
+        res["llama"] = {"ppl": float(m.group(1)), "se": float(m.group(2)), "secs": time.time() - t0} if m else None
     if not res["beebit"]:
         R["notes"].append(f"beebit ppl {model.name}: {p.stdout[-800:]}")
     log(f"ppl {model.name}: {res}")

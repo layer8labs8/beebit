@@ -130,6 +130,24 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         sha256: "8270790f3ab69fdfe860b7b64008d9a19986d8df7e407bb018184caa08798ebd",
         summary: "Gemma 3 1B Instruct Q4_K_M (769 MiB)",
     },
+    ModelCatalogEntry {
+        name: "gemma3-4b",
+        aliases: &["gemma3:4b", "gemma-3-4b"],
+        filename: "gemma-3-4b-it-Q4_K_M.gguf",
+        url: "https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf",
+        size_bytes: 2_489_894_016,
+        sha256: "04a43a22e8d2003deda5acc262f68ec1005fa76c735a9962a8c77042a74a7d19",
+        summary: "Gemma 3 4B Instruct Q4_K_M (2.32 GiB)",
+    },
+    ModelCatalogEntry {
+        name: "phi4-mini",
+        aliases: &["phi4-mini:3.8b", "phi-4-mini"],
+        filename: "Phi-4-mini-instruct-Q4_K_M.gguf",
+        url: "https://huggingface.co/unsloth/Phi-4-mini-instruct-GGUF/resolve/main/Phi-4-mini-instruct-Q4_K_M.gguf",
+        size_bytes: 2_491_874_272,
+        sha256: "88c00229914083cd112853aab84ed51b87bdf6b9ce42f532d8c85c7c63b1730a",
+        summary: "Microsoft Phi-4-mini Instruct 3.8B Q4_K_M (2.32 GiB)",
+    },
 ];
 
 pub fn lookup_catalog(spec: &str) -> Option<&'static ModelCatalogEntry> {
@@ -577,6 +595,263 @@ fn hf_json_u64(obj: &str, key: &str) -> Option<u64> {
     best
 }
 
+/// A model family BeeBit runs (`general.architecture` in the GGUF header), with the HuggingFace
+/// search that finds its GGUF files.
+pub struct SupportedFamily {
+    pub arch: &'static str,
+    pub label: &'static str,
+    pub search: &'static str,
+    /// A search hit is kept when its repo name contains one of these (case ignored; `#` is any
+    /// digit), so `Qwen3-8B-GGUF` stays and `Qwen3.5-9B-GGUF` or `Qwen3-VL-...` do not.
+    pub keep: &'static [&'static str],
+}
+
+/// Families checked against llama.cpp (same file, same text: perplexity and tokens match).
+pub const SUPPORTED_FAMILIES: &[SupportedFamily] = &[
+    SupportedFamily { arch: "qwen3", label: "Qwen3 (0.6B - 32B)", search: "Qwen3-", keep: &["qwen3-#.#b", "qwen3-#b", "qwen3-##b"] },
+    SupportedFamily { arch: "qwen3moe", label: "Qwen3 MoE (30B-A3B)", search: "Qwen3-30B-A3B", keep: &["qwen3-30b-a3b"] },
+    SupportedFamily { arch: "qwen2", label: "Qwen2.5, DeepSeek-R1-Distill-Qwen", search: "Qwen2.5-", keep: &["qwen2.5-#", "r1-distill-qwen"] },
+    SupportedFamily { arch: "llama", label: "Llama 3.x", search: "Llama-3", keep: &["llama-3.#-#", "llama-3-#", "r1-distill-llama"] },
+    SupportedFamily { arch: "gemma3", label: "Gemma 3", search: "gemma-3-", keep: &["gemma-3-#"] },
+    SupportedFamily { arch: "phi3", label: "Phi-4-mini", search: "Phi-4-mini", keep: &["phi-4-mini"] },
+    SupportedFamily { arch: "bitnet-b1.58", label: "BitNet b1.58", search: "bitnet-b1.58", keep: &["bitnet"] },
+];
+
+/// `keep` pattern match: `pat` (lowercase, `#` = any digit) occurs in `name` (case ignored).
+pub fn name_matches_pattern(name: &str, pat: &str) -> bool {
+    let n = name.to_ascii_lowercase().into_bytes();
+    let p = pat.as_bytes();
+    n.len() >= p.len()
+        && (0..=n.len() - p.len()).any(|i| {
+            p.iter().zip(&n[i..]).all(|(&pc, &nc)| if pc == b'#' { nc.is_ascii_digit() } else { pc == nc })
+        })
+}
+
+/// Families people often look for that BeeBit does not run yet.
+pub const UNSUPPORTED_FAMILIES: &str =
+    "Mistral / Ministral, Gemma 2, Phi-3, DeepSeek V2/V3, gpt-oss, Mamba, RWKV, vision (mmproj) files";
+
+/// Quant types in file names, longest first so `IQ2_XXS` is not read as `IQ2_XS`.
+const QUANT_NAMES: &[(&str, bool)] = &[
+    ("Q4_0_4_4", false), ("Q4_0_4_8", false), ("Q4_0_8_8", false),
+    ("IQ2_XXS", true), ("IQ3_XXS", true), ("IQ2_XS", true), ("IQ3_XS", true), ("IQ4_XS", true),
+    ("IQ4_NL", true), ("IQ1_S", false), ("IQ1_M", false), ("IQ2_S", true), ("IQ2_M", true),
+    ("IQ3_S", true), ("IQ3_M", true), ("TQ1_0", false), ("TQ2_0", false), ("MXFP4", false),
+    ("Q2_K", true), ("Q3_K", true), ("Q4_K", true), ("Q5_K", true), ("Q6_K", true), ("Q8_K", true),
+    ("Q8_0", true), ("Q4_0", true), ("Q4_1", true), ("Q5_0", true), ("Q5_1", true),
+    ("BF16", true), ("F16", true), ("F32", true), ("I2_S", true),
+];
+
+/// The quant type named in a GGUF file name (`Qwen3-8B-UD-Q3_K_XL.gguf` -> `Q3_K_XL`) and whether
+/// BeeBit loads it; `None` when the name does not say.
+pub fn quant_of_filename(name: &str) -> Option<(String, bool)> {
+    let up = name.to_ascii_uppercase();
+    for &(q, ok) in QUANT_NAMES {
+        if let Some(pos) = up.find(q) {
+            let before_ok = pos == 0 || !up.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            if !before_ok {
+                continue;
+            }
+            // Keep a size suffix such as `_M`, `_S`, `_L`, `_XL`.
+            let rest = &up[pos + q.len()..];
+            let suffix: String = match rest.strip_prefix('_') {
+                Some(r) if r.starts_with(['S', 'M', 'L', 'X']) => {
+                    let s: String = r.chars().take_while(|c| matches!(c, 'S' | 'M' | 'L' | 'X')).collect();
+                    let end = r.as_bytes().get(s.len()).copied();
+                    if end.is_none_or(|b| !b.is_ascii_alphanumeric()) { format!("_{s}") } else { String::new() }
+                }
+                _ => String::new(),
+            };
+            return Some((format!("{q}{suffix}"), ok));
+        }
+    }
+    None
+}
+
+/// What the start of a GGUF file says about the model, read without downloading the weights.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GgufHead {
+    pub arch: String,
+    pub size_label: Option<String>,
+    pub basename: Option<String>,
+}
+
+/// Reads `general.architecture`, `general.size_label` and `general.basename` from the first bytes
+/// of a GGUF file. Stops at the first key that does not fit in `bytes`.
+pub fn parse_gguf_head(bytes: &[u8]) -> Option<GgufHead> {
+    struct Rd<'a> {
+        b: &'a [u8],
+        p: usize,
+    }
+    impl Rd<'_> {
+        fn take(&mut self, n: usize) -> Option<&[u8]> {
+            let end = self.p.checked_add(n)?;
+            let s = self.b.get(self.p..end)?;
+            self.p = end;
+            Some(s)
+        }
+        fn u32(&mut self) -> Option<u32> {
+            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+        }
+        fn u64(&mut self) -> Option<u64> {
+            Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+        }
+        fn string(&mut self) -> Option<String> {
+            let n = usize::try_from(self.u64()?).ok()?;
+            Some(String::from_utf8_lossy(self.take(n)?).into_owned())
+        }
+    }
+    fn scalar_size(t: u32) -> Option<usize> {
+        match t {
+            0 | 1 | 7 => Some(1),
+            2 | 3 => Some(2),
+            4..=6 => Some(4),
+            10..=12 => Some(8),
+            _ => None,
+        }
+    }
+    let mut r = Rd { b: bytes, p: 0 };
+    if r.take(4)? != b"GGUF" {
+        return None;
+    }
+    let version = r.u32()?;
+    if !(2..=3).contains(&version) {
+        return None;
+    }
+    let _n_tensors = r.u64()?;
+    let n_kv = r.u64()?;
+    let mut head = GgufHead::default();
+    for _ in 0..n_kv {
+        let Some(key) = r.string() else { break };
+        let Some(ty) = r.u32() else { break };
+        let value = match ty {
+            8 => r.string(),
+            9 => {
+                let (Some(at), Some(n)) = (r.u32(), r.u64()) else { break };
+                let skipped = if at == 8 {
+                    (0..n).try_for_each(|_| r.string().map(|_| ()))
+                } else {
+                    scalar_size(at).and_then(|sz| r.take(usize::try_from(n).ok()?.checked_mul(sz)?).map(|_| ()))
+                };
+                if skipped.is_none() {
+                    break;
+                }
+                None
+            }
+            t => {
+                if r.take(scalar_size(t)?).is_none() {
+                    break;
+                }
+                None
+            }
+        };
+        match key.as_str() {
+            "general.architecture" => head.arch = value.unwrap_or_default(),
+            "general.size_label" => head.size_label = value,
+            "general.basename" => head.basename = value,
+            _ => {}
+        }
+    }
+    (!head.arch.is_empty()).then_some(head)
+}
+
+/// Downloads only the first 64 KiB of a GGUF file and reads its header.
+pub fn fetch_gguf_head(url: &str) -> io::Result<GgufHead> {
+    const HEAD: usize = 64 * 1024;
+    #[cfg(windows)]
+    let bytes = winhttp_get_bytes_range(url, HEAD, Some(HEAD))?;
+    #[cfg(not(windows))]
+    let bytes = {
+        use std::process::Command;
+        let out = Command::new("curl")
+            .args(["-fsSL", "--max-time", "25", "-r", &format!("0-{}", HEAD - 1), "--"])
+            .arg(url)
+            .output()
+            .map_err(|e| io::Error::new(e.kind(), format!("Failed to invoke curl: {e}")))?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!("curl failed ({:?}) for {url}", out.status.code())));
+        }
+        out.stdout
+    };
+    parse_gguf_head(&bytes).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not a GGUF file"))
+}
+
+/// Parameter count in billions from a GGUF size label (`0.6B`, `630M`, `30B-A3B`, `8x7B`).
+pub fn size_label_billions(label: &str) -> Option<f64> {
+    let l = label.trim().to_ascii_uppercase();
+    let (mult, rest) = match l.split_once('X') {
+        Some((m, r)) => (m.parse::<f64>().ok()?, r.to_string()),
+        None => (1.0, l.clone()),
+    };
+    let first = rest.split('-').next()?;
+    let (num, unit) = first.split_at(first.find(|c: char| c.is_ascii_alphabetic())?);
+    let v: f64 = num.parse().ok()?;
+    let scale = match unit {
+        "B" => 1.0,
+        "M" => 1e-3,
+        "K" => 1e-6,
+        "T" => 1e3,
+        _ => return None,
+    };
+    Some(mult * v * scale)
+}
+
+/// Searches HuggingFace for GGUF repos, most downloaded first: `(repo id, downloads)`.
+pub fn search_hf_gguf_repos(query: &str) -> io::Result<Vec<(String, u64)>> {
+    let q: String = query
+        .trim()
+        .chars()
+        .filter_map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '-' | '_' => Some(c.to_string()),
+            ' ' | '+' => Some("%20".to_string()),
+            _ => None,
+        })
+        .collect();
+    if q.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Empty search"));
+    }
+    let url = format!("https://huggingface.co/api/models?search={q}&filter=gguf&sort=downloads&direction=-1&limit=100");
+    let body = https_get_text(&url, 2 * 1024 * 1024)?;
+    Ok(parse_hf_search_json(&body))
+}
+
+/// `(id, downloads)` of each top-level object in a HuggingFace `/api/models` JSON array.
+pub fn parse_hf_search_json(body: &str) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let (mut depth, mut start, mut in_str, mut esc) = (0usize, 0usize, false, false);
+    for (i, c) in body.char_indices() {
+        if in_str {
+            match c {
+                _ if esc => esc = false,
+                '\\' => esc = true,
+                '"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    start = i;
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let obj = &body[start..=i];
+                    if let Some(id) = hf_json_str(obj, "id").or_else(|| hf_json_str(obj, "modelId")) {
+                        out.push((id, hf_json_u64(obj, "downloads").unwrap_or(0)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Queries HuggingFace Hub API (`https://huggingface.co/api/models/{owner}/{repo}/tree/main`)
 /// and returns all valid `.gguf` files sorted by size ascending.
 pub fn list_hf_repo_ggufs(repo_input: &str) -> io::Result<(String, Vec<HfGgufFile>)> {
@@ -931,6 +1206,12 @@ fn to_wide(s: &str) -> Vec<u16> {
 
 #[cfg(windows)]
 fn winhttp_get_bytes(url: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
+    winhttp_get_bytes_range(url, max_bytes, None)
+}
+
+/// GET into memory; `range` asks for `bytes=0-(range-1)` (a file's head) and also accepts 206.
+#[cfg(windows)]
+fn winhttp_get_bytes_range(url: &str, max_bytes: usize, range: Option<usize>) -> io::Result<Vec<u8>> {
     use std::ffi::{c_void, CString};
     use std::ptr;
 
@@ -1035,7 +1316,12 @@ fn winhttp_get_bytes(url: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
         };
         let policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
         let _ = winhttp_set_opt(req, WINHTTP_OPTION_REDIRECT_POLICY, &policy as *const Dword as *const c_void, 4);
-        if winhttp_send(req, ptr::null(), 0, ptr::null(), 0, 0, 0) == 0
+        let range_hdr = range.map(|n| to_wide(&format!("Range: bytes=0-{}\r\n", n.saturating_sub(1))));
+        let (hdr_ptr, hdr_len) = match &range_hdr {
+            Some(h) => (h.as_ptr(), u32::MAX),
+            None => (ptr::null(), 0),
+        };
+        if winhttp_send(req, hdr_ptr, hdr_len, ptr::null(), 0, 0, 0) == 0
             || winhttp_recv(req, ptr::null_mut()) == 0
         {
             let err = GetLastError();
@@ -1052,7 +1338,7 @@ fn winhttp_get_bytes(url: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
             &mut status_sz,
             ptr::null_mut(),
         );
-        if status_code != 200 {
+        if status_code != 200 && !(range.is_some() && status_code == 206) {
             cleanup(req, conn, session, hmod);
             return Err(io::Error::other(format!("HTTP {status_code} from {url}")));
         }

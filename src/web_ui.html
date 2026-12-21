@@ -504,6 +504,10 @@
   .model-row-info { min-width: 0; flex: 1; }
   .model-row-name { font-family: var(--font-mono); font-size: 12px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .model-row-sub { font-family: var(--font-mono); font-size: 11px; color: var(--dim); margin-top: 2px; }
+  .fam-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .model-row-sub .warn { color: var(--amber); }
+  .model-row-sub .bad { color: #d9534f; }
+  .support-note { font-size: 11.5px; color: var(--dim); line-height: 1.5; margin-top: 8px; }
   .pull-box {
     display: none;
     padding: 10px 12px;
@@ -634,9 +638,15 @@
       </div>
 
       <div>
-        <div class="modal-sec-label">HuggingFace repo ID or direct .gguf URL</div>
+        <div class="modal-sec-label">More models on HuggingFace: families BeeBit runs</div>
+        <div class="fam-chips" id="fam-chips"></div>
+        <div class="support-note" id="support-note"></div>
+      </div>
+
+      <div>
+        <div class="modal-sec-label">Search HuggingFace, repo ID or direct .gguf URL</div>
         <div class="modal-row">
-          <input class="modal-input" id="in-hf-spec" type="text" placeholder="Qwen/Qwen3-0.6B-GGUF or https://.../model.gguf" />
+          <input class="modal-input" id="in-hf-spec" type="text" placeholder="Qwen3-8B, Qwen/Qwen3-0.6B-GGUF or https://.../model.gguf" />
           <button class="modal-btn primary" id="btn-hf-go">Fetch</button>
         </div>
         <div class="modal-msg" id="hf-msg" style="margin-top:6px"></div>
@@ -1324,6 +1334,11 @@ async function handleHfOrUrl() {
     await startPull(raw);
     return;
   }
+  // Plain words -> search HuggingFace for GGUF repos.
+  if (!raw.includes('/')) {
+    await searchHf({ search: raw }, `"${raw}"`);
+    return;
+  }
   // HuggingFace repo ID (`owner/repo` or `https://huggingface.co/owner/repo`) -> list GGUF files
   elHfGo.disabled = true;
   setHfMsg('Fetching GGUF files from HuggingFace...');
@@ -1339,7 +1354,9 @@ async function handleHfOrUrl() {
       return;
     }
     const files = data.files || [];
-    setHfMsg(`${data.repo} · ${files.length} GGUF file(s) found`);
+    const fam = data.family_supported === true ? `${data.family}${data.size_label ? ' ' + data.size_label : ''} · supported`
+      : data.family_supported === false ? `${data.arch} models: not supported yet` : 'family unknown';
+    setHfMsg(`${data.repo} · ${fam} · ${files.length} GGUF file(s)`, data.family_supported === false);
     elHfResults.style.display = 'flex';
     for (const f of files) {
       const row = document.createElement('div');
@@ -1351,7 +1368,13 @@ async function handleHfOrUrl() {
       nm.textContent = f.filename;
       const sub = document.createElement('div');
       sub.className = 'model-row-sub';
-      sub.textContent = fmtMem(f.size_mb);
+      sub.textContent = (f.quant ? f.quant + ' · ' : '') + fmtMem(f.size_mb);
+      if (f.note) {
+        const n = document.createElement('span');
+        n.className = f.supported === false ? 'bad' : 'warn';
+        n.textContent = ' · ' + f.note;
+        sub.appendChild(n);
+      }
       info.appendChild(nm);
       info.appendChild(sub);
       const btn = document.createElement('button');
@@ -1359,6 +1382,10 @@ async function handleHfOrUrl() {
       const local = state.localFiles && state.localFiles.get((f.filename || '').toLowerCase());
       btn.textContent = local ? 'Load' : 'Pull';
       btn.onclick = () => (local ? selectModelByName(local) : startPull(f.url));
+      if (f.supported === false && !local) {
+        btn.disabled = true;
+        btn.title = f.note || 'not supported';
+      }
       row.appendChild(info);
       row.appendChild(btn);
       elHfResults.appendChild(row);
@@ -1370,8 +1397,78 @@ async function handleHfOrUrl() {
   }
 }
 
+// Repos for a family chip or a free-text search; "Open" lists the repo's files.
+async function searchHf(body, what) {
+  elHfResults.style.display = 'none';
+  elHfResults.innerHTML = '';
+  elHfGo.disabled = true;
+  setHfMsg(`Searching HuggingFace for ${what}...`);
+  try {
+    const r = await fetch('/api/beebit/hf', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      setHfMsg((data.error && data.error.message) || `Search failed (${r.status})`, true);
+      return;
+    }
+    const repos = data.repos || [];
+    setHfMsg(repos.length ? `${what}: ${repos.length} repo(s), most downloaded first` : `${what}: nothing found`, !repos.length);
+    if (!repos.length) return;
+    elHfResults.style.display = 'flex';
+    for (const repo of repos) {
+      const row = document.createElement('div');
+      row.className = 'model-row-item';
+      const info = document.createElement('div');
+      info.className = 'model-row-info';
+      const nm = document.createElement('div');
+      nm.className = 'model-row-name';
+      nm.textContent = repo.id;
+      const sub = document.createElement('div');
+      sub.className = 'model-row-sub';
+      sub.textContent = `${(repo.downloads || 0).toLocaleString()} downloads`;
+      info.appendChild(nm);
+      info.appendChild(sub);
+      const btn = document.createElement('button');
+      btn.className = 'modal-btn sm';
+      btn.textContent = 'Open';
+      btn.onclick = () => { elHfInput.value = repo.id; handleHfOrUrl(); };
+      row.appendChild(info);
+      row.appendChild(btn);
+      elHfResults.appendChild(row);
+    }
+  } catch (e) {
+    setHfMsg('HuggingFace search failed: ' + e.message, true);
+  } finally {
+    elHfGo.disabled = false;
+  }
+}
+
+async function loadSupportUI() {
+  const box = document.getElementById('fam-chips');
+  if (box.childElementCount) return;
+  try {
+    const r = await fetch('/api/beebit/support');
+    if (!r.ok) return;
+    const sup = await r.json();
+    for (const f of sup.families || []) {
+      const b = document.createElement('button');
+      b.className = 'ctrl-pill';
+      b.textContent = f.label;
+      b.title = 'Find ' + f.label + ' GGUF files on HuggingFace';
+      b.onclick = () => searchHf({ search: f.search, family: f.arch }, f.label);
+      box.appendChild(b);
+    }
+    document.getElementById('support-note').textContent =
+      `Formats: ${sup.formats}. Not supported yet: ${sup.unsupported}; ${sup.formats_unsupported}.`;
+  } catch (_) {}
+}
+
 function openModelsModal() {
   elModal.classList.add('open');
+  loadSupportUI();
   loadCatalogUI();
   pollPullStatus();
 }

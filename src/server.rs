@@ -13,8 +13,10 @@ use crate::gguf::GgufFile;
 use crate::gpu::{list_gpu_devices, GpuLayersMode};
 use crate::memory::process_rss_bytes;
 use crate::pull::{
-    default_models_dir, discover_local_models, list_hf_repo_ggufs, lookup_catalog,
-    pull_model_with_progress, sanitize_pull_filename, PullProgress, MODEL_CATALOG,
+    default_models_dir, discover_local_models, fetch_gguf_head, list_hf_repo_ggufs, lookup_catalog,
+    pull_model_with_progress, quant_of_filename, sanitize_pull_filename, search_hf_gguf_repos,
+    name_matches_pattern, size_label_billions, PullProgress, MODEL_CATALOG, SUPPORTED_FAMILIES,
+    UNSUPPORTED_FAMILIES,
 };
 use crate::engine::{DecodeScratch, EngineMode, KvCache, ModelConfig, Engine};
 use crate::radix_kv::RadixKvCache;
@@ -827,6 +829,27 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
         ("GET", "/api/beebit/catalog") => {
             handle_beebit_catalog(&mut stream, shared, cors_ref)
         }
+        ("GET", "/api/beebit/support") => {
+            let fams: Vec<String> = SUPPORTED_FAMILIES
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{{\"arch\":\"{}\",\"label\":\"{}\",\"search\":\"{}\"}}",
+                        json_escape(f.arch),
+                        json_escape(f.label),
+                        json_escape(f.search)
+                    )
+                })
+                .collect();
+            let json = format!(
+                "{{\"families\":[{}],\"unsupported\":\"{}\",\"formats\":\"{}\",\"formats_unsupported\":\"{}\"}}",
+                fams.join(","),
+                json_escape(UNSUPPORTED_FAMILIES),
+                "Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K - Q6_K, IQ2_XXS - IQ4_XS, IQ4_NL, F16, BF16, F32, I2_S",
+                "IQ1_S, IQ1_M, TQ1_0, TQ2_0, MXFP4, Q4_0_4_4/4_8/8_8, split files (-00001-of-...)"
+            );
+            write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
+        }
         ("POST", "/api/beebit/hf") => {
             handle_beebit_hf_search(&mut stream, body_str, cors_ref)
         }
@@ -1330,27 +1353,87 @@ fn handle_beebit_hf_search(
     if !validate_json_object(body) {
         return write_json_error(stream, "400 Bad Request", "Invalid JSON", cors_origin);
     }
+    // `{"search": "Qwen3"}`: GGUF repos on HuggingFace, most downloaded first.
+    if let Some(q) = json_get_string(body, "search") {
+        // `"family": "<arch>"` keeps only repos named like that family's models.
+        let fam = json_get_string(body, "family").and_then(|a| SUPPORTED_FAMILIES.iter().find(|f| f.arch == a));
+        return match search_hf_gguf_repos(fam.map_or(q.as_str(), |f| f.search)) {
+            Ok(repos) => {
+                let items: Vec<String> = repos
+                    .iter()
+                    .filter(|(id, _)| {
+                        let name = id.rsplit('/').next().unwrap_or(id);
+                        fam.is_none_or(|f| f.keep.iter().any(|p| name_matches_pattern(name, p)))
+                    })
+                    .take(30)
+                    .map(|(id, dl)| format!("{{\"id\":\"{}\",\"downloads\":{dl}}}", json_escape(id)))
+                    .collect();
+                let json = format!("{{\"search\":\"{}\",\"repos\":[{}]}}", json_escape(&q), items.join(","));
+                write_response(stream, "200 OK", "application/json", &json, cors_origin)
+            }
+            Err(e) => write_json_error(stream, "502 Bad Gateway", &e.to_string(), cors_origin),
+        };
+    }
     let Some(repo_raw) = json_get_string(body, "repo") else {
         return write_json_error(stream, "400 Bad Request", "Missing 'repo' (e.g. Qwen/Qwen3-0.6B-GGUF)", cors_origin);
     };
     match list_hf_repo_ggufs(&repo_raw) {
         Ok((repo_id, files)) => {
+            let is_split = |n: &str| n.contains("-of-0");
+            let is_vision = |n: &str| n.to_ascii_lowercase().starts_with("mmproj");
+            // One header is enough for the repo: every model file in it has the same family.
+            let head = files
+                .iter()
+                .filter(|f| !is_vision(&f.filename) && (!is_split(&f.filename) || f.filename.contains("00001-of-")))
+                .min_by_key(|f| f.size_bytes)
+                .and_then(|f| fetch_gguf_head(&f.url).ok());
+            let family = head
+                .as_ref()
+                .and_then(|h| SUPPORTED_FAMILIES.iter().find(|fam| fam.arch == h.arch));
+            let billions = head.as_ref().and_then(|h| h.size_label.as_deref()).and_then(size_label_billions);
             let items: Vec<String> = files
                 .iter()
                 .map(|f| {
+                    let quant = quant_of_filename(&f.filename);
+                    let (ok, note) = if is_vision(&f.filename) {
+                        (false, "vision add-on, not a chat model".to_string())
+                    } else if is_split(&f.filename) {
+                        (false, "split into parts: not supported yet".to_string())
+                    } else if head.is_some() && family.is_none() {
+                        (false, format!("{} models are not supported yet", head.as_ref().map_or("", |h| h.arch.as_str())))
+                    } else if let Some((q, false)) = &quant {
+                        (false, format!("{q} is not supported yet"))
+                    } else {
+                        let low = quant.as_ref().is_some_and(|(q, _)| {
+                            q.starts_with("Q2_K") || q.starts_with("IQ2") || q.starts_with("IQ3_XXS") || q.starts_with("IQ1")
+                        });
+                        let small = billions.is_some_and(|b| b < 2.0);
+                        let note = if low && small { "very low bits for a small model: answers may be broken" } else { "" };
+                        (true, note.to_string())
+                    };
                     format!(
-                        "{{\"filename\":\"{}\",\"path\":\"{}\",\"size_bytes\":{},\"size_mb\":{:.1},\"url\":\"{}\"}}",
+                        "{{\"filename\":\"{}\",\"path\":\"{}\",\"size_bytes\":{},\"size_mb\":{:.1},\"url\":\"{}\",\"quant\":\"{}\",\"supported\":{},\"note\":\"{}\"}}",
                         json_escape(&f.filename),
                         json_escape(&f.path),
                         f.size_bytes,
                         f.size_bytes as f64 / (1024.0 * 1024.0),
-                        json_escape(&f.url)
+                        json_escape(&f.url),
+                        json_escape(quant.as_ref().map_or("", |(q, _)| q.as_str())),
+                        ok,
+                        json_escape(&note)
                     )
                 })
                 .collect();
+            let (arch, size_label) = head
+                .as_ref()
+                .map_or((String::new(), String::new()), |h| (h.arch.clone(), h.size_label.clone().unwrap_or_default()));
             let json = format!(
-                "{{\"repo\":\"{}\",\"files\":[{}]}}",
+                "{{\"repo\":\"{}\",\"arch\":\"{}\",\"family\":\"{}\",\"family_supported\":{},\"size_label\":\"{}\",\"files\":[{}]}}",
                 json_escape(&repo_id),
+                json_escape(&arch),
+                json_escape(family.map_or("", |f| f.label)),
+                if head.is_none() { "null".to_string() } else { family.is_some().to_string() },
+                json_escape(&size_label),
                 items.join(",")
             );
             write_response(stream, "200 OK", "application/json", &json, cors_origin)

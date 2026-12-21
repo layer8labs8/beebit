@@ -4151,3 +4151,67 @@ fn test_gemma3_spm_tokens_match_llama_cpp() {
     let plain = "Hello  world!\n\n émojis 🦀, Çörək x²";
     assert_eq!(tok.decode(&tok.encode(plain)), plain);
 }
+
+#[test]
+fn test_hf_model_support_marks() {
+    use beebit::pull::{parse_gguf_head, parse_hf_search_json, quant_of_filename, size_label_billions};
+    let q = |n: &str| quant_of_filename(n);
+    assert_eq!(q("Qwen3-8B-UD-Q3_K_XL.gguf"), Some(("Q3_K_XL".into(), true)));
+    assert_eq!(q("Qwen3-0.6B-UD-IQ2_XXS.gguf"), Some(("IQ2_XXS".into(), true)));
+    assert_eq!(q("Llama-3.2-1B-Instruct-IQ2_XS.gguf"), Some(("IQ2_XS".into(), true)));
+    assert_eq!(q("qwen2.5-1.5b-instruct-q4_k_m.gguf"), Some(("Q4_K_M".into(), true)));
+    assert_eq!(q("model-IQ1_S.gguf"), Some(("IQ1_S".into(), false)));
+    assert_eq!(q("gpt-oss-20b-MXFP4.gguf"), Some(("MXFP4".into(), false)));
+    assert_eq!(q("x-Q4_0_4_4.gguf"), Some(("Q4_0_4_4".into(), false)));
+    assert_eq!(q("gemma-3-1b-it-BF16.gguf"), Some(("BF16".into(), true)));
+    assert_eq!(q("Qwen3-0.6B-UD-Q8_K_XL.gguf"), Some(("Q8_K_XL".into(), true)));
+    assert_eq!(q("mmproj-model.gguf"), None);
+
+    assert_eq!(size_label_billions("0.6B"), Some(0.6));
+    assert_eq!(size_label_billions("630M"), Some(0.63));
+    assert_eq!(size_label_billions("30B-A3B"), Some(30.0));
+    assert_eq!(size_label_billions("8x7B"), Some(56.0));
+    assert_eq!(size_label_billions("big"), None);
+
+    // GGUF v3 head: architecture, an array that must be skipped, size label; then cut short.
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(10u64.to_le_bytes());
+    b.extend(5u64.to_le_bytes());
+    let s = |b: &mut Vec<u8>, t: &str| {
+        b.extend((t.len() as u64).to_le_bytes());
+        b.extend(t.as_bytes());
+    };
+    s(&mut b, "general.architecture");
+    b.extend(8u32.to_le_bytes());
+    s(&mut b, "gemma3");
+    s(&mut b, "x.arr");
+    b.extend(9u32.to_le_bytes());
+    b.extend(8u32.to_le_bytes());
+    b.extend(2u64.to_le_bytes());
+    s(&mut b, "a");
+    s(&mut b, "bc");
+    s(&mut b, "general.size_label");
+    b.extend(8u32.to_le_bytes());
+    s(&mut b, "1B");
+    s(&mut b, "x.f");
+    b.extend(6u32.to_le_bytes());
+    b.extend(1.5f32.to_le_bytes());
+    s(&mut b, "tokenizer.ggml.tokens");
+    b.extend(9u32.to_le_bytes());
+    b.extend(8u32.to_le_bytes());
+    b.extend(1_000_000u64.to_le_bytes());
+    let h = parse_gguf_head(&b).unwrap();
+    assert_eq!((h.arch.as_str(), h.size_label.as_deref()), ("gemma3", Some("1B")));
+    assert!(parse_gguf_head(b"GGML....").is_none());
+
+    use beebit::pull::name_matches_pattern as nm;
+    assert!(nm("Qwen3-8B-GGUF", "qwen3-#b") && nm("Qwen3-0.6B-GGUF", "qwen3-#.#b"));
+    assert!(!nm("Qwen3.5-9B-GGUF", "qwen3-#b") && !nm("Qwen3-VL-8B-GGUF", "qwen3-#b"));
+    assert!(nm("gemma-3-4b-it-GGUF", "gemma-3-#") && !nm("gemma-3n-E4B-it-GGUF", "gemma-3-#"));
+    let js = r#"[{"_id":"a","id":"unsloth/Qwen3-8B-GGUF","downloads":1200,"tags":["gguf","x{y}"]},{"id":"bartowski/Llama-3.2-1B-Instruct-GGUF","downloads":30}]"#;
+    assert_eq!(
+        parse_hf_search_json(js),
+        vec![("unsloth/Qwen3-8B-GGUF".to_string(), 1200), ("bartowski/Llama-3.2-1B-Instruct-GGUF".to_string(), 30)]
+    );
+}

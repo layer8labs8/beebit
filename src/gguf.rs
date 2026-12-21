@@ -556,6 +556,37 @@ pub fn try_dequantize_row_slice(raw: &[u8], dtype: GgmlType, out: &mut [f32]) ->
                 }
             }
         }
+        GgmlType::Q3K => {
+            // block: hmask[32], qs[64], scales[12], d (f16) = 110 bytes per 256 values.
+            for (bi, blk) in raw.chunks_exact(110).enumerate() {
+                let (hm, qs) = (&blk[0..32], &blk[32..96]);
+                let sc = unpack_q3k_scales(&blk[96..108]);
+                let d = f16_to_f32(u16::from_le_bytes([blk[108], blk[109]]));
+                let dst = &mut out[bi * 256..bi * 256 + 256];
+                for e in 0..256 {
+                    let (n, j, l) = (e / 128, (e % 128) / 32, e % 32);
+                    let q = ((qs[n * 32 + l] >> (2 * j)) & 3) as i32;
+                    let hi = (hm[l] >> (n * 4 + j)) & 1;
+                    let q = if hi != 0 { q } else { q - 4 };
+                    dst[e] = d * sc[e / 16] as f32 * q as f32;
+                }
+            }
+        }
+        GgmlType::Q2K => {
+            // block: scales[16] (low 4 bits scale, high 4 bits min), qs[64], d, dmin (f16) = 84 bytes.
+            for (bi, blk) in raw.chunks_exact(84).enumerate() {
+                let (sc, qs) = (&blk[0..16], &blk[16..80]);
+                let d = f16_to_f32(u16::from_le_bytes([blk[80], blk[81]]));
+                let dmin = f16_to_f32(u16::from_le_bytes([blk[82], blk[83]]));
+                let dst = &mut out[bi * 256..bi * 256 + 256];
+                for e in 0..256 {
+                    let (n, j, l) = (e / 128, (e % 128) / 32, e % 32);
+                    let q = ((qs[n * 32 + l] >> (2 * j)) & 3) as f32;
+                    let s = sc[e / 16];
+                    dst[e] = d * (s & 0x0F) as f32 * q - dmin * (s >> 4) as f32;
+                }
+            }
+        }
         GgmlType::Q6K => {
             for (bi, blk) in raw.chunks_exact(210).enumerate() {
                 let ql = &blk[0..128];
@@ -604,6 +635,18 @@ pub fn dequantize_row_slice(raw: &[u8], dtype: GgmlType, out: &mut [f32]) {
         eprintln!("[BeeBit] Warning: {err}");
         out.fill(0.0);
     }
+}
+
+/// The 16 six-bit `Q3_K` sub-block scales of one block, minus 32 (as llama.cpp's
+/// `dequantize_row_q3_K`).
+pub fn unpack_q3k_scales(packed: &[u8]) -> [i8; 16] {
+    let mut out = [0i8; 16];
+    for (i, o) in out.iter_mut().enumerate() {
+        let lo = if i < 8 { packed[i] & 0x0F } else { packed[i - 8] >> 4 };
+        let hi = (packed[8 + i % 4] >> (2 * (i / 4))) & 3;
+        *o = ((lo | (hi << 4)) as i32 - 32) as i8;
+    }
+    out
 }
 
 #[inline]

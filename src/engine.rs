@@ -289,6 +289,8 @@ pub mod profile {
     pub static ATTN_NS: AtomicU64 = AtomicU64::new(0);
     pub static FFN_NS: AtomicU64 = AtomicU64::new(0);
     pub static HIDDEN_NS: AtomicU64 = AtomicU64::new(0);
+    /// Core attention time inside batched (prefill) layers.
+    pub static PP_ATTN_NS: AtomicU64 = AtomicU64::new(0);
     pub fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var("BEEBIT_PROFILE").is_ok_and(|v| v == "1"))
@@ -302,9 +304,17 @@ pub mod profile {
         on().then(std::time::Instant::now)
     }
     pub fn reset() {
-        for c in [&ATTN_NS, &FFN_NS, &HIDDEN_NS] {
+        for c in [&ATTN_NS, &FFN_NS, &HIDDEN_NS, &PP_ATTN_NS] {
             c.store(0, Relaxed);
         }
+    }
+    /// Prefill: share of the time spent in core attention.
+    pub fn report_prefill(total_s: f64) -> Option<String> {
+        if !on() {
+            return None;
+        }
+        let a = PP_ATTN_NS.load(Relaxed) as f64 / 1e9;
+        Some(format!("[BeeBit Profile] prefill: attention {a:.2} s of {total_s:.2} s ({:.0}%)", 100.0 * a / total_s))
     }
     /// Milliseconds per token of each part for `tokens` decoded tokens that took `total_s`.
     pub fn report(tokens: usize, total_s: f64) -> Option<String> {
@@ -3097,6 +3107,7 @@ impl Engine {
             });
 
             // 3. Causal Multi-Head Attention
+            let t_pp_attn = profile::now();
             let kv_ref: &KvCache = unsafe { *kv_sync.get() };
             let layer_kv_base = l * cfg.max_seq_len * cfg.kv_dim;
             if decode_exact_attention {
@@ -3230,6 +3241,7 @@ impl Engine {
                 });
             }
 
+            profile::add(&profile::PP_ATTN_NS, t_pp_attn);
             // 4. Optional BitNet `attn_sub_norm` + Quantize `attn_batch` -> Batched `W_o`
             let prep_wo_tok = |bi: usize| {
                 let dst = unsafe {

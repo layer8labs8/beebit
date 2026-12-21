@@ -1316,6 +1316,7 @@ fn cmd_bench(args: &[String]) {
     };
 
     for _rep in 0..opts.reps {
+        beebit::engine::profile::reset();
         let t_pp = Instant::now();
         let _ = engine.prefill_tokens_greedy(
             &pp_tokens,
@@ -1328,6 +1329,9 @@ fn cmd_bench(args: &[String]) {
         );
         let dt_pp = t_pp.elapsed().as_secs_f64();
         pp_rates.push(opts.n_prompt_bench as f64 / dt_pp);
+        if let Some(r) = beebit::engine::profile::report_prefill(dt_pp) {
+            eprintln!("{r}");
+        }
 
         beebit::engine::profile::reset();
         let t_tg = Instant::now();

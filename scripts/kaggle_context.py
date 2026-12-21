@@ -43,6 +43,9 @@ DENSE = {
     "Qwen3-1.7B-Q4_K_M.gguf": f"{HF}/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
     "qwen2.5-1.5b-instruct-q4_k_m.gguf": f"{HF}/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
     "Llama-3.2-1B-Instruct-Q4_K_M.gguf": f"{HF}/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+    "Llama-3.2-3B-Instruct-Q4_K_M.gguf": f"{HF}/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+    "DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf": f"{HF}/bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf",
+    "qwen2.5-0.5b-instruct-q4_k_m.gguf": f"{HF}/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
 }
 BITNET = ("ggml-model-i2_s.gguf", f"{HF}/microsoft/bitnet-b1.58-2B-4T-gguf/resolve/main/ggml-model-i2_s.gguf")
 MOE = ("Qwen3-30B-A3B-Q4_K_M.gguf", f"{HF}/Qwen/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf")
@@ -218,10 +221,11 @@ def llama_cpp():
     return bins
 
 
-def needle(group, src, env, models, ctx, depths="0.1,0.5,0.9", llama=None, llama_max=None, peak=None, timeout=4 * 3600):
+def needle(group, src, env, models, ctx, depths="0.1,0.5,0.9", llama=None, llama_max=None, peak=None, timeout=4 * 3600, gen=48):
     e = dict(env, BEEBIT_MODELS_DIR=str(MODELS), BEEBIT_NEEDLE_MODELS=",".join(models), BEEBIT_NEEDLE_CTX=ctx,
              BEEBIT_NEEDLE_DEPTHS=depths, BEEBIT_REGRESS_THREADS=str(THREADS), BEEBIT_NEEDLE_VERBOSE="1",
-             LD_LIBRARY_PATH=os.environ.get("LD_LIBRARY_PATH", ""), BEEBIT_NEEDLE_TEXT=str(NEEDLE_TEXT))
+             LD_LIBRARY_PATH=os.environ.get("LD_LIBRARY_PATH", ""), BEEBIT_NEEDLE_TEXT=str(NEEDLE_TEXT),
+             BEEBIT_NEEDLE_N=str(gen))
     if llama:
         e["BEEBIT_LLAMA_COMPLETION"] = str(llama)
     if llama_max:
@@ -289,6 +293,16 @@ def main():
             download(DENSE[name], MODELS / name)
             needle(f"{name} 8K/16K", src, env, [name], "8192,16384", llama=llama)
             needle(f"{name} 32K", src, env, [name], "32768", depths="0.5", llama=llama)
+            if DO_PPL:
+                ppl(bee, lbins, MODELS / name, wiki, 4)
+    # Families/sizes not covered above: needle at 4K/8K/16K plus PPL at 4096, each vs llama.cpp.
+    more = {"llama3b": "Llama-3.2-3B-Instruct-Q4_K_M.gguf", "deepseek": "DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf",
+            "qwen05": "qwen2.5-0.5b-instruct-q4_k_m.gguf"}
+    for job, name in more.items():
+        if JOB in ("all", "more", job):
+            download(DENSE[name], MODELS / name)
+            gen = 400 if job == "deepseek" else 48  # R1 thinks before it answers
+            needle(f"{name} 4K/8K/16K", src, env, [name], "4096,8192,16384", llama=llama, gen=gen)
             if DO_PPL:
                 ppl(bee, lbins, MODELS / name, wiki, 4)
     if JOB in ("all", "bitnet"):

@@ -90,6 +90,8 @@ fn needle_in_a_haystack() {
     let extra = std::env::var("BEEBIT_NEEDLE_ARGS").unwrap_or_default();
     let llama_max: usize = std::env::var("BEEBIT_LLAMA_MAX_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
     let threads = std::env::var("BEEBIT_REGRESS_THREADS").unwrap_or_else(|_| "4".into());
+    // Tokens to generate; reasoning models (DeepSeek-R1) think first and need more.
+    let gen = std::env::var("BEEBIT_NEEDLE_N").unwrap_or_else(|_| "48".into());
     let llama = std::env::var("BEEBIT_LLAMA_COMPLETION").ok().map(PathBuf::from);
     let tmp = std::env::temp_dir().join(format!("beebit_needle_{}.txt", std::process::id()));
 
@@ -111,7 +113,7 @@ fn needle_in_a_haystack() {
                 std::fs::write(&tmp, &prompt).unwrap();
                 let f = tmp.to_string_lossy().into_owned();
                 let c = ctx.to_string();
-                let mut args = vec!["run", "-m", &ms, "-f", &f, "-n", "48", "--temp", "0", "-c", &c, "-t", &threads, "--gpu-layers", "0"];
+                let mut args = vec!["run", "-m", &ms, "-f", &f, "-n", &gen, "--temp", "0", "-c", &c, "-t", &threads, "--gpu-layers", "0"];
                 args.extend(extra.split_whitespace());
                 let t0 = std::time::Instant::now();
                 let (ok, out) = run(Path::new(BIN), &args);
@@ -123,7 +125,7 @@ fn needle_in_a_haystack() {
                 ran += 1;
                 let bee = out.contains(SECRET);
                 let lla = llama.as_ref().filter(|_| ctx <= llama_max).map(|l| {
-                    let (_, o) = run(l, &["-m", &ms, "-f", &f, "-n", "48", "--temp", "0", "-c", &c, "-t", &threads, "-ngl", "0", "-no-cnv", "--no-display-prompt", "--no-escape"]);
+                    let (_, o) = run(l, &["-m", &ms, "-f", &f, "-n", &gen, "--temp", "0", "-c", &c, "-t", &threads, "-ngl", "0", "-no-cnv", "--no-display-prompt", "--no-escape"]);
                     o.contains(SECRET)
                 });
                 if lla == Some(true) && !bee {

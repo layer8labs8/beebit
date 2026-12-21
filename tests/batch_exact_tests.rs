@@ -10,7 +10,6 @@ use beebit::engine::{Engine, EngineMode};
 use beebit::gguf::GgufFile;
 use beebit::threadpool::SubCorePool;
 use beebit::tokenizer::BpeTokenizer;
-use std::path::Path;
 
 fn nll(logits: &[f32], target: u32) -> f64 {
     let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;

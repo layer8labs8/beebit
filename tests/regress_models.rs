@@ -13,6 +13,7 @@
 //! Baseline build instead of the snapshot: `BEEBIT_BASELINE_EXE=<old beebit.exe>`.
 //! Optional: `BEEBIT_REGRESS_SNAPSHOT=<file>`, `BEEBIT_REGRESS_CHUNKS` (default 3),
 //! `BEEBIT_REGRESS_THREADS` (default 4). Models neither build can load are listed and skipped.
+//! `BEEBIT_REGRESS_ONLY=qwen2.5-0.5b,BitNet` checks only models whose file name contains a part.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -92,7 +93,16 @@ fn real_models_match_snapshot_or_baseline() {
         .map(PathBuf::from)
         .unwrap_or_else(|_| root.join(".beebit_regress").join("snapshot.txt"));
     let update = std::env::var("BEEBIT_REGRESS_UPDATE").is_ok_and(|v| v == "1");
-    let mut snap = if update { BTreeMap::new() } else { read_snapshot(&snap_path) };
+    // Optional comma-separated file-name parts: check only the models a change touches.
+    let only: Vec<String> = std::env::var("BEEBIT_REGRESS_ONLY")
+        .map(|v| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+        .unwrap_or_default();
+    let only_matches = |name: &str| only.is_empty() || only.iter().any(|o| name.contains(o.as_str()));
+    let mut snap = read_snapshot(&snap_path);
+    if update {
+        // Re-record only the models checked now; keep the other entries.
+        snap.retain(|k, _| !only_matches(k));
+    }
     let had_snapshot = !snap.is_empty();
     // A snapshot only means something for the same settings.
     let key_prefix = format!("chunks={} threads={} | ", setup.chunks, setup.threads);
@@ -101,6 +111,7 @@ fn real_models_match_snapshot_or_baseline() {
         .expect("BEEBIT_REGRESS_MODELS is not a folder")
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")))
+        .filter(|p| only_matches(&p.file_name().unwrap().to_string_lossy()))
         .collect();
     models.sort();
     assert!(!models.is_empty(), "no .gguf files in {dir}");
@@ -149,8 +160,8 @@ fn real_models_match_snapshot_or_baseline() {
         eprintln!("{recorded} models recorded in {}", snap_path.display());
     }
     eprintln!("{checked} models compared, {} different", failures.len());
-    if baseline.is_none() && !had_snapshot {
-        eprintln!("first run: snapshot recorded, nothing to compare yet");
+    if baseline.is_none() && (!had_snapshot || update) {
+        eprintln!("snapshot recorded, nothing to compare yet");
     } else {
         assert!(checked > 0, "no model could be compared");
     }

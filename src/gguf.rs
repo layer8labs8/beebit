@@ -23,6 +23,8 @@ pub enum GgmlType {
     Q5K = 13,
     Q6K = 14,
     Q8K = 15,
+    IQ4NL = 20,
+    IQ4XS = 23,
     BF16 = 30,
     I2S = 36,
 }
@@ -43,6 +45,8 @@ impl GgmlType {
             13 => Ok(Self::Q5K),
             14 => Ok(Self::Q6K),
             15 => Ok(Self::Q8K),
+            20 => Ok(Self::IQ4NL),
+            23 => Ok(Self::IQ4XS),
             30 => Ok(Self::BF16),
             36 => Ok(Self::I2S),
             other => Err(io::Error::new(
@@ -69,6 +73,8 @@ impl GgmlType {
             Self::Q5K => (256, 176),
             Self::Q6K => (256, 210),
             Self::Q8K => (256, 292),
+            Self::IQ4NL => (32, 18),
+            Self::IQ4XS => (256, 136),
             Self::I2S => (128, 32),
         }
     }
@@ -556,6 +562,34 @@ pub fn try_dequantize_row_slice(raw: &[u8], dtype: GgmlType, out: &mut [f32]) ->
                 }
             }
         }
+        GgmlType::IQ4NL => {
+            // block: d (f16), qs[16] = 18 bytes per 32 values (non-linear 4-bit grid).
+            for (bi, blk) in raw.chunks_exact(18).enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dst = &mut out[bi * 32..bi * 32 + 32];
+                for j in 0..16 {
+                    dst[j] = d * KVALUES_IQ4NL[(blk[2 + j] & 0x0F) as usize] as f32;
+                    dst[j + 16] = d * KVALUES_IQ4NL[(blk[2 + j] >> 4) as usize] as f32;
+                }
+            }
+        }
+        GgmlType::IQ4XS => {
+            // block: d (f16), scales_h (u16), scales_l[4], qs[128] = 136 bytes per 256 values.
+            for (bi, blk) in raw.chunks_exact(136).enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let sc = unpack_iq4xs_scales(&blk[2..8]);
+                let qs = &blk[8..136];
+                let dst = &mut out[bi * 256..bi * 256 + 256];
+                for ib in 0..8 {
+                    let dl = d * sc[ib] as f32;
+                    for j in 0..16 {
+                        let b = qs[ib * 16 + j];
+                        dst[ib * 32 + j] = dl * KVALUES_IQ4NL[(b & 0x0F) as usize] as f32;
+                        dst[ib * 32 + j + 16] = dl * KVALUES_IQ4NL[(b >> 4) as usize] as f32;
+                    }
+                }
+            }
+        }
         GgmlType::Q3K => {
             // block: hmask[32], qs[64], scales[12], d (f16) = 110 bytes per 256 values.
             for (bi, blk) in raw.chunks_exact(110).enumerate() {
@@ -635,6 +669,22 @@ pub fn dequantize_row_slice(raw: &[u8], dtype: GgmlType, out: &mut [f32]) {
         eprintln!("[BeeBit] Warning: {err}");
         out.fill(0.0);
     }
+}
+
+/// The 16 values of the non-linear 4-bit grid shared by `IQ4_NL` and `IQ4_XS` (llama.cpp's
+/// `kvalues_iq4nl`).
+pub const KVALUES_IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+/// The 8 six-bit `IQ4_XS` sub-block scales of one block (`scales_h`, `scales_l[4]`), minus 32.
+pub fn unpack_iq4xs_scales(packed: &[u8]) -> [i8; 8] {
+    let sh = u16::from_le_bytes([packed[0], packed[1]]);
+    let mut out = [0i8; 8];
+    for (ib, o) in out.iter_mut().enumerate() {
+        let lo = (packed[2 + ib / 2] >> (4 * (ib % 2))) & 0x0F;
+        let hi = ((sh >> (2 * ib)) & 3) as u8;
+        *o = ((lo | (hi << 4)) as i32 - 32) as i8;
+    }
+    out
 }
 
 /// The 16 six-bit `Q3_K` sub-block scales of one block, minus 32 (as llama.cpp's

@@ -173,6 +173,22 @@ impl ModelConfig {
             1.0 / (head_dim as f32).sqrt()
         };
         let train_ctx = get_meta("context_length").and_then(|v| v.as_usize()).unwrap_or(0);
+        // Partial RoPE (Phi-4-mini rotates 96 of 128 dims) and LongRoPE's cos/sin scale.
+        let rope_n_rot = get_meta("rope.dimension_count")
+            .and_then(|v| v.as_usize())
+            .filter(|&r| r > 0 && r <= head_dim && r % 2 == 0)
+            .unwrap_or(head_dim);
+        let rope_mscale = get_meta("rope.scaling.attn_factor").and_then(|v| v.as_f32()).unwrap_or(1.0);
+        let rope_orig_ctx = get_meta("rope.scaling.original_context_length").and_then(|v| v.as_usize()).unwrap_or(0);
+        // Phi-3 style: one window for every layer, only when it is shorter than the trained context.
+        let phi3_window = if arch == "phi3" {
+            get_meta("attention.sliding_window")
+                .and_then(|v| v.as_usize())
+                .filter(|&w| w > 0 && w < train_ctx)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let kv_dim = num_kv_heads * head_dim;
 
         let emb_info = gguf.tensors.get("token_embd.weight").ok_or_else(|| {
@@ -211,10 +227,19 @@ impl ModelConfig {
             gelu: is_gemma3,
             embed_scale: if is_gemma3 { (hidden_size as f32).sqrt() } else { 1.0 },
             attn_scale,
-            swa_window,
-            swa_period: if is_gemma3 && swa_window > 0 { 6 } else { 0 },
-            rope_theta_swa: 10_000.0,
+            swa_window: if phi3_window > 0 { phi3_window } else { swa_window },
+            swa_period: if is_gemma3 && swa_window > 0 {
+                6
+            } else if phi3_window > 0 {
+                usize::MAX
+            } else {
+                0
+            },
+            rope_theta_swa: if is_gemma3 { 10_000.0 } else { rope_theta },
             rope_linear_scale,
+            rope_n_rot,
+            rope_mscale,
+            rope_orig_ctx,
         })
     }
 }
@@ -248,12 +273,19 @@ pub struct ModelConfig {
     pub attn_scale: f32,
     /// Sliding-window attention: window in tokens, 0 = none.
     pub swa_window: usize,
-    /// Every `swa_period`-th layer attends globally, the others use the window (0 = none).
+    /// Every `swa_period`-th layer attends globally, the others use the window (0 = none,
+    /// `usize::MAX` = every layer uses the window).
     pub swa_period: usize,
     /// RoPE base of the sliding-window layers.
     pub rope_theta_swa: f32,
     /// Linear RoPE scaling of the global layers (1.0 = none).
     pub rope_linear_scale: f32,
+    /// Dimensions RoPE rotates at the start of each head (`head_dim` = all).
+    pub rope_n_rot: usize,
+    /// Factor on RoPE cos/sin (LongRoPE attention factor; 1.0 = none).
+    pub rope_mscale: f32,
+    /// LongRoPE: contexts above this use the long frequency factors (0 = no LongRoPE).
+    pub rope_orig_ctx: usize,
 }
 
 impl ModelConfig {
@@ -277,7 +309,12 @@ impl ModelConfig {
     /// Model features only the CPU path implements (no GPU offload or layer streaming).
     #[inline]
     pub fn needs_cpu_layers(&self) -> bool {
-        self.gelu || self.swa_period > 0 || self.embed_scale != 1.0
+        self.gelu
+            || self.swa_period > 0
+            || self.embed_scale != 1.0
+            || self.rope_n_rot != self.head_dim
+            || self.rope_mscale != 1.0
+            || self.arch == "phi3"
     }
 
     /// KV-cache memory per token of context, in bytes.
@@ -353,6 +390,8 @@ pub mod profile {
     pub static HIDDEN_NS: AtomicU64 = AtomicU64::new(0);
     /// Core attention time inside batched (prefill) layers.
     pub static PP_ATTN_NS: AtomicU64 = AtomicU64::new(0);
+    /// Perplexity: LM head plus log-softmax of the scored tokens.
+    pub static PP_HEAD_NS: AtomicU64 = AtomicU64::new(0);
     pub fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var("BEEBIT_PROFILE").is_ok_and(|v| v == "1"))
@@ -366,7 +405,7 @@ pub mod profile {
         on().then(std::time::Instant::now)
     }
     pub fn reset() {
-        for c in [&ATTN_NS, &FFN_NS, &HIDDEN_NS, &PP_ATTN_NS] {
+        for c in [&ATTN_NS, &FFN_NS, &HIDDEN_NS, &PP_ATTN_NS, &PP_HEAD_NS] {
             c.store(0, Relaxed);
         }
     }
@@ -376,7 +415,12 @@ pub mod profile {
             return None;
         }
         let a = PP_ATTN_NS.load(Relaxed) as f64 / 1e9;
-        Some(format!("[BeeBit Profile] prefill: attention {a:.2} s of {total_s:.2} s ({:.0}%)", 100.0 * a / total_s))
+        let h = PP_HEAD_NS.load(Relaxed) as f64 / 1e9;
+        Some(format!(
+            "[BeeBit Profile] prefill: attention {a:.2} s ({:.0}%), head+nll {h:.2} s ({:.0}%) of {total_s:.2} s",
+            100.0 * a / total_s,
+            100.0 * h / total_s
+        ))
     }
     /// Milliseconds per token of each part for `tokens` decoded tokens that took `total_s`.
     pub fn report(tokens: usize, total_s: f64) -> Option<String> {
@@ -529,6 +573,19 @@ impl RopeTables {
         is_norm_rope: bool,
         freq_factors: Option<&[f32]>,
     ) -> Self {
+        Self::with_rot(head_dim, max_seq_len, theta, is_norm_rope, freq_factors, 1.0)
+    }
+
+    /// Tables that rotate the first `n_rot` dims of a head and scale cos/sin by `mscale`.
+    pub fn with_rot(
+        n_rot: usize,
+        max_seq_len: usize,
+        theta: f32,
+        is_norm_rope: bool,
+        freq_factors: Option<&[f32]>,
+        mscale: f32,
+    ) -> Self {
+        let head_dim = n_rot;
         let half_dim = head_dim / 2;
         let mut cos = vec![0.0f32; max_seq_len * half_dim];
         let mut sin = vec![0.0f32; max_seq_len * half_dim];
@@ -544,6 +601,11 @@ impl RopeTables {
                 let angle = p * inv_freq[i];
                 cos[row + i] = angle.cos();
                 sin[row + i] = angle.sin();
+            }
+        }
+        if mscale != 1.0 {
+            for v in cos.iter_mut().chain(sin.iter_mut()) {
+                *v *= mscale;
             }
         }
         Self {
@@ -563,6 +625,7 @@ impl RopeTables {
     #[inline]
     pub fn apply_inplace(&self, head: &mut [f32], pos: usize) {
         let (cos, sin) = self.slice(pos);
+        let head = &mut head[..2 * self.half_dim];
         if self.is_norm_rope {
             rope_norm_inplace(head, cos, sin);
         } else {
@@ -687,6 +750,15 @@ impl KvCache {
     #[inline]
     pub fn layer_pos_offset(&self, layer: usize, pos: usize) -> usize {
         (layer * self.max_seq_len + pos) * self.kv_dim
+    }
+}
+
+struct SyncSliceF64(UnsafeCell<Vec<f64>>);
+unsafe impl Sync for SyncSliceF64 {}
+impl SyncSliceF64 {
+    #[inline]
+    fn get(&self) -> *mut Vec<f64> {
+        self.0.get()
     }
 }
 
@@ -1098,21 +1170,30 @@ impl Engine {
                 ),
             ));
         }
+        // LongRoPE (Phi-3/4): short factors up to the original context, long ones beyond (llama.cpp).
+        let longrope_name = if cfg.rope_orig_ctx > 0 && max_seq_len > cfg.rope_orig_ctx {
+            "rope_factors_long.weight"
+        } else {
+            "rope_factors_short.weight"
+        };
         let rope_freqs = if gguf.tensors.contains_key("rope_freqs.weight") {
             Some(gguf.read_tensor_f32(&mut file, "rope_freqs.weight")?)
+        } else if gguf.tensors.contains_key(longrope_name) {
+            Some(gguf.read_tensor_f32(&mut file, longrope_name)?)
         } else {
             None
         };
         let is_norm_rope = cfg.arch == "llama";
         let linear_factors = (cfg.rope_linear_scale != 1.0).then(|| vec![cfg.rope_linear_scale; head_dim / 2]);
-        let rope = RopeTables::new(
-            head_dim,
+        let rope = RopeTables::with_rot(
+            cfg.rope_n_rot,
             max_seq_len,
             rope_theta,
             is_norm_rope,
             rope_freqs.as_deref().or(linear_factors.as_deref()),
+            cfg.rope_mscale,
         );
-        let rope_swa = (cfg.swa_period > 0)
+        let rope_swa = (cfg.swa_period > 0 && cfg.rope_theta_swa != rope_theta)
             .then(|| RopeTables::new(head_dim, max_seq_len, cfg.rope_theta_swa, is_norm_rope, None));
 
         let prefer_q4 = matches!(mode, EngineMode::TurboQ4);
@@ -1170,9 +1251,22 @@ impl Engine {
             for l in 0..num_layers {
                 let norms = read_layer_norms(gguf, &mut file, l, &cfg)?;
 
-                let mut wq = load_tiled(gguf, &mut file, &format!("blk.{l}.attn_q.weight"), prefer_q4)?;
-                let mut wk = load_tiled(gguf, &mut file, &format!("blk.{l}.attn_k.weight"), prefer_q4)?;
-                let mut wv = load_tiled(gguf, &mut file, &format!("blk.{l}.attn_v.weight"), prefer_q4)?;
+                let qkv_name = format!("blk.{l}.attn_qkv.weight");
+                let (mut wq, mut wk, mut wv) = if gguf.tensors.contains_key(&qkv_name) {
+                    // Fused Q|K|V rows (Phi-3/4).
+                    let (q, kv) = (cfg.q_dim, cfg.kv_dim);
+                    (
+                        load_tiled_rows(gguf, &mut file, &qkv_name, 0, q, prefer_q4)?,
+                        load_tiled_rows(gguf, &mut file, &qkv_name, q, q + kv, prefer_q4)?,
+                        load_tiled_rows(gguf, &mut file, &qkv_name, q + kv, q + 2 * kv, prefer_q4)?,
+                    )
+                } else {
+                    (
+                        load_tiled(gguf, &mut file, &format!("blk.{l}.attn_q.weight"), prefer_q4)?,
+                        load_tiled(gguf, &mut file, &format!("blk.{l}.attn_k.weight"), prefer_q4)?,
+                        load_tiled(gguf, &mut file, &format!("blk.{l}.attn_v.weight"), prefer_q4)?,
+                    )
+                };
                 let wo = load_tiled(gguf, &mut file, &format!("blk.{l}.attn_output.weight"), prefer_q4)?;
                 let gate_name = format!("blk.{l}.ffn_gate.weight");
                 let up_name = format!("blk.{l}.ffn_up.weight");
@@ -1193,8 +1287,12 @@ impl Engine {
                     }
                     _ => None,
                 };
+                // Fused gate|up rows in ffn_up (Phi-3/4): no ffn_gate tensor.
+                let fused_up = moe.is_none() && !gguf.tensors.contains_key(&gate_name);
                 let mut w_gate = if moe.is_some() {
                     TiledMatrix::empty()
+                } else if fused_up {
+                    load_tiled_rows(gguf, &mut file, &up_name, 0, cfg.intermediate_size, prefer_q4)?
                 } else {
                     load_tiled(gguf, &mut file, &gate_name, prefer_q4)?
                 };
@@ -1273,8 +1371,13 @@ impl Engine {
                         Some((up_rows, dn_cols)),
                     )
                 } else {
+                    let ff = cfg.intermediate_size;
                     (
-                        load_tiled(gguf, &mut file, &up_name, prefer_q4)?,
+                        if fused_up {
+                            load_tiled_rows(gguf, &mut file, &up_name, ff, 2 * ff, prefer_q4)?
+                        } else {
+                            load_tiled(gguf, &mut file, &up_name, prefer_q4)?
+                        },
                         load_tiled(gguf, &mut file, &down_name, prefer_q4)?,
                         None,
                     )
@@ -1666,6 +1769,63 @@ impl Engine {
         *logits = out.0.into_inner();
     }
 
+    /// `-log p(target)` for several final hidden states (`hiddens`: `targets.len()` rows of
+    /// `hidden_size`), appended to `nlls` in order. The logits are the same per-row dot products as
+    /// [`Self::compute_logits_from_hidden`] and the log-softmax is the same f64 sum, so every value
+    /// has the same bits; but each LM-head row is read once per group of tokens instead of once per
+    /// token, and the log-softmax runs one token per thread.
+    fn nlls_from_hiddens(
+        &self,
+        hiddens: &[f32],
+        targets: &[u32],
+        pool: &SubCorePool,
+        logits: &mut Vec<f32>,
+        nlls: &mut Vec<f64>,
+    ) {
+        const GROUP: usize = 32;
+        let d = self.cfg.hidden_size;
+        let vocab = self.cfg.vocab_size;
+        let head_q8 = self.lm_head_q8.as_ref().unwrap_or(&self.token_embd_q8);
+        let bpr_d = d.div_ceil(256);
+        for (gi, tg) in targets.chunks(GROUP).enumerate() {
+            let n = tg.len();
+            let mut acts = vec![vec![Q8KBlock::default(); bpr_d]; n];
+            let mut zs = Vec::with_capacity(n);
+            let mut x_norm = vec![0.0f32; d];
+            for (t, act) in acts.iter_mut().enumerate() {
+                let h = &hiddens[(gi * GROUP + t) * d..(gi * GROUP + t + 1) * d];
+                rmsnorm(h, &self.output_norm, self.cfg.rms_eps, &mut x_norm);
+                quantize_f32_to_q8k(&x_norm, act);
+                zs.push(head_q8.head_act_q8_0(&x_norm));
+            }
+            logits.resize(n * vocab, 0.0);
+            let out = SyncSliceF32(UnsafeCell::new(std::mem::take(logits)));
+            let (acts, zs) = (&acts, &zs);
+            let chunk = 256usize;
+            pool.parallel_for(vocab.div_ceil(chunk), |_tid, c| {
+                let o = unsafe { &mut *out.get() };
+                for v in c * chunk..((c + 1) * chunk).min(vocab) {
+                    for t in 0..n {
+                        o[t * vocab + v] = head_q8.dot_row_exact(v, &acts[t], &zs[t]);
+                    }
+                }
+            });
+            *logits = out.0.into_inner();
+            let res = SyncSliceF64(UnsafeCell::new(vec![f64::NAN; n]));
+            let lg = &*logits;
+            pool.parallel_for(n, |_tid, t| {
+                let row = &lg[t * vocab..(t + 1) * vocab];
+                let tid = tg[t] as usize;
+                if tid < row.len() {
+                    let m = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+                    let lse = m + row.iter().map(|&z| (z as f64 - m).exp()).sum::<f64>().ln();
+                    unsafe { (&mut *res.get())[t] = lse - row[tid] as f64 };
+                }
+            });
+            nlls.extend(res.0.into_inner().into_iter().filter(|x| !x.is_nan()));
+        }
+    }
+
     /// Prefills `tokens` starting at `start_pos` and writes full-vocabulary logits for the final token.
     #[allow(clippy::too_many_arguments)]
     pub fn prefill_tokens_logits(
@@ -1747,14 +1907,13 @@ impl Engine {
                             true,
                         );
                         let score_start = score_from.saturating_sub(offset);
-                        for bi in score_start..b {
-                            let pos = offset + bi;
-                            let off = bi * d;
-                            let hidden = unsafe { &scratch.batch.xs.as_slice()[off..off + d] };
-                            scratch.x.copy_from_slice(hidden);
-                            self.compute_logits_from_hidden(scratch, pool, logits);
-                            push_nll(logits, chunk[pos + 1], nlls);
+                        let t_head = profile::now();
+                        if score_start < b {
+                            let hidden = unsafe { &scratch.batch.xs.as_slice()[score_start * d..b * d] };
+                            let targets = &chunk[offset + score_start + 1..offset + b + 1];
+                            self.nlls_from_hiddens(hidden, targets, pool, logits, nlls);
                         }
+                        profile::add(&profile::PP_HEAD_NS, t_head);
                     } else {
                         self.forward_hidden(inputs[offset], offset, kv, scratch, pool, mode);
                         if offset >= score_from {
@@ -4084,6 +4243,37 @@ fn load_tiled(
         &raw,
         info.ggml_type,
         info.rows(),
+        info.cols(),
+        prefer_q4,
+    ))
+}
+
+/// Rows `r0..r1` of a row-major GGUF weight (a part of a fused tensor such as `attn_qkv`).
+fn load_tiled_rows(
+    gguf: &GgufFile,
+    file: &mut File,
+    name: &str,
+    r0: usize,
+    r1: usize,
+    prefer_q4: bool,
+) -> io::Result<TiledMatrix> {
+    let info = gguf
+        .tensors
+        .get(name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("Missing {name}")))?;
+    let rows = info.rows();
+    if r0 >= r1 || r1 > rows {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{name}: rows {r0}..{r1} outside 0..{rows}"),
+        ));
+    }
+    let raw = gguf.read_tensor_bytes(file, name)?;
+    let row_bytes = raw.len() / rows;
+    Ok(TiledMatrix::from_gguf_raw(
+        &raw[r0 * row_bytes..r1 * row_bytes],
+        info.ggml_type,
+        r1 - r0,
         info.cols(),
         prefer_q4,
     ))

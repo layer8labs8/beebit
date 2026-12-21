@@ -1,7 +1,7 @@
 //! Pure-Rust GPT-2 / Qwen3 Byte-Level BPE Tokenizer loaded directly from GGUF metadata.
 
 use crate::gguf::{GgufFile, MetadataValue};
-use crate::unicode_tables::{LETTER_RANGES, NUMBER_RANGES};
+use crate::unicode_tables::{LETTER_RANGES, MARK_RANGES, NUMBER_RANGES};
 use std::collections::HashMap;
 use std::io;
 
@@ -15,6 +15,8 @@ use std::io;
 pub enum PreTokenizer {
     Qwen2,
     Llama3,
+    /// GPT-4o (Phi-4): letters and marks together, contractions after the word, `\p{N}{1,3}`.
+    Gpt4o,
 }
 
 impl PreTokenizer {
@@ -22,6 +24,7 @@ impl PreTokenizer {
         match name {
             Some("qwen2") | Some("deepseek-r1-qwen") => Self::Qwen2,
             Some("llama3") | Some("llama-v3") | Some("llama-bpe") | Some("falcon3") => Self::Llama3,
+            Some("gpt-4o") => Self::Gpt4o,
             other => {
                 let guess = if arch.is_some_and(|a| a.starts_with("qwen")) { Self::Qwen2 } else { Self::Llama3 };
                 eprintln!(
@@ -36,7 +39,7 @@ impl PreTokenizer {
     fn max_digits(self) -> usize {
         match self {
             Self::Qwen2 => 1,
-            Self::Llama3 => 3,
+            Self::Llama3 | Self::Gpt4o => 3,
         }
     }
 
@@ -54,6 +57,8 @@ pub enum ChatTemplateFamily {
     Llama3,
     Gemma,
     Phi3,
+    /// Phi-4-mini: `<|role|>content<|end|>` with no newlines.
+    Phi4,
     MistralInst,
 }
 
@@ -304,6 +309,9 @@ impl BpeTokenizer {
             if tpl.contains("<start_of_turn>") {
                 return ChatTemplateFamily::Gemma;
             }
+            if tpl.contains("'<|' + message['role'] + '|>' + message['content']") {
+                return ChatTemplateFamily::Phi4;
+            }
             if tpl.contains("<|user|>") && tpl.contains("<|end|>") {
                 return ChatTemplateFamily::Phi3;
             }
@@ -422,6 +430,19 @@ impl BpeTokenizer {
                 }
                 out.push_str("<|assistant|>\n");
             }
+            ChatTemplateFamily::Phi4 => {
+                for (role, content) in messages {
+                    let tag = if role.eq_ignore_ascii_case("system") {
+                        "system"
+                    } else if role.eq_ignore_ascii_case("assistant") {
+                        "assistant"
+                    } else {
+                        "user"
+                    };
+                    out.push_str(&format!("<|{tag}|>{content}<|end|>"));
+                }
+                out.push_str("<|assistant|>");
+            }
             ChatTemplateFamily::MistralInst => {
                 out.push_str("<s>");
                 let mut sys_prefix = String::new();
@@ -478,7 +499,12 @@ impl BpeTokenizer {
             }
 
             let segment = &rest[..next_special_off];
-            for piece in split_pretokens(segment, self.pre.max_digits()) {
+            let pieces = if self.pre == PreTokenizer::Gpt4o {
+                split_pretokens_gpt4o(segment)
+            } else {
+                split_pretokens(segment, self.pre.max_digits())
+            };
+            for piece in pieces {
                 self.encode_piece(piece, &mut out);
             }
             cursor += next_special_off;
@@ -928,6 +954,113 @@ fn split_pretokens<'a>(s: &'a str, max_digits: usize) -> Vec<&'a str> {
     }
     out
 }
+fn is_mark(c: char) -> bool {
+    let cp = c as u32;
+    cp >= 0x300 && in_ranges(MARK_RANGES, cp)
+}
+
+/// GPT-4o pre-tokenizer as llama.cpp runs it (`\p{Lu}`..`\p{Lo}` all count as letters):
+/// `[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?` (twice in the regex, same after
+/// that collapse) `|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`.
+fn split_pretokens_gpt4o<'a>(s: &'a str) -> Vec<&'a str> {
+    let cps: Vec<(usize, char)> = s.char_indices().collect();
+    let n = cps.len();
+    let byte = |i: usize| if i < n { cps[i].0 } else { s.len() };
+    let at = |i: usize| if i < n { Some(cps[i].1) } else { None };
+    let letter = |i: usize| at(i).is_some_and(is_letter);
+    let number = |i: usize| at(i).is_some_and(is_number);
+    let space = |i: usize| at(i).is_some_and(char::is_whitespace);
+    let word = |i: usize| at(i).is_some_and(|c| is_letter(c) || is_mark(c));
+    let lower = |i: usize| at(i).map(|c| c.to_lowercase().next().unwrap_or(c));
+
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut pos = 0usize;
+    let add = |end: usize, start: &mut usize, out: &mut Vec<&'a str>| {
+        if end > *start {
+            out.push(&s[byte(*start)..byte(end)]);
+        }
+        *start = end;
+    };
+    while pos < n {
+        let c = cps[pos].1;
+        // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ then an optional contraction
+        let prefix_ok = !(c == '\r' || c == '\n' || is_letter(c) || is_number(c));
+        if word(pos) || (prefix_ok && word(pos + 1)) {
+            pos += 1;
+            while word(pos) {
+                pos += 1;
+            }
+            if at(pos) == Some('\'') {
+                let (c1, c2) = (lower(pos + 1), lower(pos + 2));
+                if matches!(c1, Some('s' | 't' | 'm' | 'd')) {
+                    pos += 2;
+                } else if matches!((c1, c2), (Some('r'), Some('e')) | (Some('v'), Some('e')) | (Some('l'), Some('l'))) {
+                    pos += 3;
+                }
+            }
+            add(pos, &mut start, &mut out);
+            continue;
+        }
+        // \p{N}{1,3}
+        if is_number(c) {
+            let mut ini = pos;
+            while number(pos) {
+                pos += 1;
+                if pos - ini >= 3 {
+                    add(pos, &mut start, &mut out);
+                    ini = pos;
+                }
+            }
+            add(pos, &mut start, &mut out);
+            continue;
+        }
+        // ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
+        let is_other = |i: usize| i < n && !space(i) && !letter(i) && !number(i);
+        let p = if c == ' ' { pos + 1 } else { pos };
+        if is_other(p) {
+            pos = p;
+            while is_other(pos) {
+                pos += 1;
+            }
+            while matches!(at(pos), Some('\r') | Some('\n') | Some('/')) {
+                pos += 1;
+            }
+            add(pos, &mut start, &mut out);
+            continue;
+        }
+        let mut n_ws = 0usize;
+        let mut last_end_r_or_n = 0usize;
+        while space(pos + n_ws) {
+            if matches!(at(pos + n_ws), Some('\r') | Some('\n')) {
+                last_end_r_or_n = pos + n_ws + 1;
+            }
+            n_ws += 1;
+        }
+        // \s*[\r\n]+
+        if last_end_r_or_n > 0 {
+            pos = last_end_r_or_n;
+            add(pos, &mut start, &mut out);
+            continue;
+        }
+        // \s+(?!\S)
+        if n_ws > 1 && pos + n_ws < n {
+            pos += n_ws - 1;
+            add(pos, &mut start, &mut out);
+            continue;
+        }
+        // \s+
+        if n_ws > 0 {
+            pos += n_ws;
+            add(pos, &mut start, &mut out);
+            continue;
+        }
+        pos += 1;
+        add(pos, &mut start, &mut out);
+    }
+    out
+}
+
 fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
     let mut byte_to_char = ['\0'; 256];
     let mut char_to_byte = HashMap::with_capacity(256);
@@ -946,4 +1079,34 @@ fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
         char_to_byte.insert(ch, b as u8);
     }
     (byte_to_char, char_to_byte)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GPT-4o pieces, llama.cpp style (upper/lower case letters are one class).
+    #[test]
+    fn gpt4o_pretokens() {
+        let cases: &[(&str, &[&str])] = &[
+            ("Hello world", &["Hello", " world"]),
+            ("HelloWorld don't I'LL", &["HelloWorld", " don't", " I'LL"]),
+            ("12345678", &["123", "456", "78"]),
+            ("a/b//c", &["a", "/b", "//", "c"]),
+            ("!!\n/x", &["!!\n/", "x"]),
+            ("  hi", &[" ", " hi"]),
+            ("e\u{301}x y", &["e\u{301}x", " y"]),
+            ("x\u{b2}", &["x", "\u{b2}"]),
+            ("a\n\n b", &["a", "\n\n", " b"]),
+        ];
+        for (text, want) in cases {
+            assert_eq!(split_pretokens_gpt4o(text), *want, "text {text:?}");
+        }
+    }
+
+    /// The Llama 3 splitter keeps the contraction apart and does not join marks to the word.
+    #[test]
+    fn llama3_pretokens_unchanged() {
+        assert_eq!(split_pretokens("don't 12345", 3), vec!["don", "'t", " ", "123", "45"]);
+    }
 }

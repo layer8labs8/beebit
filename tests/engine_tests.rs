@@ -1029,6 +1029,9 @@ fn test_radix_kv_cache_disk_persistence_and_exact_restore() {
         swa_period: 0,
         rope_theta_swa: 10_000.0,
         rope_linear_scale: 1.0,
+        rope_n_rot: 64,
+        rope_mscale: 1.0,
+        rope_orig_ctx: 0,
     };
 
     let tmp_dir = std::env::temp_dir().join("beebit_radix_kv_test");
@@ -2442,6 +2445,13 @@ fn test_chat_templates_all_families() {
             ChatTemplateFamily::Phi3,
             "<|user|>\nHello<|end|>",
             "<|assistant|>\n",
+        ),
+        (
+            "phi3",
+            Some("{{ '<|' + message['role'] + '|>' + message['content'] + '<|end|>' }}{{ '<|assistant|>' }}"),
+            ChatTemplateFamily::Phi4,
+            "<|user|>Hello<|end|>",
+            "<|end|><|assistant|>",
         ),
         (
             "llama",

@@ -195,11 +195,39 @@ Speed and quality claims are always checked with `scripts/compare.ps1`.
 
 ---
 
+## v0.9.4 — Low-bit Quant Formats, Gemma 3 & Phi-4-mini [IN PROGRESS]
+
+- **Quant formats:** `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`,
+  `IQ2_S` exact (original bits, llama.cpp activation types, decode = batch); `Q5_1` by dequant.
+- **Gemma 3:** GELU gate, post-attention/FFN norms, 5:1 sliding-window layers with their own RoPE,
+  embedding scale, SentencePiece tokenizer (token ids equal to `llama-tokenize`). CPU only.
+- **Phi-4-mini:** fused QKV and gate/up, partial RoPE (96 of 128), LongRoPE factors, GPT-4o
+  pre-tokenizer, its chat format. CPU only. WikiText-2 4096 x 4 on Kaggle: 7.932 / 7.939 (llama.cpp).
+
+Family x format, WikiText-2 PPL at 4096 x 4, BeeBit / llama.cpp (Kaggle, same file and text):
+
+| Model | Q3_K_M | Q2_K | IQ4_XS | IQ4_NL | IQ3 (XXS/S mix) | IQ2 (XXS/S mix) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Qwen3-0.6B | 19.11 / 19.13 | 32.49 / 32.55 | 17.62 / 17.64 | 17.794 / 17.799 | 31.52 / 31.49 (UD-IQ3_XXS) | 226.0 / 227.4 (UD-IQ2_XXS) |
+| Qwen2.5-1.5B | 9.136 / 9.161 | 13.559 / 13.566 | 8.313 / 8.312 | - | 9.186 / 9.192 (IQ3_XS) | 11.850 / 11.864 (IQ2_M) |
+| Llama-3.2-1B | 12.258 / 12.274 | 23.229 / 23.216 | 11.504 / 11.488 | - | 12.486 / 12.492 (IQ3_M) | - |
+
+Gemma 3 1B Q4_K_M, Rust book text: 13.499 / 13.486 at 512 x 6, 14.980 / 14.991 at 1024 x 2 (laptop);
+WikiText-2 4096 x 4 on Kaggle: Gemma 3 1B 19.212 / 19.242, Gemma 3 4B (linear RoPE x8 on global
+layers) 12.485 / 12.489, run time 1165 s vs 1148 s for the 4B.
+
+Speed: the 4096 x 4 PPL run takes BeeBit 1.6-2.1x llama-perplexity's time on the 4-vCPU Xeon for
+every format, Q4_K_M included (Llama-3.2-1B: Q4_K_M 782 s vs 412 s, Q3_K_M 631 s vs 335 s), so
+the gap is long-context prefill (attention over 4K keys), not the new kernels. Next speed target.
+
+---
+
 ## v1.0 — complete product
 
 - ~~**T20.** `/api/embeddings` and `/v1/embeddings` (needed for RAG).~~ Done in v0.9.2.
 - ~~**T21.** Q8 KV cache (halves KV RAM for long contexts), PPL-checked.~~ Done in v0.9.2.
 - **T22.** More families: Gemma, Phi, Mistral (chat template + tokenizer + PPL check each).
+  Gemma 3 and Phi-4-mini in v0.9.4; Gemma 2, Phi-3 and Mistral next.
 - **T23.** macOS binaries (after T17).
 - **T24.** Launch: Hacker News post with the honest benchmark table and the reproduce command.
 
@@ -240,7 +268,8 @@ Ships only if needle-in-a-haystack and long-context PPL tests hold.
    fenced block under its file name inside that folder only, showing the path and asking before
    it writes or overwrites anything. Tool calling (read/list/write files in the folder) for models
    that handle it (Qwen3-1.7B and larger); the 0.6B model gets the save-block flow only.
-4. **Families:** Gemma 2/3, Phi-3/4, Mistral.
+4. **Families:** Gemma 3 and Phi-4-mini done (v0.9.4, CPU only); next Gemma 2, Phi-3, Mistral,
+   GPU path for the new layer features.
 5. **q8 KV for Qwen:** f16 K + q8 V (Qwen keys have outliers; q8 K costs up to +2.6% PPL).
 6. **Vulkan GPU backend** (loaded at runtime like `OpenCL.dll`, SPIR-V embedded; 0 crates).
 7. **Metal, ARM64 builds, NPU research** (DirectML ships with Windows; TPUs are cloud-only or

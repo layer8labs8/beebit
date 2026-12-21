@@ -1536,6 +1536,9 @@ fn cmd_ppl(args: &[String]) {
         nlls.len(),
         t0.elapsed().as_secs_f64()
     );
+    if let Some(r) = beebit::engine::profile::report_prefill(t0.elapsed().as_secs_f64()) {
+        eprintln!("{r}");
+    }
 }
 
 fn mean_std(xs: &[f64]) -> (f64, f64) {

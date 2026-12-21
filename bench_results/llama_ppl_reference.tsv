@@ -22,3 +22,17 @@ Qwen3-0.6B-Q3_K_M.gguf	wikitext2	4096	4	b13563	19.1330	0.68357	Kaggle beebit-low
 Qwen3-0.6B-Q2_K.gguf	wikitext2	4096	4	b13563	32.5543	1.2017	Kaggle beebit-lowq 2026-12-21
 qwen2.5-1.5b-instruct-q3_k_m.gguf	wikitext2	4096	4	b13563	9.1612	0.25729	Kaggle beebit-lowq 2026-12-21
 qwen2.5-1.5b-instruct-q2_k.gguf	wikitext2	4096	4	b13563	13.5658	0.39538	Kaggle beebit-lowq 2026-12-21
+Qwen3-0.6B-IQ4_XS.gguf	wikitext2	4096	4	b13565	17.6447	0.62413	Kaggle beebit-iq 2026-12-21
+Qwen3-0.6B-UD-IQ3_XXS.gguf	wikitext2	4096	4	b13565	31.4863	1.20701	Kaggle beebit-iq 2026-12-21
+Qwen3-0.6B-UD-IQ2_XXS.gguf	wikitext2	4096	4	b13565	227.3818	10.53848	Kaggle beebit-iq 2026-12-21
+Llama-3.2-1B-Instruct-IQ4_XS.gguf	wikitext2	4096	4	b13565	11.4883	0.33901	Kaggle beebit-iq 2026-12-21
+Llama-3.2-1B-Instruct-IQ3_M.gguf	wikitext2	4096	4	b13565	12.4915	0.36594	Kaggle beebit-iq 2026-12-21
+Qwen2.5-1.5B-Instruct-IQ4_XS.gguf	wikitext2	4096	4	b13565	8.3116	0.2292	Kaggle beebit-iq 2026-12-21
+Qwen2.5-1.5B-Instruct-IQ3_XS.gguf	wikitext2	4096	4	b13565	9.1924	0.25524	Kaggle beebit-iq 2026-12-21
+Qwen2.5-1.5B-Instruct-IQ2_M.gguf	wikitext2	4096	4	b13565	11.8636	0.33659	Kaggle beebit-iq 2026-12-21
+Llama-3.2-1B-Instruct-Q3_K_M.gguf	wikitext2	4096	4	b13565	12.2739	0.36747	Kaggle beebit-lowq2 2026-12-21
+Llama-3.2-1B-Instruct-Q2_K.gguf	wikitext2	4096	4	b13565	23.2155	0.75143	Kaggle beebit-lowq2 2026-12-21
+Qwen3-0.6B-IQ4_NL.gguf	wikitext2	4096	4	b13565	17.7986	0.63467	Kaggle beebit-lowq2 2026-12-21
+gemma-3-1b-it-Q4_K_M.gguf	wikitext2	4096	4	b13565	19.2417	0.7319	Kaggle beebit-gemma 2026-12-21
+gemma-3-4b-it-Q4_K_M.gguf	wikitext2	4096	4	b13565	12.4892	0.49907	Kaggle beebit-gemma 2026-12-21
+Phi-4-mini-instruct-Q4_K_M.gguf	wikitext2	4096	4	b13565	7.939	0.21865	Kaggle beebit-phi4 2026-12-21

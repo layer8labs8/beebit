@@ -4,6 +4,14 @@ All notable changes to BeeBit are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Low-bit GGUF formats, exact:** `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S` run on their original bits with llama.cpp's activation types, so the batched pass equals token-by-token decode bit for bit. Unsloth "UD" mixes load. `Q5_1` loads by dequantization. WikiText-2 PPL at 4096 x 4 on Kaggle matches llama.cpp within 0.3% on Qwen3-0.6B, Qwen2.5-1.5B and Llama-3.2-1B (table in [ROADMAP.md](ROADMAP.md)).
+- **Gemma 3** (`gemma3`): GELU gate, post-attention and post-FFN norms, sliding-window layers (5 of 6) with their own RoPE base, linear RoPE scaling on global layers, embedding scale. SentencePiece tokenizer with byte fallback, token ids equal to llama.cpp's. `beebit pull gemma3-1b`. Gemma 3 1B PPL 13.499 vs llama.cpp 13.486. CPU only.
+- **Phi-4-mini** (`phi3`): fused QKV and gate/up weights, partial RoPE, LongRoPE factors, GPT-4o pre-tokenizer and its chat format. CPU only.
+
+### Changed
+- Q2_K and Q3_K/IQ kernels: Q2_K mins from per-token sub-block sums (tg 39 -> 56 tok/s on Qwen3-0.6B), IQ3/IQ2 grid lookups by AVX2 gather (IQ3_S gemv 3x faster).
+
 ## [0.9.3] - 2026-12-19
 
 ### Added

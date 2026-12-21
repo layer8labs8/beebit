@@ -11,6 +11,7 @@ def ranges(pred):
     return out
 letter = ranges(lambda c: unicodedata.category(chr(c)).startswith("L"))
 number = ranges(lambda c: unicodedata.category(chr(c)).startswith("N"))
+mark = ranges(lambda c: unicodedata.category(chr(c)).startswith("M"))
 def emit(name, rs, doc):
     lines = [f"/// {doc}", f"pub static {name}: &[(u32, u32)] = &["]
     row = []
@@ -30,6 +31,8 @@ src = [
     "",
     emit("NUMBER_RANGES", number, r"Inclusive code point ranges of `\p{N}` (Nd, Nl, No)."),
     "",
+    emit("MARK_RANGES", mark, r"Inclusive code point ranges of `\p{M}` (Mn, Mc, Me)."),
+    "",
 ]
 open(sys.argv[1], "w", encoding="utf-8", newline="\n").write("\n".join(src))
-print("unicode", unicodedata.unidata_version, "letters", len(letter), "numbers", len(number))
+print("unicode", unicodedata.unidata_version, "letters", len(letter), "numbers", len(number), "marks", len(mark))

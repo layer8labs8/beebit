@@ -4381,7 +4381,7 @@ fn test_hf_model_support_marks() {
     // Every family's own search text finds its own repos, and labels are what the page asks by.
     let fams = beebit::pull::SUPPORTED_FAMILIES;
     assert!(fams.iter().enumerate().all(|(i, f)| fams[..i].iter().all(|g| g.label != f.label)));
-    for (label, repo) in [("Qwen3.6", "Qwen3.6-35B-A3B-GGUF"), ("Ornith 1.5 MoE", "Ornith-1.5-35B-A3B-GGUF")] {
+    for (label, repo) in [("Qwen3.6", "Qwen3.6-35B-A3B-GGUF"), ("Qwen3.8", "Qwen3.8-27B-GGUF"), ("Ornith 1.5 MoE", "Ornith-1.5-35B-A3B-GGUF")] {
         let f = fams.iter().find(|f| f.keep.iter().any(|p| nm(repo, p))).unwrap();
         assert!(f.label.starts_with(label) && nm(repo, &f.search.to_ascii_lowercase()), "{repo}: {}", f.label);
     }

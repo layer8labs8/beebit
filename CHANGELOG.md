@@ -8,7 +8,7 @@ Speeds are from one kind of machine: Kaggle, Intel Xeon @ 2.20 GHz, 4 vCPUs, AVX
 
 ### Added
 - **Mixture-of-experts models:** Qwen3.5-35B-A3B (6.6 tokens/s written, `Q4_K_M`), Qwen3.6-35B-A3B (6.8), Ornith-1.5-35B-A3B (8.4) and Gemma 4 26B-A4B (4.6 with `UD-Q4_K_M`, 5.5 with `UD-IQ2_M`). All can keep their experts on disk when RAM is short, with the same output.
-- **Model families:** Gemma 3 and Gemma 4 (E2B to 12B), Qwen3.5 (0.8B to 27B), Ornith 1.5 9B, Mistral 7B / Nemo / Small 3, Ministral 3, Phi-4-mini. These run on the CPU only, except Mistral 7B. New catalog names: `gemma3-1b`, `gemma3-4b`, `phi4-mini`.
+- **Model families:** Gemma 3 and Gemma 4 (E2B to 12B), Qwen3.5 (0.8B to 27B), Qwen3.8-27B, Ornith 1.5 9B, Mistral 7B / Nemo / Small 3, Ministral 3, Phi-4-mini. These run on the CPU only, except Mistral 7B. New catalog names: `gemma3-1b`, `gemma3-4b`, `phi4-mini`.
 - **Low-bit GGUF formats on their original bits:** `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `Q5_1`, in dense and mixture-of-experts models. Files that mix them (Unsloth "UD") load.
 - **Several tokens per step when a reply copies text from the chat** (editing code, quoting). BeeBit measures what a larger step costs on this computer and guesses only where it pays. The text does not change. `BEEBIT_LOOKUP=0` turns it off.
 - **Models dialog in the web UI:** lists the supported families, searches HuggingFace per family, marks files that cannot run or have very few bits. Replies show speed, waiting time and RAM; thinking can be switched on and off.

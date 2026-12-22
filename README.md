@@ -146,6 +146,7 @@ Further into a chat, after 2048 tokens, Qwen3-30B-A3B `Q4_K_M` writes at 5.8 tok
 | **Qwen3.5-9B** | `Q4_K_M` | 11 | **3.4** |
 | **Ornith-1.5-9B** | `Q4_K_M` | 12 | **3.8** |
 | **Qwen3-14B** | `Q4_K_M` | 6 | **2.1** |
+| **Qwen3.8-27B** | `UD-Q4_K_M` | 3 | **1.2** |
 
 A dense model reads all its weights for every token, a mixture-of-experts model only a small part. That is why a 30B MoE model writes faster here than an 8B dense one.
 
@@ -208,7 +209,7 @@ Run `beebit pull --list` to view built-in SHA-256 verified short names:
 | `gemma3-4b` | `gemma-3-4b-it-Q4_K_M.gguf` | 2374.5 MiB | Gemma 3 / `Q4_K` + `Q6_K` |
 | `phi4-mini` | `Phi-4-mini-instruct-Q4_K_M.gguf` | 2376.4 MiB | Phi-4-mini / `Q4_K` + `Q6_K` |
 
-- **Families:** Qwen3 (0.6B–32B), Qwen3.5 (0.8B–27B), Ornith 1.5 9B, Qwen2.5, DeepSeek-R1-Distill, Llama 3.x, Gemma 3, Gemma 4 (E2B–12B), Mistral 7B / Nemo / Small 3, Ministral 3, Phi-4-mini, BitNet b1.58.
+- **Families:** Qwen3 (0.6B–32B), Qwen3.5 (0.8B–27B), Qwen3.8-27B, Ornith 1.5 9B, Qwen2.5, DeepSeek-R1-Distill, Llama 3.x, Gemma 3, Gemma 4 (E2B–12B), Mistral 7B / Nemo / Small 3, Ministral 3, Phi-4-mini, BitNet b1.58.
 - **Mixture-of-experts:** Qwen3-30B-A3B, Qwen3.5-35B-A3B, Qwen3.6-35B-A3B, Ornith 1.5 35B-A3B, Gemma 4 26B-A4B, Qwen1.5-MoE-A2.7B.
 - **Formats, on their original bits:** `Q2_K`, `Q3_K`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q5_1`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ2_XXS` to `IQ4_XS`, `IQ4_NL`, `I2_S`, and files that mix them (Unsloth "UD"). `F16`, `BF16` and `F32` are packed to 8 bits when loaded.
 - **Not supported yet:** Gemma 2, Phi-3, DeepSeek V2/V3, gpt-oss, Mamba, RWKV, vision files, GGUF files split into parts, `IQ1`, `TQ1_0`, `TQ2_0`.

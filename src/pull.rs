@@ -611,8 +611,9 @@ pub const SUPPORTED_FAMILIES: &[SupportedFamily] = &[
     SupportedFamily { arch: "qwen3", label: "Qwen3 (0.6B - 32B)", search: "Qwen3-", keep: &["qwen3-#.#b", "qwen3-#b", "qwen3-##b"] },
     SupportedFamily { arch: "qwen35", label: "Qwen3.5 (0.8B - 27B)", search: "Qwen3.5-", keep: &["qwen3.5-#.#b", "qwen3.5-#b", "qwen3.5-27b"] },
     SupportedFamily { arch: "qwen35moe", label: "Qwen3.5 MoE (35B-A3B)", search: "Qwen3.5-35B-A3B", keep: &["qwen3.5-35b-a3b"] },
-    // Qwen3.6 and Ornith 1.5 files use the Qwen3.5 architecture names.
+    // Qwen3.6, Qwen3.8 and Ornith 1.5 files use the Qwen3.5 architecture names.
     SupportedFamily { arch: "qwen35moe", label: "Qwen3.6 MoE (35B-A3B)", search: "Qwen3.6-35B-A3B", keep: &["qwen3.6-35b-a3b"] },
+    SupportedFamily { arch: "qwen35", label: "Qwen3.8 (27B)", search: "Qwen3.8-27B", keep: &["qwen3.8-27b"] },
     SupportedFamily { arch: "qwen35", label: "Ornith 1.5 (9B)", search: "Ornith-1.5-9B", keep: &["ornith-1.5-9b"] },
     SupportedFamily { arch: "qwen35moe", label: "Ornith 1.5 MoE (35B-A3B)", search: "Ornith-1.5-35B", keep: &["ornith-1.5-35b"] },
     SupportedFamily { arch: "qwen3moe", label: "Qwen3 MoE (30B-A3B)", search: "Qwen3-30B-A3B", keep: &["qwen3-30b-a3b"] },

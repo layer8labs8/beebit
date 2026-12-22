@@ -9,6 +9,12 @@ whose licenses require these notices.
 from llama.cpp (`src/unicode.cpp`). The perplexity method in `beebit ppl` follows
 `llama-perplexity`.
 
+The lookup tables in `src/iq_tables.rs` (IQ2/IQ3 formats) are copied unchanged from
+llama.cpp (`ggml/src/ggml-common.h`).
+
+The Gated DeltaNet layer in `src/gdn.rs` (Qwen3.5) is a Rust port of llama.cpp's
+`qwen35.cpp`, `delta-net-base.cpp` and the CPU operations they use.
+
 Source: https://github.com/ggml-org/llama.cpp
 
 ```

@@ -563,6 +563,9 @@
   .phone-box { display: flex; gap: 18px; align-items: flex-start; flex-wrap: wrap; }
   .phone-qr { width: 200px; height: 200px; border-radius: 8px; background: #fff; flex-shrink: 0; }
   .phone-text { flex: 1; min-width: 200px; font-size: 13px; line-height: 1.55; color: var(--muted); display: flex; flex-direction: column; gap: 10px; }
+  .phone-help { flex-basis: 100%; font-size: 13px; line-height: 1.5; color: var(--muted); }
+  .phone-help summary { cursor: pointer; color: var(--text); }
+  .phone-help ul { margin: 8px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }
   .phone-text b { color: var(--text); font-family: var(--font-mono); font-weight: 500; user-select: all; }
 
   @media (max-width: 720px) {
@@ -736,8 +739,16 @@
         <div class="phone-text">
           <span>Scan this with the phone's camera. The phone must be on the same Wi-Fi.</span>
           <span>Or open <b id="phone-addr"></b><br>and type the code <b id="phone-code"></b></span>
-          <span>Page does not open? Windows may ask whether BeeBit may use the network: choose Allow.</span>
         </div>
+        <details class="phone-help">
+          <summary>Page does not open, or there is no Wi-Fi?</summary>
+          <ul>
+            <li>Windows may ask whether BeeBit may use the network: choose Allow.</li>
+            <li>Some routers keep devices apart. Turn on the computer's own hotspot and connect the phone to it.</li>
+            <li>No Wi-Fi or internet: turn on the phone's hotspot and connect the computer to it. BeeBit itself needs no internet.</li>
+            <li>After changing the network, press Turn off, then Turn on, and scan the new code.</li>
+          </ul>
+        </details>
       </div>
       <div class="phone-text" id="phone-off">
         <span>Models, files and the work stay on this computer; the phone only shows the page. Chats started on the phone are kept on the phone.</span>

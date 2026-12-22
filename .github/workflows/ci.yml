@@ -66,7 +66,7 @@ jobs:
           [IconCheck]::DestroyIcon($h[0]) | Out-Null
 
       - name: Run release test suite (SIMD)
-        run: cargo test --release -- --nocapture
+        run: cargo test --release --no-fail-fast -- --nocapture
 
       - name: Build C API shared library (panic=unwind)
         run: cargo build --profile release-dll -p beebit-ffi
@@ -94,7 +94,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run release test suite with BEEBIT_SCALAR=1
-        run: cargo test --release -- --nocapture
+        run: cargo test --release --no-fail-fast -- --nocapture
 
   linux-musl-and-arm64:
     name: Linux Static musl & ARM64 Cross-Check

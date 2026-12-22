@@ -103,6 +103,15 @@ impl RadixKvCache {
         }
     }
 
+    /// Lets go of the arena file; the RAM blocks stay. The lock is dropped by name: closing the file
+    /// is not enough while a program started meanwhile still holds a copy of the handle.
+    pub fn close_disk(&mut self) {
+        if let Some(f) = self.arena_file.take() {
+            let _ = f.unlock();
+        }
+        self.disk_index.clear();
+    }
+
     /// Number of blocks currently indexed in the persistent SSD arena file.
     pub fn disk_block_count(&self) -> usize {
         self.disk_index.len()
@@ -297,6 +306,12 @@ impl RadixKvCache {
     }
 }
 
+impl Drop for RadixKvCache {
+    fn drop(&mut self) {
+        self.close_disk();
+    }
+}
+
 fn open_and_index_arena(
     path: &Path,
     model_sig: u128,
@@ -416,4 +431,41 @@ fn chain_hash_block(prev: u128, block: &[u32]) -> u128 {
     h1 ^= h2 >> 29;
     h2 ^= h1 >> 31;
     ((h1 as u128) << 64) | (h2 as u128)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A program started while the arena is open holds a copy of the file handle for a moment. The
+    /// arena must be free for the next cache all the same.
+    #[test]
+    fn arena_is_free_after_drop_though_a_copy_of_the_handle_lives() {
+        let dir = std::env::temp_dir().join(format!("beebit_arena_lock_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("arena.beekv");
+        let open = || open_and_index_arena(&path, 7, 1, 4, 64);
+        let (file, arena_end, disk_index) = open().unwrap();
+        let copy = file.try_clone().unwrap();
+        let cache = RadixKvCache {
+            arena_file: Some(file),
+            arena_end,
+            disk_index,
+            model_sig: 7,
+            num_layers: 1,
+            kv_dim: 4,
+            elems_per_block: 16,
+            max_ram_blocks: 4,
+            ram_blocks: HashMap::new(),
+            lru: VecDeque::new(),
+            disabled: false,
+        };
+        assert!(open().is_err(), "the arena must be locked while a cache uses it");
+        drop(cache);
+        let again = open();
+        drop(copy);
+        assert!(again.is_ok(), "arena still locked: {:?}", again.err());
+        drop(again);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

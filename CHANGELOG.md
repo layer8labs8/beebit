@@ -36,6 +36,7 @@ Speeds are from one kind of machine: Kaggle, Intel Xeon @ 2.20 GHz, 4 vCPUs, AVX
 - Web UI: the GPU button and the context picker are locked while a reply is written, the send button keeps its size on a phone.
 - Model search no longer refuses HuggingFace repos that also hold add-on files (Gemma 4).
 - Windows: a reply could end with "connection reset", or not end at once, when BeeBit started another program (a model download) at the same moment.
+- The prefix cache on disk stays in use after the context or CPU/GPU is changed while BeeBit runs; before, it stayed off until the next start.
 - Two BeeBit programs can share one KV cache folder.
 
 ## [0.9.3] - 2026-12-19

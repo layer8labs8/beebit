@@ -2002,13 +2002,11 @@ fn local_gguf_head(path: &std::path::Path) -> Option<crate::pull::GgufHead> {
     crate::pull::parse_gguf_head(&buf)
 }
 
-/// Reasoning models (DeepSeek-R1, Qwen3) skip their `<think>` phase when the reply must be JSON
-/// or a tool call, or when the client turned thinking off; otherwise the token budget is spent
-/// thinking first. The empty think block is what the models' own templates emit for
-/// `enable_thinking = false`.
-fn skip_reasoning(formatted: &mut String, arch: &str) {
-    let qwen3 = arch.starts_with("qwen3") && formatted.ends_with("<|im_start|>assistant\n");
-    if formatted.ends_with("<｜Assistant｜>") || qwen3 {
+/// DeepSeek-R1 skips its `<think>` phase when the reply must be JSON or a tool call, or when the
+/// client turned thinking off; otherwise the token budget is spent thinking first. Prompts of models
+/// that can think in ChatML (Qwen3) already end with this empty block, the others never get it.
+fn skip_reasoning(formatted: &mut String) {
+    if formatted.ends_with("<｜Assistant｜>") {
         formatted.push_str("<think>\n\n</think>\n\n");
     }
 }
@@ -2065,7 +2063,7 @@ pub(crate) fn prepare_chat_prompt_ids(
     let render = |msgs: &[(String, String)]| {
         let mut formatted = st.tokenizer.format_chat_messages(&st.engine.cfg.arch, msgs);
         if no_reasoning {
-            skip_reasoning(&mut formatted, &st.engine.cfg.arch);
+            skip_reasoning(&mut formatted);
         } else if reasoning {
             allow_reasoning(&mut formatted, &st.engine.cfg.arch);
         }
@@ -2857,7 +2855,7 @@ fn handle_ollama_generate(
         add_output_instructions(&mut msgs, &[], json_mode.as_ref());
         let mut f = st.tokenizer.format_chat_messages(&st.engine.cfg.arch, &msgs);
         if json_mode.is_some() || thinking_off(body) {
-            skip_reasoning(&mut f, &st.engine.cfg.arch);
+            skip_reasoning(&mut f);
         } else if thinking_request(body) == Some(true) {
             allow_reasoning(&mut f, &st.engine.cfg.arch);
         }
@@ -3735,10 +3733,11 @@ mod api_json_tests {
         assert_eq!(t, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
         assert!(!thinking_off(r#"{"messages":[{"role":"user","content":"\"think\": false"}]}"#));
         let mut q = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n".to_string();
-        skip_reasoning(&mut q, "qwen2");
-        assert!(q.ends_with("assistant\n"), "Qwen2.5 has no think block");
-        skip_reasoning(&mut q, "qwen3");
-        assert!(q.ends_with("assistant\n<think>\n\n</think>\n\n"));
+        skip_reasoning(&mut q);
+        assert!(q.ends_with("assistant\n"), "Qwen2.5 and Qwen3-Coder have no think block");
+        let mut r = "<｜User｜>hi<｜Assistant｜>".to_string();
+        skip_reasoning(&mut r);
+        assert!(r.ends_with("<｜Assistant｜><think>\n\n</think>\n\n"));
         assert_eq!(json_output_mode(r#"{"format":"json"}"#), Some(None));
     }
 }

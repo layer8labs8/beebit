@@ -2508,10 +2508,24 @@ fn test_chat_templates_all_families() {
     let cases: &[(&str, Option<&str>, ChatTemplateFamily, &str, &str)] = &[
         (
             "qwen3",
-            Some("{% for m in messages %}<|im_start|>{{m.role}}\n{{m.content}}<|im_end|>{% endfor %}<think>"),
+            Some("{% for m in messages %}<|im_start|>{{m.role}}\n{{m.content}}<|im_end|>{% endfor %}{% if enable_thinking is false %}<think>\n\n</think>\n\n{% endif %}"),
             ChatTemplateFamily::Qwen3,
             "<|im_start|>user\nHello<|im_end|>",
             "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        ),
+        (
+            "qwen3moe",
+            Some("<|im_start|>user\n...<|im_end|>"),
+            ChatTemplateFamily::ChatMl,
+            "<|im_start|>user\nHello<|im_end|>",
+            "<|im_start|>assistant\n",
+        ),
+        (
+            "qwen3",
+            Some("<|im_start|>assistant\n<think>{{reasoning_content}}</think>...<|im_end|>{% if add_generation_prompt %}<|im_start|>assistant\n"),
+            ChatTemplateFamily::ChatMl,
+            "<|im_start|>user\nHello<|im_end|>",
+            "<|im_start|>assistant\n",
         ),
         (
             "qwen2",

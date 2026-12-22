@@ -336,7 +336,10 @@ impl BpeTokenizer {
                 return ChatTemplateFamily::Phi3;
             }
             if tpl.contains("<|im_start|>") {
-                if arch.starts_with("qwen3") || tpl.contains("<think>") {
+                // Only a model with a thinking switch gets the empty think block. Not by `arch`: after
+                // that block Qwen3-Coder ends the reply at once. Not by `<think>`: Qwen3 2507 files
+                // name it for old replies only.
+                if tpl.contains("enable_thinking") {
                     return ChatTemplateFamily::Qwen3;
                 }
                 return ChatTemplateFamily::ChatMl;

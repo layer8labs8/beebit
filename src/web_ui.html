@@ -341,6 +341,24 @@
   }
   .msg-meta .sep { color: #36363d; }
 
+  /* Buttons under a message */
+  .msg-acts { display: flex; gap: 12px; margin-top: 6px; }
+  .msg-acts button { background: none; border: none; color: var(--muted); font-family: var(--font-mono); font-size: 11px; cursor: pointer; padding: 3px 0; }
+  .msg-acts button:hover { color: var(--text); }
+  body.streaming .msg-acts { display: none; }
+  .msg-user.editing { border-color: var(--border-focus); }
+  .msg-user textarea { width: 100%; background: transparent; border: none; outline: none; resize: none; color: var(--text); font: inherit; line-height: 1.55; }
+  .edit-hint { color: var(--dim); font-size: 11.5px; }
+
+  /* Attached files */
+  .files { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  .file-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); }
+  .file-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-chip button { background: none; border: none; color: var(--dim); font-size: 14px; cursor: pointer; padding: 0 2px; }
+  .file-chip button:hover { color: var(--text); }
+  .composer-note { color: var(--amber); font-size: 12px; margin-bottom: 8px; }
+  .composer.drop { border-color: var(--amber); }
+
   /* Composer */
   .composer-wrap {
     padding: 8px 24px 14px;
@@ -586,6 +604,11 @@
     #model-select { order: -2; }
     #btn-think { order: -1; }
     .send-btn { width: 38px; height: 38px; }
+    #btn-attach { order: -3; }
+    .msg-acts { gap: 6px; }
+    .msg-acts button { font-size: 12px; padding: 8px 10px 8px 0; }
+    .file-chip button { padding: 6px 8px; }
+    .msg-user textarea { font-size: 16px; }
     /* Below 16px iPhones zoom the page when a field gets the focus. */
     .composer textarea, .modal-input, .setting-field input { font-size: 16px; }
     .mobile-only { display: inline-flex; }
@@ -645,10 +668,14 @@
     <div class="thread" id="thread"></div>
   </div>
   <div class="composer-wrap">
-    <div class="composer">
+    <div class="composer" id="composer">
+      <div class="files" id="files" style="display:none"></div>
+      <div class="composer-note" id="composer-note" style="display:none"></div>
       <textarea id="input" rows="1" placeholder="Ask anything..."></textarea>
       <div class="composer-bar">
+        <input type="file" id="in-file" multiple hidden>
         <div class="controls-left">
+          <button class="ctrl-pill" id="btn-attach" title="Attach text or code files to the question">+ File</button>
           <select class="ctrl-pill" id="model-select" title="Switch local GGUF model"></select>
           <button class="ctrl-pill" id="btn-models" title="Open local .gguf file or download from HuggingFace / URL">+ Models</button>
           <button class="ctrl-pill" id="btn-gpu" title="Toggle CPU vs OpenCL GPU backend">CPU</button>
@@ -803,6 +830,7 @@ const state = {
   streaming: false,
   abortCtrl: null,
   lastStats: null,
+  files: [], // attached to the question being written: { name, text }
 };
 
 const elList = document.getElementById('chat-list');
@@ -1137,7 +1165,11 @@ function loadChats() {
   }
 }
 function saveChats() {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state.chats.slice(0, 40))); } catch (_) {}
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state.chats.slice(0, 40)));
+  } catch (_) {
+    showNote('The browser has no room left to save chats. Delete old chats to keep new ones.');
+  }
 }
 function activeChat() {
   return state.chats.find(c => c.id === state.activeId) || state.chats[0];
@@ -1218,11 +1250,18 @@ function renderThread() {
     return;
   }
   for (const m of c.messages) {
+    const last = m === c.messages[c.messages.length - 1];
     if (m.role === 'user') {
+      const box = document.createElement('div');
       const u = document.createElement('div');
       u.className = 'msg-user';
-      u.textContent = m.content;
-      elThread.appendChild(u);
+      if (m.files && m.files.length) u.appendChild(fileChips(m.files));
+      u.appendChild(document.createTextNode(m.content));
+      box.appendChild(u);
+      const acts = [['Edit', () => editQuestion(c, m, box)]];
+      if (last) acts.push(['Get a reply', () => runReply(c)]);
+      box.appendChild(messageButtons(acts));
+      elThread.appendChild(box);
     } else {
       const a = document.createElement('div');
       a.className = 'msg-assistant';
@@ -1235,10 +1274,73 @@ function renderThread() {
         meta.innerHTML = formatStatsLine(m.stats);
         a.appendChild(meta);
       }
+      if (last) a.appendChild(regenerateButton(c, m));
       elThread.appendChild(a);
     }
   }
   elScroll.scrollTop = elScroll.scrollHeight;
+}
+
+function messageButtons(list) {
+  const row = document.createElement('div');
+  row.className = 'msg-acts';
+  for (const [label, run, tip] of list) {
+    const b = document.createElement('button');
+    b.textContent = label;
+    if (tip) b.title = tip;
+    b.onclick = () => { if (!state.streaming) run(); };
+    row.appendChild(b);
+  }
+  return row;
+}
+function regenerateButton(chat, reply) {
+  return messageButtons([['Regenerate', () => {
+    chat.messages.splice(chat.messages.indexOf(reply), 1);
+    runReply(chat, reply);
+  }, 'Write this reply again. At temperature 0 the same model writes the same text.']]);
+}
+
+// Turns a sent question into a text field. Sending it drops everything after it.
+function editQuestion(chat, m, box) {
+  const at = chat.messages.indexOf(m);
+  const u = document.createElement('div');
+  u.className = 'msg-user editing';
+  let files = m.files || [];
+  const showFiles = () => {
+    const row = fileChips(files, (f) => { files = files.filter(x => x !== f); showFiles(); });
+    if (u.firstChild && u.firstChild.className === 'files') u.firstChild.remove();
+    if (files.length) u.prepend(row);
+  };
+  showFiles();
+  const field = document.createElement('textarea');
+  field.value = m.content;
+  u.appendChild(field);
+  const send = () => {
+    const text = field.value.trim();
+    if (state.streaming || (!text && !files.length)) return;
+    if (at === 0) setTitle(chat, text, files);
+    m.content = text;
+    if (files.length) m.files = files; else delete m.files;
+    chat.messages.length = at + 1;
+    runReply(chat);
+  };
+  const acts = messageButtons([['Send', send], ['Cancel', renderThread]]);
+  if (at < chat.messages.length - 1) {
+    const hint = document.createElement('span');
+    hint.className = 'edit-hint';
+    hint.style.alignSelf = 'center';
+    hint.textContent = at < chat.messages.length - 2 ? 'replaces the reply and everything after it' : 'replaces the reply';
+    acts.appendChild(hint);
+  }
+  const fit = () => { field.style.height = 'auto'; field.style.height = field.scrollHeight + 'px'; };
+  field.addEventListener('input', fit);
+  field.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !onTouch) { e.preventDefault(); send(); }
+    if (e.key === 'Escape') renderThread();
+  });
+  box.replaceChildren(u, acts);
+  fit();
+  field.focus();
 }
 
 function updateStatusUI(st) {
@@ -1832,6 +1934,7 @@ elSend.addEventListener('click', sendOrStop);
 
 function setStreamingUI(on) {
   state.streaming = on;
+  document.body.classList.toggle('streaming', on);
   elDot.classList.toggle('busy', on);
   elModelSel.disabled = on;
   elModelsBtn.disabled = on;
@@ -1845,27 +1948,133 @@ function setStreamingUI(on) {
     : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>';
 }
 
+const elFiles = document.getElementById('files');
+const elNote = document.getElementById('composer-note');
+const elComposer = document.getElementById('composer');
+const elInFile = document.getElementById('in-file');
+const MAX_FILE_BYTES = 256 * 1024;
+const MAX_FILES = 10;
+
+function showNote(text) {
+  elNote.textContent = text;
+  elNote.style.display = text ? '' : 'none';
+}
+function fileChips(files, onRemove) {
+  const row = document.createElement('div');
+  row.className = 'files';
+  for (const f of files) {
+    const chip = document.createElement('div');
+    chip.className = 'file-chip';
+    const name = document.createElement('span');
+    name.textContent = f.name;
+    chip.title = `${f.name}, ${f.text.length} characters`;
+    chip.appendChild(name);
+    if (onRemove) {
+      const x = document.createElement('button');
+      x.textContent = '×';
+      x.title = 'Remove';
+      x.onclick = () => onRemove(f);
+      chip.appendChild(x);
+    }
+    row.appendChild(chip);
+  }
+  return row;
+}
+function syncFiles() {
+  elFiles.style.display = state.files.length ? '' : 'none';
+  elFiles.replaceChildren(...fileChips(state.files, (f) => {
+    state.files = state.files.filter(x => x !== f);
+    syncFiles();
+  }).children);
+  // Rough size: about 3 characters per token in code. The server refuses what does not fit.
+  const tokens = Math.round(state.files.reduce((n, f) => n + f.text.length, 0) / 3);
+  const ctx = state.status && state.status.ctx_len;
+  showNote(ctx && tokens > ctx * 0.6
+    ? `The files are about ${tokens} tokens and the model remembers ${ctx}. Pick a longer ctx or attach less.` : '');
+}
+async function addFiles(list) {
+  const bad = [];
+  for (const file of list) {
+    if (state.files.length >= MAX_FILES) { bad.push(`${file.name}: at most ${MAX_FILES} files`); continue; }
+    if (file.size > MAX_FILE_BYTES) { bad.push(`${file.name}: larger than ${MAX_FILE_BYTES / 1024} KB`); continue; }
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
+      if (text.includes('\0')) throw new Error('binary');
+      if (!text.trim()) { bad.push(`${file.name}: empty`); continue; }
+      state.files.push({ name: file.name, text });
+    } catch (_) {
+      bad.push(`${file.name}: not a UTF-8 text file (PDF, Word and pictures cannot be read)`);
+    }
+  }
+  syncFiles();
+  if (bad.length) showNote(bad.join('; '));
+  focusInput();
+}
+document.getElementById('btn-attach').addEventListener('click', () => elInFile.click());
+elInFile.addEventListener('change', async () => {
+  await addFiles([...elInFile.files]);
+  elInFile.value = '';
+});
+// Files can be dropped anywhere on the page; without this the browser would open them instead.
+const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+document.addEventListener('dragover', (e) => { if (hasFiles(e)) { e.preventDefault(); elComposer.classList.add('drop'); } });
+document.addEventListener('dragleave', (e) => { if (!e.relatedTarget) elComposer.classList.remove('drop'); });
+document.addEventListener('drop', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  elComposer.classList.remove('drop');
+  addFiles([...e.dataTransfer.files]);
+});
+
+// What the model gets for a question: its files, each in a fence longer than any inside, then the text.
+function questionText(m) {
+  const parts = (m.files || []).map(f => {
+    const longest = Math.max(2, ...(f.text.match(/`+/g) || []).map(s => s.length));
+    const fence = '`'.repeat(longest + 1);
+    return `File: ${f.name}\n${fence}\n${f.text.replace(/\s+$/, '')}\n${fence}`;
+  });
+  if (m.content) parts.push(m.content);
+  return parts.join('\n\n');
+}
+function setTitle(chat, text, files) {
+  const s = text || (files && files.length ? files[0].name : 'New chat');
+  chat.title = s.length > 36 ? s.slice(0, 36).trim() + '…' : s;
+  renderSidebar();
+}
+
 async function sendOrStop() {
   if (state.streaming) {
     if (state.abortCtrl) state.abortCtrl.abort();
     return;
   }
   const text = elInput.value.trim();
-  if (!text) return;
+  if (!text && !state.files.length) return;
 
   const chat = activeChat();
-  if (!chat.messages.length) {
-    chat.title = text.length > 36 ? text.slice(0, 36).trim() + '…' : text;
-    renderSidebar();
-  }
-  chat.messages.push({ role: 'user', content: text });
-  const assistantMsg = { role: 'assistant', content: '', stats: null };
-  chat.messages.push(assistantMsg);
-  saveChats();
-
+  if (!chat.messages.length) setTitle(chat, text, state.files);
+  const question = { role: 'user', content: text };
+  if (state.files.length) question.files = state.files;
+  chat.messages.push(question);
+  state.files = [];
+  syncFiles();
   elInput.value = '';
   elInput.style.height = 'auto';
+  await runReply(chat);
+}
+
+// Writes a reply to the last question of the chat. `old` is the reply it replaces: it comes back
+// when nothing new was written.
+async function runReply(chat, old) {
+  const assistantMsg = { role: 'assistant', content: '', stats: null };
+  chat.messages.push(assistantMsg);
+  if (!old) saveChats();
+  showNote('');
   renderThread();
+  const putBack = () => {
+    const idx = chat.messages.indexOf(assistantMsg);
+    if (idx >= 0) chat.messages.splice(idx, 1, ...(old ? [old] : []));
+    if (activeChat().id === chat.id) renderThread();
+  };
 
   const msgNodes = elThread.querySelectorAll('.msg-assistant');
   const activeNode = msgNodes[msgNodes.length - 1];
@@ -1882,7 +2091,7 @@ async function sendOrStop() {
   for (const m of chat.messages.slice(0, -1)) {
     if (m.role === 'assistant' && !m.content) continue;
     // Earlier reasoning is not sent back (the models' own templates drop it too).
-    const content = m.role === 'assistant' ? stripThink(m.content) : m.content;
+    const content = m.role === 'assistant' ? stripThink(m.content) : questionText(m);
     if (m.role === 'assistant' && !content.trim()) continue;
     payloadMsgs.push({ role: m.role, content });
   }
@@ -1917,8 +2126,11 @@ async function sendOrStop() {
       body: JSON.stringify(reqBody),
     });
     if (!resp.ok) {
-      const errTxt = await resp.text();
-      assistantMsg.content = 'Error (' + resp.status + '): ' + errTxt;
+      let errTxt = await resp.text();
+      try { errTxt = JSON.parse(errTxt).error.message || errTxt; } catch (_) {}
+      if (/exceeds context window/.test(errTxt)) errTxt += '. Pick a longer ctx, or edit the question and make it shorter.';
+      if (old) throw new Error(errTxt);
+      assistantMsg.content = 'Error: ' + errTxt;
       bodyWrap.innerHTML = renderMarkdown(assistantMsg.content);
     } else {
       const reader = resp.body.getReader();
@@ -1965,19 +2177,22 @@ async function sendOrStop() {
   } catch (err) {
     if (err.name === 'AbortError') {
       if (!assistantMsg.content) {
-        const idx = chat.messages.indexOf(assistantMsg);
-        if (idx >= 0) chat.messages.splice(idx, 1);
-        if (activeChat().id === chat.id) renderThread();
+        putBack();
       } else {
         metaWrap.textContent = (metaWrap.textContent ? metaWrap.textContent + ' · ' : '') + 'stopped';
       }
+    } else if (old && !assistantMsg.content) {
+      putBack();
+      showNote('No new reply, the old one is kept. ' + err.message);
     } else {
       assistantMsg.content += (assistantMsg.content ? '\n\n' : '') + 'Error: ' + err.message;
       bodyWrap.innerHTML = renderMarkdown(assistantMsg.content);
     }
   } finally {
+    if (metaWrap.textContent === 'working…') metaWrap.textContent = '';
     setStreamingUI(false);
     state.abortCtrl = null;
+    if (activeNode.isConnected) activeNode.appendChild(regenerateButton(chat, assistantMsg));
     saveChats();
     focusInput();
   }

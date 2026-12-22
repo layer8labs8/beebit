@@ -13,6 +13,7 @@ Speeds are from one kind of machine: Kaggle, Intel Xeon @ 2.20 GHz, 4 vCPUs, AVX
 - **Several tokens per step when a reply copies text from the chat** (editing code, quoting). BeeBit measures what a larger step costs on this computer and guesses only where it pays. The text does not change. `BEEBIT_LOOKUP=0` turns it off.
 - **Models dialog in the web UI:** lists the supported families, searches HuggingFace per family, marks files that cannot run or have very few bits. Replies show speed, waiting time and RAM; thinking can be switched on and off.
 - **Use BeeBit from a phone on the same Wi-Fi:** the `phone` button (or `--phone`) shows a QR code with the address and an access code. Phone access has its own listener on the computer's private address, is off by default, and answers nothing but the page without the code. The page has a phone layout with the chat list. Chats started on the phone are kept there.
+- **Web UI chat:** write a reply again, edit a sent question, attach text and code files (button or drag and drop, up to 256 KB each). Files are read in the browser; PDF, Word and pictures are not supported.
 - **Web UI formatting:** tables, nested and numbered lists, quotes and links in replies.
 
 ### Changed

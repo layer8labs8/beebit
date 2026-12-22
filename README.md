@@ -47,7 +47,7 @@ These are on `main` and will be in the next release; until then, [build from sou
 - **Faster long chats:** after 4096 tokens Mistral-7B writes at 3.2 tokens/s instead of 2.0, Ministral-3-3B at 5.6 instead of 3.0.
 - **Copied text comes faster:** when a reply repeats text from the chat (editing code, quoting), BeeBit checks several tokens in one step, only where it measures that this pays on your computer. The text stays the same.
 - **From your phone:** scan a QR code and chat with the computer's models in the phone's browser.
-- **Web UI:** tables, nested lists, links and quotes in replies; a models dialog that lists the supported families and searches HuggingFace.
+- **Web UI:** regenerate a reply, edit a sent question, attach text and code files; tables, nested lists, links and quotes in replies; a models dialog that lists the supported families and searches HuggingFace.
 
 Full list in [CHANGELOG.md](CHANGELOG.md).
 

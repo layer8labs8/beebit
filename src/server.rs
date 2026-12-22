@@ -29,7 +29,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const WEB_UI_HTML: &str = include_str!("web_ui.html");
@@ -92,29 +92,78 @@ pub struct ServerState {
     pub cool_ms: u64,
 }
 
-impl ServerState {
+/// What the server can tell about itself without the model: see [`Server`].
+#[derive(Debug, Clone)]
+pub struct ServerInfo {
+    security: ServerSecurity,
+    model_name: String,
+    arch: String,
+    mode_name: String,
+    thermal: &'static str,
+    cool_ms: u64,
+    backend: String,
+    layer_bytes: usize,
+    gpu_layers: usize,
+    gpu_vram_bytes: usize,
+    ctx_len: usize,
+    ctx_max: usize,
+    kv_bytes_per_token: usize,
+    threads: usize,
+    has_draft: bool,
+    active_path: Option<PathBuf>,
+    models_dir: Option<PathBuf>,
+}
+
+/// The server state behind its lock, which a reply holds until its last token, plus a copy of the
+/// facts that pages, health checks and model lists ask for, so those never wait for a reply.
+pub struct Server {
+    state: Mutex<ServerState>,
+    seen: Mutex<ServerInfo>,
+}
+
+impl Server {
+    pub fn new(state: ServerState) -> Self {
+        let seen = Mutex::new(state.info());
+        Self { state: Mutex::new(state), seen }
+    }
+
+    pub fn lock(&self) -> LockResult<MutexGuard<'_, ServerState>> {
+        self.state.lock()
+    }
+
+    /// Keeps the facts current while `st` stays locked, e.g. after a request loaded another model.
+    fn note(&self, st: &ServerState) -> ServerInfo {
+        let info = st.info();
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = info.clone();
+        info
+    }
+
+    /// The current facts, or the latest noted ones while a reply is being written.
+    fn info(&self) -> ServerInfo {
+        match self.state.try_lock() {
+            Ok(st) => self.note(&st),
+            Err(TryLockError::Poisoned(e)) => self.note(&e.into_inner()),
+            Err(TryLockError::WouldBlock) => self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        }
+    }
+}
+
+impl ServerInfo {
     /// Lists all locally available models (active model first, plus deduplicated discovered GGUFs).
     /// Returns `(display_name, file_size_bytes, full_path, is_active)`.
     pub fn list_available_models(&self) -> Vec<(String, u64, PathBuf, bool)> {
         let mut out = Vec::new();
         let mut seen = HashSet::<String>::new();
 
-        let active_path = self
-            .dynamic_models
-            .as_ref()
-            .map(|d| d.active_path.clone())
-            .unwrap_or_else(|| PathBuf::from(&self.model_name));
+        let active_path = self.active_path.clone().unwrap_or_else(|| PathBuf::from(&self.model_name));
         let active_size = std::fs::metadata(&active_path)
             .map(|m| m.len())
-            .unwrap_or(self.engine.resident_layer_bytes as u64);
+            .unwrap_or(self.layer_bytes as u64);
         let active_key = canonical_path_key(&active_path);
         seen.insert(active_key);
         out.push((self.model_name.clone(), active_size, active_path.clone(), true));
 
-        let custom_dir = self
-            .dynamic_models
-            .as_ref()
-            .and_then(|d| d.models_dir.as_deref());
+        let custom_dir = self.models_dir.as_deref();
         let mut search_dirs: Vec<Option<&Path>> = vec![custom_dir];
         let parent_dir = active_path.parent().filter(|p| !p.as_os_str().is_empty());
         if let Some(pd) = parent_dir {
@@ -135,6 +184,36 @@ impl ServerState {
             }
         }
         out
+    }
+}
+
+impl ServerState {
+    fn info(&self) -> ServerInfo {
+        let dynamic = self.dynamic_models.as_ref();
+        ServerInfo {
+            security: self.security.clone(),
+            model_name: self.model_name.clone(),
+            arch: self.engine.cfg.arch.clone(),
+            mode_name: self.mode_name.clone(),
+            thermal: self.pool.thermal_profile().as_str(),
+            cool_ms: self.cool_ms,
+            backend: format_backend_short(&self.engine),
+            layer_bytes: self.engine.resident_layer_bytes as usize,
+            gpu_layers: self.engine.gpu_layers,
+            gpu_vram_bytes: self.engine.gpu_vram_bytes as usize,
+            ctx_len: self.engine.cfg.max_seq_len,
+            ctx_max: self.engine.cfg.train_ctx,
+            kv_bytes_per_token: self.engine.cfg.kv_bytes_per_token() as usize,
+            threads: self.pool.num_threads(),
+            has_draft: self.draft_runner.is_some(),
+            active_path: dynamic.map(|d| d.active_path.clone()),
+            models_dir: dynamic.and_then(|d| d.models_dir.clone()),
+        }
+    }
+
+    /// See [`ServerInfo::list_available_models`].
+    pub fn list_available_models(&self) -> Vec<(String, u64, PathBuf, bool)> {
+        self.info().list_available_models()
     }
 
     /// Checks whether `spec` refers to the currently loaded model (by name, stem, or catalog alias).
@@ -515,7 +594,7 @@ pub fn run_server_with_listener(
     addr: &str,
     state: ServerState,
 ) -> std::io::Result<()> {
-    let shared = Arc::new(Mutex::new(state));
+    let shared = Arc::new(Server::new(state));
     {
         let st = shared.lock().unwrap_or_else(|e| e.into_inner());
         let host_part = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
@@ -573,7 +652,7 @@ pub fn run_server_with_listener(
 }
 
 /// Handles a single HTTP/1.1 connection on `stream` without panicking on malformed requests.
-pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>) -> std::io::Result<()> {
+pub fn handle_connection(mut stream: TcpStream, shared: Arc<Server>) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut req_line = String::new();
@@ -639,8 +718,8 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
 
     // Security: Enforce Host allowlist (blocks DNS rebinding on GET & POST), Origin allowlist, and API key.
     let (allowed_origins, required_api_key) = {
-        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
-        (st.security.allowed_origins.clone(), st.security.api_key.clone())
+        let security = shared.info().security;
+        (security.allowed_origins, security.api_key)
     };
     let local_ip = stream.local_addr().ok().map(|a| a.ip());
     let peer_is_loopback = stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
@@ -759,8 +838,7 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }
         ("GET", "/api/beebit/status") => {
-            let st = shared.lock().unwrap_or_else(|e| e.into_inner());
-            let json = format_status_json(&st);
+            let json = format_status_json(&shared.info());
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }
         ("POST", "/api/beebit/thermal") => {
@@ -781,7 +859,7 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
             let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
             st.pool.set_thermal_profile(profile);
             st.cool_ms = json_get_u64(body_str, "cool_ms").unwrap_or_else(|| profile.default_cool_ms());
-            let json = format_status_json(&st);
+            let json = format_status_json(&shared.note(&st));
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }
         ("POST", "/api/beebit/select") => {
@@ -803,7 +881,7 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
             if let Err(msg) = st.ensure_model_loaded(Some(&req_model)) {
                 return write_json_error(&mut stream, "500 Internal Server Error", &msg, cors_ref);
             }
-            let json = format_status_json(&st);
+            let json = format_status_json(&shared.note(&st));
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }
         ("POST", "/api/beebit/gpu") => {
@@ -820,7 +898,7 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
             if let Err(msg) = st.set_context_len(ctx) {
                 return write_json_error(&mut stream, "500 Internal Server Error", &msg, cors_ref);
             }
-            let json = format_status_json(&st);
+            let json = format_status_json(&shared.note(&st));
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }
         ("POST", "/api/beebit/browse") => {
@@ -861,9 +939,8 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }
         ("GET", "/v1/models") => {
-            let st = shared.lock().unwrap_or_else(|e| e.into_inner());
             let now = unix_now();
-            let models = st.list_available_models();
+            let models = shared.info().list_available_models();
             let items: Vec<String> = models
                 .iter()
                 .map(|(name, _, _, _)| {
@@ -878,7 +955,7 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }
         ("GET", "/api/tags") => {
-            let models = shared.lock().unwrap_or_else(|e| e.into_inner()).list_available_models();
+            let models = shared.info().list_available_models();
             let items: Vec<String> = models
                 .iter()
                 .map(|(name, size, path, _)| {
@@ -905,14 +982,14 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }
         ("GET", "/api/ps") => {
-            let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let st = shared.info();
             let json = format!(
                 "{{\"models\":[{{\"name\":\"{}\",\"model\":\"{}\",\"size\":{},\"size_vram\":{},\"details\":{{\"format\":\"gguf\",\"family\":\"{}\"}}}}]}}",
                 json_escape(&st.model_name),
                 json_escape(&st.model_name),
-                st.engine.resident_layer_bytes + st.engine.gpu_vram_bytes,
-                st.engine.gpu_vram_bytes,
-                json_escape(&st.engine.cfg.arch)
+                st.layer_bytes + st.gpu_vram_bytes,
+                st.gpu_vram_bytes,
+                json_escape(&st.arch)
             );
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }
@@ -975,7 +1052,7 @@ fn format_f32_array(v: &[f32]) -> String {
 fn handle_embeddings(
     stream: &mut TcpStream,
     body: &str,
-    shared: Arc<Mutex<ServerState>>,
+    shared: Arc<Server>,
     cors_origin: Option<&str>,
     api: EmbedApi,
 ) -> std::io::Result<()> {
@@ -1003,6 +1080,7 @@ fn handle_embeddings(
     if let Err(msg) = st.ensure_model_loaded(req_model.as_deref()) {
         return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
     }
+    shared.note(&st);
     let mut vectors = Vec::with_capacity(inputs.len());
     let mut total_tokens = 0usize;
     for text in &inputs {
@@ -1059,7 +1137,7 @@ fn handle_embeddings(
 fn handle_ollama_show(
     stream: &mut TcpStream,
     body: &str,
-    shared: Arc<Mutex<ServerState>>,
+    shared: Arc<Server>,
     cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
     if !validate_json_object(body) {
@@ -1149,8 +1227,8 @@ fn cached_gpu_summary() -> &'static Option<(String, u64)> {
     })
 }
 
-fn format_status_json(st: &ServerState) -> String {
-    let layer_ram_mb = st.engine.resident_layer_bytes as f64 / (1024.0 * 1024.0);
+fn format_status_json(st: &ServerInfo) -> String {
+    let layer_ram_mb = st.layer_bytes as f64 / (1024.0 * 1024.0);
     let rss_bytes = process_rss_bytes();
     let rss_mb = if rss_bytes > 0 {
         rss_bytes as f64 / (1024.0 * 1024.0)
@@ -1158,41 +1236,40 @@ fn format_status_json(st: &ServerState) -> String {
         layer_ram_mb
     };
     let model_file_mb = st
-        .dynamic_models
+        .active_path
         .as_ref()
-        .and_then(|d| std::fs::metadata(&d.active_path).ok())
+        .and_then(|p| std::fs::metadata(p).ok())
         .map(|m| m.len() as f64 / (1024.0 * 1024.0))
         .unwrap_or(layer_ram_mb);
-    let backend = format_backend_short(&st.engine);
     let gpu_detected = cached_gpu_summary();
     let gpu_available = gpu_detected.is_some();
     let gpu_detected_name = gpu_detected
         .as_ref()
         .map(|(n, _)| n.as_str())
         .unwrap_or("");
-    let gpu_active = st.engine.gpu_layers > 0;
-    let gpu_vram_mb = st.engine.gpu_vram_bytes as f64 / (1024.0 * 1024.0);
+    let gpu_active = st.gpu_layers > 0;
+    let gpu_vram_mb = st.gpu_vram_bytes as f64 / (1024.0 * 1024.0);
     format!(
         "{{\"status\":\"ok\",\"version\":\"{}\",\"model\":\"{}\",\"arch\":\"{}\",\"mode\":\"{}\",\"thermal\":\"{}\",\"cool_ms\":{},\"backend\":\"{}\",\"layer_ram_mb\":{:.1},\"rss_mb\":{:.1},\"model_file_mb\":{:.1},\"ctx_len\":{},\"ctx_max\":{},\"kv_mb_per_1k\":{:.1},\"ram_free_mb\":{:.0},\"threads\":{},\"has_draft\":{},\"gpu_available\":{},\"gpu_active\":{},\"gpu_layers\":{},\"gpu_vram_mb\":{:.1},\"gpu_name\":\"{}\"}}",
         env!("CARGO_PKG_VERSION"),
         json_escape(&st.model_name),
-        json_escape(&st.engine.cfg.arch),
+        json_escape(&st.arch),
         json_escape(&st.mode_name),
-        st.pool.thermal_profile().as_str(),
+        st.thermal,
         st.cool_ms,
-        json_escape(&backend),
+        json_escape(&st.backend),
         layer_ram_mb,
         rss_mb,
         model_file_mb,
-        st.engine.cfg.max_seq_len,
-        st.engine.cfg.train_ctx,
-        (st.engine.cfg.kv_bytes_per_token() * 1024) as f64 / (1024.0 * 1024.0),
+        st.ctx_len,
+        st.ctx_max,
+        (st.kv_bytes_per_token * 1024) as f64 / (1024.0 * 1024.0),
         crate::memory::available_ram_bytes() as f64 / (1024.0 * 1024.0),
-        st.pool.num_threads(),
-        st.draft_runner.is_some(),
+        st.threads,
+        st.has_draft,
         gpu_available,
         gpu_active,
-        st.engine.gpu_layers,
+        st.gpu_layers,
         gpu_vram_mb,
         json_escape(gpu_detected_name)
     )
@@ -1263,7 +1340,7 @@ fn format_pull_status_json() -> String {
 fn handle_beebit_gpu(
     stream: &mut TcpStream,
     body: &str,
-    shared: Arc<Mutex<ServerState>>,
+    shared: Arc<Server>,
     cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
     if !validate_json_object(body) {
@@ -1310,18 +1387,19 @@ fn handle_beebit_gpu(
     if let Err(msg) = st.load_model_from_path(&active_path, Some(gpu_mode)) {
         return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
     }
-    let json = format_status_json(&st);
+    let json = format_status_json(&shared.note(&st));
     write_response(stream, "200 OK", "application/json", &json, cors_origin)
 }
 
 fn handle_beebit_catalog(
     stream: &mut TcpStream,
-    shared: Arc<Mutex<ServerState>>,
+    shared: Arc<Server>,
     cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
     let installed_lower: HashSet<String> = {
-        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
-        st.list_available_models()
+        shared
+            .info()
+            .list_available_models()
             .into_iter()
             .filter_map(|(_, _, p, _)| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
             .collect()
@@ -1464,7 +1542,7 @@ fn handle_beebit_hf_search(
 fn handle_beebit_pull_start(
     stream: &mut TcpStream,
     body: &str,
-    shared: Arc<Mutex<ServerState>>,
+    shared: Arc<Server>,
     cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
     if !validate_json_object(body) {
@@ -1493,13 +1571,7 @@ fn handle_beebit_pull_start(
         );
     };
 
-    let dest_dir = {
-        let st = shared.lock().unwrap_or_else(|e| e.into_inner());
-        st.dynamic_models
-            .as_ref()
-            .and_then(|d| d.models_dir.clone())
-            .unwrap_or_else(default_models_dir)
-    };
+    let dest_dir = shared.info().models_dir.unwrap_or_else(default_models_dir);
 
     let progress = Arc::new(PullProgress::new(size_hint));
     {
@@ -1541,7 +1613,7 @@ fn handle_beebit_pull_start(
 
 fn handle_beebit_browse(
     stream: &mut TcpStream,
-    shared: Arc<Mutex<ServerState>>,
+    shared: Arc<Server>,
     cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
     let is_loopback = stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
@@ -1573,7 +1645,7 @@ fn handle_beebit_browse(
             if let Err(msg) = st.load_model_from_path(&path, None) {
                 return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
             }
-            let json = format_status_json(&st);
+            let json = format_status_json(&shared.note(&st));
             write_response(stream, "200 OK", "application/json", &json, cors_origin)
         }
         Err(e) => write_json_error(stream, "500 Internal Server Error", &e, cors_origin),
@@ -2259,7 +2331,7 @@ fn parse_sampling_from_json(body: &str, defaults: &SamplingParams) -> SamplingPa
 fn handle_openai_chat(
     stream: &mut TcpStream,
     body: &str,
-    shared: Arc<Mutex<ServerState>>,
+    shared: Arc<Server>,
     cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
     if !validate_json_object(body) {
@@ -2294,6 +2366,7 @@ fn handle_openai_chat(
     if let Err(msg) = st.ensure_model_loaded(req_model.as_deref()) {
         return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
     }
+    shared.note(&st);
     let sampling =
         resolve_endpoint_sampling(body, &st.default_sampling, ApiEndpoint::OpenAi, st.temp_explicit);
     let max_t = max_tokens.unwrap_or(st.default_max_tokens);
@@ -2402,7 +2475,7 @@ fn handle_openai_chat(
 fn handle_openai_completion(
     stream: &mut TcpStream,
     body: &str,
-    shared: Arc<Mutex<ServerState>>,
+    shared: Arc<Server>,
     cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
     if !validate_json_object(body) {
@@ -2418,6 +2491,7 @@ fn handle_openai_completion(
     if let Err(msg) = st.ensure_model_loaded(req_model.as_deref()) {
         return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
     }
+    shared.note(&st);
     let sampling =
         resolve_endpoint_sampling(body, &st.default_sampling, ApiEndpoint::OpenAi, st.temp_explicit);
     let max_t = max_tokens.unwrap_or(st.default_max_tokens);
@@ -2480,7 +2554,7 @@ fn finish_reason(res: &GenResult, max_t: usize) -> &'static str {
 fn handle_ollama_chat(
     stream: &mut TcpStream,
     body: &str,
-    shared: Arc<Mutex<ServerState>>,
+    shared: Arc<Server>,
     cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
     if !validate_json_object(body) {
@@ -2504,6 +2578,7 @@ fn handle_ollama_chat(
     if let Err(msg) = st.ensure_model_loaded(req_model.as_deref()).and_then(|_| st.apply_num_ctx(body)) {
         return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
     }
+    shared.note(&st);
     let sampling =
         resolve_endpoint_sampling(body, &st.default_sampling, ApiEndpoint::Ollama, st.temp_explicit);
     let max_t = json_get_usize(body, "num_predict").unwrap_or(st.default_max_tokens);
@@ -2589,7 +2664,7 @@ fn handle_ollama_chat(
 fn handle_ollama_generate(
     stream: &mut TcpStream,
     body: &str,
-    shared: Arc<Mutex<ServerState>>,
+    shared: Arc<Server>,
     cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
     if !validate_json_object(body) {
@@ -2605,6 +2680,7 @@ fn handle_ollama_generate(
     if let Err(msg) = st.ensure_model_loaded(req_model.as_deref()).and_then(|_| st.apply_num_ctx(body)) {
         return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
     }
+    shared.note(&st);
     let sampling =
         resolve_endpoint_sampling(body, &st.default_sampling, ApiEndpoint::Ollama, st.temp_explicit);
     let max_t = json_get_usize(body, "num_predict").unwrap_or(st.default_max_tokens);

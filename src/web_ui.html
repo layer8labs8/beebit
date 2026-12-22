@@ -236,6 +236,12 @@
   .msg-assistant p:last-child { margin-bottom: 0; }
   .msg-assistant ul, .msg-assistant ol { margin: 6px 0 10px 20px; }
   .msg-assistant li { margin-bottom: 4px; }
+  .msg-assistant li ul, .msg-assistant li ol { margin: 4px 0 4px 18px; }
+  .msg-assistant a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+  .msg-assistant blockquote { margin: 0 0 10px; padding-left: 12px; border-left: 2px solid var(--border); color: var(--muted); }
+  .md-table { overflow-x: auto; margin: 6px 0 12px; }
+  .md-table table { border-collapse: collapse; font-size: 13px; }
+  .md-table th, .md-table td { border: 1px solid var(--border); padding: 5px 10px; text-align: left; vertical-align: top; word-break: normal; overflow-wrap: normal; }
   .msg-assistant h1, .msg-assistant h2, .msg-assistant h3 {
     font-size: 15px;
     font-weight: 600;
@@ -523,6 +529,7 @@
   .pull-fill { height: 100%; width: 0%; background: var(--amber); transition: width 0.2s; }
 
   .send-btn {
+    flex-shrink: 0;
     width: 28px;
     height: 28px;
     border-radius: 7px;
@@ -748,29 +755,112 @@ function highlightCode(raw) {
   if (last < raw.length) out += escapeHtml(raw.slice(last));
   return out;
 }
-function renderProseBlocks(prose) {
-  let html = '';
-  const blocks = prose.split(/\n{2,}/);
-  for (const blk of blocks) {
-    const trimmed = blk.trim();
-    if (!trimmed) continue;
-    if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
-      html += '<hr class="md-hr">';
-    } else if (/^#{1,6}\s+/.test(trimmed)) {
-      html += '<h3>' + formatInline(trimmed.replace(/^#{1,6}\s+/, '')) + '</h3>';
-    } else if (/^\$\$[\s\S]*\$\$$/.test(trimmed) || /^\\\[[\s\S]*\\\]$/.test(trimmed)) {
-      const inner = trimmed.replace(/^\$\$|\$\$$|^\\\[|\\\]$/g, '').trim();
-      html += '<div class="math-block">' + formatMathExpr(inner) + '</div>';
-    } else if (/^\$\$\n[\s\S]+/.test(trimmed)) {
-      const inner = trimmed.replace(/^\$\$\n?/, '').trim();
-      html += '<div class="math-block">' + formatMathExpr(inner) + '</div>';
-    } else if (trimmed.split('\n').every(l => !l.trim() || /^[-*]\s+/.test(l))) {
-      const items = trimmed.split('\n').filter(l => l.trim()).map(l => '<li>' + formatInline(l.replace(/^[-*]\s+/, '')) + '</li>').join('');
-      html += '<ul>' + items + '</ul>';
-    } else {
-      html += '<p>' + formatInline(trimmed).replace(/\n/g, '<br>') + '</p>';
+const LIST_RE = /^(\s*)([-*+]|\d{1,3}[.)])\s+(.*)$/;
+// One list from `lines[i]` on, with lists nested by indentation. Returns `[html, next line]`.
+function renderList(lines, i) {
+  const indentOf = (l) => l.match(/^\s*/)[0].length;
+  const first = lines[i].match(LIST_RE);
+  const indent = first[1].length;
+  const ordered = /\d/.test(first[2]);
+  let html = ordered ? '<ol start="' + parseInt(first[2], 10) + '">' : '<ul>';
+  while (i < lines.length) {
+    const m = lines[i].match(LIST_RE);
+    if (!m || m[1].length < indent || (m[1].length === indent && /\d/.test(m[2]) !== ordered)) break;
+    let item = formatInline(m[3]);
+    i += 1;
+    while (i < lines.length) {
+      const sub = lines[i].match(LIST_RE);
+      if (sub && indentOf(lines[i]) > indent) {
+        const [inner, next] = renderList(lines, i);
+        item += inner;
+        i = next;
+      } else if (!lines[i].trim()) {
+        // A blank line stays inside the list only when the list goes on after it.
+        const next = lines[i + 1] || '';
+        const goesOn = next.trim() && (indentOf(next) > indent || (LIST_RE.test(next) && indentOf(next) === indent));
+        if (!goesOn) break;
+        i += 1;
+      } else if (!sub && indentOf(lines[i]) > indent) {
+        item += '<br>' + formatInline(lines[i].trim());
+        i += 1;
+      } else {
+        break;
+      }
+    }
+    html += '<li>' + item + '</li>';
+  }
+  return [html + (ordered ? '</ol>' : '</ul>'), i];
+}
+// Cells of a table row; `|` inside `code` or escaped as `\|` does not split.
+function tableCells(line) {
+  const cells = [''];
+  let inCode = false;
+  const s = line.trim().replace(/^\|/, '');
+  for (let k = 0; k < s.length; k++) {
+    if (s[k] === '\\' && s[k + 1] === '|') cells[cells.length - 1] += s[++k];
+    else if (s[k] === '|' && !inCode) cells.push('');
+    else {
+      if (s[k] === '`') inCode = !inCode;
+      cells[cells.length - 1] += s[k];
     }
   }
+  if (cells.length > 1 && !cells[cells.length - 1].trim()) cells.pop();
+  return cells.map(c => c.trim());
+}
+const TABLE_RULE_RE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+function renderTable(lines, i) {
+  const row = (line, tag) => '<tr>' + tableCells(line).map(c => '<' + tag + '>' + formatInline(c) + '</' + tag + '>').join('') + '</tr>';
+  let html = '<div class="md-table"><table><thead>' + row(lines[i], 'th') + '</thead><tbody>';
+  for (i += 2; i < lines.length && lines[i].includes('|') && lines[i].trim(); i++) html += row(lines[i], 'td');
+  return [html + '</tbody></table></div>', i];
+}
+function renderProseBlocks(prose) {
+  const lines = prose.split('\n');
+  const mathEnd = (l, open) => l.trim().endsWith(open === '$$' ? '$$' : '\\]');
+  let html = '';
+  let para = [];
+  const flush = () => {
+    if (para.length) html += '<p>' + formatInline(para.join('\n').trim()).replace(/\n/g, '<br>') + '</p>';
+    para = [];
+  };
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const s = line.trim();
+    const open = s.startsWith('$$') ? '$$' : s.startsWith('\\[') ? '\\[' : '';
+    let block = null;
+    if (!s) {
+      flush();
+      i += 1;
+      continue;
+    } else if (/^(-{3,}|\*{3,}|_{3,})$/.test(s)) {
+      block = ['<hr class="md-hr">', i + 1];
+    } else if (/^#{1,6}\s+/.test(s)) {
+      block = ['<h3>' + formatInline(s.replace(/^#{1,6}\s+/, '')) + '</h3>', i + 1];
+    } else if (open && (s.length === 2 || mathEnd(s.slice(2), open) || !s.slice(2).includes('$$'))) {
+      let end = i;
+      let body = s.slice(2);
+      while (!mathEnd(body, open) && end + 1 < lines.length && lines[end + 1].trim()) body += '\n' + lines[++end];
+      block = ['<div class="math-block">' + formatMathExpr(body.trim().replace(/(\$\$|\\\])$/, '')) + '</div>', end + 1];
+    } else if (line.includes('|') && TABLE_RULE_RE.test(lines[i + 1] || '') && lines[i + 1].includes('-') && lines[i + 1].includes('|')) {
+      block = renderTable(lines, i);
+    } else if (/^\s{0,3}>/.test(line)) {
+      let end = i;
+      while (end < lines.length && /^\s{0,3}>/.test(lines[end])) end++;
+      block = ['<blockquote>' + renderProseBlocks(lines.slice(i, end).map(l => l.replace(/^\s{0,3}>\s?/, '')).join('\n')) + '</blockquote>', end];
+    } else if (LIST_RE.test(line)) {
+      block = renderList(lines, i);
+    }
+    if (block) {
+      flush();
+      html += block[0];
+      i = block[1];
+    } else {
+      para.push(line);
+      i += 1;
+    }
+  }
+  flush();
   return html;
 }
 // A reply that starts with `<think>`: the reasoning goes into a folded block, the answer after it.
@@ -862,7 +952,12 @@ function formatMathExpr(raw) {
 }
 function formatInline(s) {
   const mathSlots = [];
-  let pre = s.replace(/\$\$([^$]+?)\$\$/g, (_, inner) => {
+  // Code first: nothing inside it is formatted.
+  let pre = s.replace(/`([^`]+)`/g, (_, code) => {
+    mathSlots.push('<code class="inline">' + escapeHtml(code) + '</code>');
+    return '\x00M' + (mathSlots.length - 1) + '\x00';
+  });
+  pre = pre.replace(/\$\$([^$]+?)\$\$/g, (_, inner) => {
     const id = mathSlots.length;
     mathSlots.push('<span class="math-inline">' + formatMathExpr(inner) + '</span>');
     return '\x00M' + id + '\x00';
@@ -880,9 +975,11 @@ function formatInline(s) {
     return '\x00M' + id + '\x00';
   });
   let x = escapeHtml(pre);
-  x = x.replace(/`([^`]+)`/g, '<code class="inline">$1</code>');
+  x = x.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s()"]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
   x = x.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  x = x.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+  // `17 * 6 * 2` is not emphasis.
+  x = x.replace(/\*([^*\s](?:[^*\n]*[^*\s])?)\*/g, '<em>$1</em>');
+  x = x.replace(/~~([^~]+)~~/g, '<del>$1</del>');
   x = x.replace(/\x00M(\d+)\x00/g, (_, idx) => mathSlots[Number(idx)] || '');
   return x;
 }
@@ -1027,7 +1124,7 @@ function updateStatusUI(st) {
     const hasGpu = !!st.gpu_available;
     const onGpu = !!st.gpu_active;
     elGpuBtn.textContent = onGpu ? 'GPU' : 'CPU';
-    elGpuBtn.disabled = !hasGpu;
+    elGpuBtn.disabled = state.streaming || !hasGpu;
     elGpuBtn.classList.toggle('active-gpu', onGpu);
     elGpuBtn.title = !hasGpu
       ? 'No OpenCL GPU detected (CPU mode)'
@@ -1604,6 +1701,7 @@ function setStreamingUI(on) {
   elModelSel.disabled = on;
   elModelsBtn.disabled = on;
   elThermal.disabled = on;
+  elCtx.disabled = on;
   if (elGpuBtn) elGpuBtn.disabled = on || !(state.status && state.status.gpu_available);
   elSend.classList.toggle('stop', on);
   elSend.title = on ? 'Stop generation' : 'Send (Enter)';

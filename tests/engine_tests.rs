@@ -2297,11 +2297,11 @@ fn test_adversarial_corrupt_gguf_and_server_resilience() {
     use beebit::radix_kv::RadixKvCache;
     use beebit::sampler::SamplingParams;
     use beebit::server::{
-        handle_connection, resolve_endpoint_sampling, ApiEndpoint, ServerSecurity, ServerState,
+        handle_connection, resolve_endpoint_sampling, ApiEndpoint, Server, ServerSecurity, ServerState,
     };
     use std::io::{Read, Write as IoWrite};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     let tmp = std::env::temp_dir();
 
@@ -2359,7 +2359,7 @@ fn test_adversarial_corrupt_gguf_and_server_resilience() {
     let scratch = engine.new_scratch(&pool);
     let radix_kv = RadixKvCache::new(&model_p, &engine.cfg, None, 16);
 
-    let state = Arc::new(Mutex::new(ServerState {
+    let state = Arc::new(Server::new(ServerState {
         engine,
         tokenizer,
         pool,
@@ -3687,11 +3687,11 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
     use beebit::sampler::SamplingParams;
     use beebit::server::{
         handle_connection, is_admin_access_allowed, is_host_allowed, is_origin_allowed,
-        resolve_endpoint_sampling, ApiEndpoint, DynamicModelConfig, ServerSecurity, ServerState,
+        resolve_endpoint_sampling, ApiEndpoint, DynamicModelConfig, Server, ServerSecurity, ServerState,
     };
     use std::io::{Read, Write as IoWrite};
     use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     // 1. Unit checks for Origin, Host (DNS rebinding), and LAN admin access guards
     assert!(is_origin_allowed("http://localhost", &[]));
@@ -3775,7 +3775,7 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
     let scratch = engine.new_scratch(&pool);
     let radix_kv = RadixKvCache::new(&model_a, &engine.cfg, None, 16);
 
-    let state = Arc::new(Mutex::new(ServerState {
+    let state = Arc::new(Server::new(ServerState {
         engine,
         tokenizer,
         pool,
@@ -3817,6 +3817,7 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
             let _ = handle_connection(stream, st_srv);
         });
         let mut client = TcpStream::connect(addr).expect("connect");
+        client.set_read_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
         client.write_all(req.as_bytes()).unwrap();
         client.flush().unwrap();
         let mut resp = String::new();
@@ -3955,6 +3956,15 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
         cpu_gpu.len()
     ));
     assert!(r_cpu_gpu.starts_with("HTTP/1.1 200") && r_cpu_gpu.contains("\"gpu_active\":false"), "cpu_gpu={r_cpu_gpu}");
+
+    // A reply holds the model until its last token: pages and lists must answer meanwhile.
+    {
+        let _writing_a_reply = state.lock().unwrap();
+        for path in ["/", "/api/beebit/status", "/api/tags", "/api/ps", "/v1/models", "/api/beebit/catalog"] {
+            let r = send_http(&format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"));
+            assert!(r.starts_with("HTTP/1.1 200"), "{path} during a reply: {r}");
+        }
+    }
 
     // (e) Optional Bearer API key authentication
     state.lock().unwrap().security.api_key = Some("beebit-secret-123".to_string());

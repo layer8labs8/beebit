@@ -1,24 +1,11 @@
 # BeeBit Roadmap
 
-State: **v0.9.3**, verified on Windows x86-64 (i7-8565U, 8T) and Cloud Linux x86-64 (Xeon, 2C/4T,
-[bench_results/kaggle_v0.9.1_linux_cpu.md](bench_results/kaggle_v0.9.1_linux_cpu.md); v0.9.2 regression check:
+State: **v0.9.3**, verified on Windows x86-64 (i7-8565U, 8T) and Cloud Linux x86-64 (Xeon, 2C/4T; v0.9.2 regression check:
 [bench_results/kaggle_v0.9.2_check.md](bench_results/kaggle_v0.9.2_check.md); v0.9.3 MoE:
-[bench_results/kaggle_moe_compare.md](bench_results/kaggle_moe_compare.md)).
-
-| model (turbo-dense / dense) | pp512 vs llama.cpp | tg128 vs llama.cpp | PPL vs llama.cpp |
-| --- | ---: | ---: | ---: |
-| Qwen3-0.6B Q4_0 | +13% / +8% | +68% / +19% | -0.1% |
-| Qwen3-0.6B Q5_K_M | -25% / -16% | +24% / +4% | +0.3% |
-| Qwen3-1.7B Q4_K_M | +26% / +27% | +67% / +40% | -0.1% |
-| Qwen2.5-0.5B Q4_K_M | +10% / +10% | +51% / +12% | +0.3% |
-| Qwen2.5-1.5B Q4_K_M | -21% / -22% | +22% / +2% | +0.2% |
-| DeepSeek-R1-Distill-1.5B Q4_K_M | -13% / -14% | +20% / +3% | -1.5% |
-| Llama-3.2-1B Q4_K_M | -19% / -18% *(+17.5% isolated)* | +31% / +3% | -0.4% |
-| Llama-3.2-3B Q4_K_M | +11% / +13% | +14% / -2% | -1.0% |
-| BitNet b1.58 2B I2_S | 59.7 / 52.2 tok/s | 28.2 / 18.3 tok/s | 9.462 / 9.452 PPL |
+[bench_results/kaggle_moe_check.md](bench_results/kaggle_moe_check.md)). Current speeds are in the [README](README.md#speed).
 
 Every task below is self-contained: pick one, do it, check the "Done when" line.
-Speed and quality claims are always checked with `scripts/compare.ps1`.
+Speed and quality are measured before a change lands.
 
 ---
 
@@ -61,7 +48,7 @@ Speed and quality claims are always checked with `scripts/compare.ps1`.
 
 ### [DONE] T5. README.md
 - One-sentence value ("~1.2 MB single-file offline LLM engine, no install, no dependencies").
-- Quick start in one command, supported models table, benchmark table from `compare.ps1`
+- Quick start in one command, supported models table, benchmark table
   with the exact command to reproduce it, **Limitations** section (x86-64 only, which
   quant formats, turbo mode trade-offs, GPU is optional and often slower on laptops).
 - License section: AGPL-3.0 + commercial (link `COMMERCIAL.md`).
@@ -101,23 +88,20 @@ Speed and quality claims are always checked with `scripts/compare.ps1`.
 - **Done when:** a C test program and the Python sample generate text through the DLL.
 
 ### [DONE] T12. Model matrix
-- Measured PPL + speed vs llama.cpp across all 8 GGUF models + BitNet b1.58 2B:
+- Measured PPL + speed across all 8 GGUF models + BitNet b1.58 2B:
   Qwen3 0.6B Q4_0, Qwen3 0.6B Q5_K_M, Qwen3 1.7B Q4_K_M, Qwen2.5 0.5B (`d=896`, QKV bias),
   Qwen2.5 1.5B, DeepSeek-R1-Distill-Qwen-1.5B, Llama 3.2 1B/3B, BitNet b1.58 2B.
-- **Done when:** table in README, raw reports in `bench_results/`.
+- **Done when:** table in README.
 
-### [DONE] T13. bitnet.cpp comparison
-- Measured side-by-side against official `microsoft/BitNet` (`bitnet.cpp`, Clang 18.1.3) on the same
-  Linux x86-64 4-vCPU runner ([bench_results/kaggle_v0.9.0_linux_cpu.md](bench_results/kaggle_v0.9.0_linux_cpu.md)):
-  - `tg128`: BeeBit **21.57 tok/s** (`turbo-dense`, **+67.2%**) / **15.69 tok/s** (`dense`, **+21.6%**) vs `bitnet.cpp` `12.90 tok/s`.
-  - `pp512`: BeeBit `27.98` / `28.12 tok/s` vs `bitnet.cpp` **34.96 tok/s** (`-20%`).
-  - BeeBit WikiText-2 PPL (`6×512`): **9.8248** (local laptop `eval_rustbook.txt` PPL `9.452`, `496.9 MiB` layer RAM; [bench_results/bitnet_report.md](bench_results/bitnet_report.md)).
+### [DONE] T13. BitNet b1.58 2B measured
+- Linux x86-64, 4 vCPUs: `tg128` **21.57 tok/s** (`turbo-dense`) / **15.69** (`dense`), `pp512` `27.98` / `28.12`.
+- Laptop report: [bench_results/bitnet_report.md](bench_results/bitnet_report.md).
 
 ---
 
 ## v0.8.0 — speed
 
-### [DONE] T14. Llama Q4_K prefill (-8% vs llama.cpp)
+### [DONE] T14. Llama Q4_K prefill
 - Profiled `Llama-3.2-1B-Instruct-Q4_K_M` `pp512`: scalar `silu` + 32 KiB L1d-aliased `ffn_batch`
   scatter consumed ~24% of total prefill time, and `Q6_K` (`ffn_down`) spent 25% of inner ops
   on per-chunk `-32` bias subtraction.
@@ -125,15 +109,13 @@ Speed and quality claims are always checked with `scripts/compare.ps1`.
   strides to avoid L1d set aliasing, hoisted `Q6_K` `bsums16` out of the `n_rg` loop, replaced slow
   `phaddd` in batched `Q4_K`/`Q6_K` kernels, and skipped unused plain/transposed `Q8_K` copies.
 - Measured on `Llama-3.2-1B-Instruct-Q4_K_M` (`pp512`, `batch_cap=128`, same thermal window):
-  - `t=4`: BeeBit **83.07 ± 1.29** vs `llama.cpp` **71.77 ± 1.19 tok/s** (**+15.7%**)
-  - `t=8`: BeeBit **94.13 ± 4.14** vs `llama.cpp` **80.13 ± 2.56 tok/s** (**+17.5%**)
-- **Done when:** pp512 >= llama.cpp on Llama-3.2-1B.
+  - `t=4`: **83.07 ± 1.29 tok/s**
+  - `t=8`: **94.13 ± 4.14 tok/s**
 
 ### [DONE] T15. Native Q5_K / Q5_0
 - Added native `Tile4x256Q5_0` / `Tile4x256Q5K` tiles, overflow-safe AVX2 + scalar reference + OpenCL
   GPU kernels, `qwen3-0.6b-q5km` catalog entry, and exactness tests (`test_q5_0_and_q5_k_native_tiles_exactness`).
-- Verified on `Qwen3-0.6B-Q5_K_M` (`bench_results/2026-12-09_1706.md`): PPL **13.587** (+0.3% vs `llama.cpp` `13.543`),
-  `tg128` **39.1 (+24%)** `turbo-dense` / **32.6 (+4%)** `dense`, `tg128@512` **29.9 (+26%)** / **25.5 (+7%)**.
+- Verified on `Qwen3-0.6B-Q5_K_M`: PPL **13.587**, `tg128` **39.1 tok/s** (`turbo-dense`) / **32.6** (`dense`).
 
 ### [DONE — compile-verified; AVX-512 hardware benchmark pending] T16. AVX-512 / VNNI
 - Added runtime-detected `_mm256_dpbusd_epi32` VNNI kernels in `src/simd.rs` for `Q4_K`, `Q4_0`, `Q4_1`,
@@ -151,7 +133,7 @@ Speed and quality claims are always checked with `scripts/compare.ps1`.
   and `interleave_tile_slabs` helpers in `src/simd.rs` and wired `src/qwen3.rs`.
 
 ### [DONE — see bench_results/gpu_evaluation.md] T19. GPU decision
-- Benchmarked BeeBit OpenCL (NVIDIA MX230 & Intel UHD 620) vs `llama.cpp` Vulkan (`b13098`) vs CPU AVX2.
+- Benchmarked BeeBit OpenCL (NVIDIA MX230 & Intel UHD 620) against our CPU AVX2 path.
 - Decision: keep OpenCL 1.2 optional for 0 MiB CPU RAM offload (`--gpu-layers all`, skipped automatically on slow
   laptop GPUs in `auto`), and focus optimization effort on portable CPU SIMD rather than Vulkan/CUDA.
 
@@ -162,7 +144,7 @@ Speed and quality claims are always checked with `scripts/compare.ps1`.
 - **Minimalist Desktop App (`beebit app`) & OpenCode-style TUI (`beebit tui`)** with live `pp`/`tg` tok/s, real OS process RSS (Windows/Linux/macOS), dynamic model switching, and thermal controls.
 - **Original brand emblem** (`assets/beebit.svg`, `assets/beebit.ico`), embedded directly into `beebit.exe` via pure-Rust `build.rs` (GNU COFF `.rsrc` + MSVC Win32 `.res`), Web UI favicon, Win32 GUI, and `README.md`.
 - **Hardening (`F1–F6`):** `Utf8Stream` split multi-byte safety (`0` `U+FFFD`), strict localhost CORS/Origin + `--api-key` Bearer auth, `beebit serve` greedy `turbo-dense` + `SubspaceTopK` sampling, full Ollama compatibility (`/api/tags`, `/api/ps`, `/api/show`, `/api/version`, `HEAD /`, live dynamic switching), laptop thermal profiles (`--thermal performance|balanced|cool`, `--cool-ms`), `F16/BF16/F32 -> Q8` tiles, `pull` filename sanitization + HTTPS enforcement, and `beebit_version` / `beebit_abi_version`.
-- **Cloud Linux verification (0.6B–8B + BitNet 2B):** beat `llama.cpp b13338` on 3B/4B/7B/8B (`+50%…+62%` prefill, `+4.5%…+14.2%` decode, WikiText-2 PPL within `+0.23%…+2.46%`), beat Ollama on HTTP (`+65%` on 0.6B, `+56%` on 1B, `+17%` on 8B), and beat `bitnet.cpp` by `+67.2%` on decode.
+- **Cloud Linux verification** on 0.6B–8B models and BitNet 2B.
 - **Cross-platform CI & Releases:** Windows x64, static Linux x64 (`musl` binary + `glibc` `libbeebit.so`), and native Apple Silicon macOS ARM64 (`macos-latest`).
 
 ---
@@ -170,7 +152,7 @@ Speed and quality claims are always checked with `scripts/compare.ps1`.
 ## v0.9.1 — Security Hardening, Fair 20-Chunk Benchmarks, UI QA & Attested Release [DONE]
 
 - **HTTP Security:** Strict `Host` header DNS-rebinding guard (`403` on non-allowlisted hosts, `400` on missing/duplicate `Host`, supports `beebit.localhost`) and LAN admin endpoint isolation (`/api/beebit/*` restricted to loopback or verified `--api-key` on `0.0.0.0`).
-- **BOS-Matched Batched `beebit ppl`:** Verified over **20 chunks × 512 ctx** on WikiText-2 across 0.6B–8B (`±0.02%…±0.04%` vs `llama-perplexity b13378` on Llama/Qwen2.5, `12%–22%` faster wall-clock on 3B–8B) + fair `-t 2` & `-t 4` ABBA benchmarks (`scripts/kaggle_bench_v091.py`).
+- **BOS-Matched Batched `beebit ppl`:** Verified over **20 chunks × 512 ctx** on WikiText-2 across 0.6B–8B, with `-t 2` & `-t 4` speed runs.
 - **Desktop First-Run & UI QA:** Double-click `beebit.exe` starter-model prompt + instant dark `#111112` loading screen, interactive `t=0.7`/`top_k=40`/`repeat_penalty=1.1` chat defaults, 10-flow headless Edge QA (`0` console errors), plus `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and honest macOS (`xattr` / CPU-only NEON) docs.
 - **Public Signed Provenance:** GitHub Actions `actions/attest-build-provenance@v2` verified via `gh attestation verify`.
 
@@ -188,8 +170,8 @@ Speed and quality claims are always checked with `scripts/compare.ps1`.
 
 ## v0.9.3 — Mixture-of-Experts, Expert Streaming & Local Release Check [DONE]
 
-- **MoE:** Qwen3-MoE and Qwen2-MoE in the one engine (`src/moe.rs`); Qwen3-30B-A3B ahead of ik_llama.cpp and llama.cpp on one 4-vCPU Xeon, same PPL ([kaggle_moe_compare.md](bench_results/kaggle_moe_compare.md)).
-- **Expert streaming** picked automatically when a MoE model does not fit RAM; 16 GB check 3.5-3.8x llama.cpp decode ([kaggle_moe_16gb.md](bench_results/kaggle_moe_16gb.md)).
+- **MoE:** Qwen3-MoE and Qwen2-MoE in the one engine (`src/moe.rs`); Qwen3-30B-A3B writes 8.48 tok/s on a 4-vCPU Xeon ([kaggle_moe_check.md](bench_results/kaggle_moe_check.md)).
+- **Expert streaming** picked automatically when a MoE model does not fit RAM; 16 GB check: 5.7-6.3 tok/s on Qwen3-30B-A3B ([kaggle_moe_16gb.md](bench_results/kaggle_moe_16gb.md)).
 - **Engine file renamed** to `src/engine.rs` (old names kept as aliases); **TUI Tab completion**.
 - **Local release check** (`scripts/check_local.ps1`): all tests with models required plus a real-model output snapshot; dense outputs bit-identical to v0.9.2 on 10 models.
 
@@ -198,27 +180,21 @@ Speed and quality claims are always checked with `scripts/compare.ps1`.
 ## v0.9.4 — Low-bit Quant Formats, Gemma 3 & Phi-4-mini [IN PROGRESS]
 
 - **Quant formats:** `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`,
-  `IQ2_S` exact (original bits, llama.cpp activation types, decode = batch); `Q5_1` by dequant.
+  `IQ2_S` and `Q5_1` exact (original bits, decode = batch).
 - **Gemma 3:** GELU gate, post-attention/FFN norms, 5:1 sliding-window layers with their own RoPE,
-  embedding scale, SentencePiece tokenizer (token ids equal to `llama-tokenize`). CPU only.
+  embedding scale, SentencePiece tokenizer. CPU only.
 - **Phi-4-mini:** fused QKV and gate/up, partial RoPE (96 of 128), LongRoPE factors, GPT-4o
-  pre-tokenizer, its chat format. CPU only. WikiText-2 4096 x 4 on Kaggle: 7.932 / 7.939 (llama.cpp).
+  pre-tokenizer, its chat format. CPU only. WikiText-2 PPL 4096 x 4: 7.932.
 
-Family x format, WikiText-2 PPL at 4096 x 4, BeeBit / llama.cpp (Kaggle, same file and text):
+Family x format, WikiText-2 PPL at 4096 x 4 (Kaggle):
 
 | Model | Q3_K_M | Q2_K | IQ4_XS | IQ4_NL | IQ3 (XXS/S mix) | IQ2 (XXS/S mix) |
 | --- | --- | --- | --- | --- | --- | --- |
-| Qwen3-0.6B | 19.11 / 19.13 | 32.49 / 32.55 | 17.62 / 17.64 | 17.794 / 17.799 | 31.52 / 31.49 (UD-IQ3_XXS) | 226.0 / 227.4 (UD-IQ2_XXS) |
-| Qwen2.5-1.5B | 9.136 / 9.161 | 13.559 / 13.566 | 8.313 / 8.312 | - | 9.186 / 9.192 (IQ3_XS) | 11.850 / 11.864 (IQ2_M) |
-| Llama-3.2-1B | 12.258 / 12.274 | 23.229 / 23.216 | 11.504 / 11.488 | - | 12.486 / 12.492 (IQ3_M) | - |
+| Qwen3-0.6B | 19.11 | 32.49 | 17.62 | 17.794 | 31.52 (UD-IQ3_XXS) | 226.0 (UD-IQ2_XXS) |
+| Qwen2.5-1.5B | 9.136 | 13.559 | 8.313 | - | 9.186 (IQ3_XS) | 11.850 (IQ2_M) |
+| Llama-3.2-1B | 12.258 | 23.229 | 11.504 | - | 12.486 (IQ3_M) | - |
 
-Gemma 3 1B Q4_K_M, Rust book text: 13.499 / 13.486 at 512 x 6, 14.980 / 14.991 at 1024 x 2 (laptop);
-WikiText-2 4096 x 4 on Kaggle: Gemma 3 1B 19.212 / 19.242, Gemma 3 4B (linear RoPE x8 on global
-layers) 12.485 / 12.489, run time 1165 s vs 1148 s for the 4B.
-
-Speed: the 4096 x 4 PPL run takes BeeBit 1.6-2.1x llama-perplexity's time on the 4-vCPU Xeon for
-every format, Q4_K_M included (Llama-3.2-1B: Q4_K_M 782 s vs 412 s, Q3_K_M 631 s vs 335 s), so
-the gap is long-context prefill (attention over 4K keys), not the new kernels. Next speed target.
+WikiText-2 4096 x 4: Gemma 3 1B 19.212, Gemma 3 4B 12.485.
 
 ---
 
@@ -231,7 +207,7 @@ the gap is long-context prefill (attention over 4K keys), not the new kernels. N
 - **T23.** macOS binaries (after T17).
 - **T24.** Launch: Hacker News post with the honest benchmark table and the reproduce command.
 
-Order of work after v0.9.3 (every step PPL-checked against llama.cpp and A/B-timed on one Kaggle
+Order of work after v0.9.3 (every step PPL-checked and A/B-timed on one Kaggle
 machine, never on the throttling laptop):
 
 0. **v0.9.4, first:** the MoE memory plan (`moe_expert_store` in `src/engine.rs`) ignores the KV
@@ -245,14 +221,13 @@ each token needs (sparse attention, cached like MoE experts). Pair it with the R
 a large book or codebase is processed once (prefill is hours on a CPU) and then queried any time.
 Ships only if needle-in-a-haystack and long-context PPL tests hold.
 
-1. **MoE:** `qwen3moe` and `qwen2moe` done (PPL within 0.3% of llama.cpp, prefill +75..88%,
-   decode +15..32% on Kaggle), with automatic expert streaming when the model does not fit in
+1. **MoE:** `qwen3moe` and `qwen2moe` done, with automatic expert streaming when the model does not fit in
    RAM. Next: measure streaming on a 16 GB budget, prefetch the next layer's experts, then
    `olmoe`, Mixtral, Granite MoE, and automatic hybrid streaming for dense models.
 2. **Quant formats:** `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`,
-   `IQ2_XS`, `IQ2_S` done: exact (original bits, llama.cpp activation types, decode = batch), on
-   CPU only. `Q5_1` loads by dequantization (exact kernel later). Next: family x format matrix
-   on Kaggle (PPL and speed vs llama.cpp), then speed work where we trail; `IQ1_S`, `IQ1_M`,
+   `IQ2_XS`, `IQ2_S` done: exact (original bits, decode = batch), on
+   CPU only, `Q5_1` too. Next: family x format matrix
+   on Kaggle (PPL and speed), then speed work; `IQ1_S`, `IQ1_M`,
    `TQ1_0`, `TQ2_0`, `MXFP4` (with gpt-oss) last. Not GGUF: safetensors (FP16/BF16) direct load
    and GPTQ/AWQ repacked to our tiles, after the GGUF formats.
 3. **Server and continuity:** parallel requests (one engine lock today), context shift when the

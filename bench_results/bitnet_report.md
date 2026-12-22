@@ -25,25 +25,3 @@ Exact commands:
 .\target\release\beebit.exe ppl   -m D:\models\BitNet-b1.58-2B-4T-i2_s.gguf -f bench_data\eval_rustbook.txt -c 512 --chunks 4 -t 8 --mode turbo-dense
 ```
 (Replace `--mode turbo-dense` with `--mode dense` for full-vocabulary reference measurements.)
-
----
-
-## 2. Status of `bitnet.cpp` Side-by-Side Comparison
-
-A direct `bitnet.cpp` comparison column could **not** be run on this host for three concrete, verified reasons:
-1. **Upstream `llama.cpp` rejects `I2_S`:** `bench_tools\llama\llama-bench.exe` (`b12894`) does not support Microsoft `GGML_TYPE_I2_S` (GGML type 36) and refuses to load `BitNet-b1.58-2B-4T-i2_s.gguf`.
-2. **No official Windows binary release:** `microsoft/BitNet` (`bitnet.cpp`) distributes source code and Python setup scripts rather than prebuilt Windows `.exe` release artifacts.
-3. **No local C/C++ build toolchain on this host:** Verified via `Get-Command cl, clang, g++, gcc, cmake, ninja` — no C/C++ compiler or CMake installation is present on this Windows machine.
-
----
-
-## 3. Reproducing `bitnet.cpp` Side-by-Side (on a Host with MSVC / Clang + CMake)
-
-```bash
-git clone --recursive https://github.com/microsoft/BitNet.git
-cd BitNet
-python setup_env.py -md /path/to/BitNet-b1.58-2B-4T -q i2_s
-# Run matching 512/128/8-thread bench and perplexity:
-./build/bin/llama-bench -m /path/to/BitNet-b1.58-2B-4T-i2_s.gguf -t 8 -p 512 -n 128 -d 0,512 -r 2
-./build/bin/llama-perplexity -m /path/to/BitNet-b1.58-2B-4T-i2_s.gguf -f bench_data/eval_rustbook.txt -c 512 --chunks 4 -t 8
-```

@@ -3013,11 +3013,11 @@ impl Engine {
         }
 
         match &self.layers {
-            LayerBackend::InMemory(layers) => {
+            LayerBackend::InMemory(layers) => pool.step(1, || {
                 for (l_local, layer) in layers.iter().enumerate() {
                     self.run_layer_inmem(self.gpu_layers + l_local, layer, pos, kv, scratch, pool);
                 }
-            }
+            }),
             LayerBackend::MiniChunkStream {
                 ring,
                 norms,
@@ -3747,6 +3747,18 @@ impl Engine {
     /// bit-identical to normal generation.
     #[allow(clippy::too_many_arguments)]
     fn forward_hidden_batch_into_scratch(
+        &self,
+        layers: &[InMemoryLayer],
+        tokens: &[u32],
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+    ) {
+        pool.step(tokens.len(), || self.batch_pass(layers, tokens, start_pos, kv, scratch, pool));
+    }
+
+    fn batch_pass(
         &self,
         layers: &[InMemoryLayer],
         tokens: &[u32],

@@ -2,6 +2,11 @@
 
 All notable changes to BeeBit are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **The number of threads is chosen while writing.** BeeBit starts with every thread of the CPU (before: at most 6), now and then compares it with a smaller number on a few words, and keeps the faster one, for example while another program is busy. The text does not change. `-t N` still fixes the number.
+
 ## [0.9.4] - 2026-12-22
 
 Speeds are from one kind of machine: Kaggle, Intel Xeon @ 2.20 GHz, 4 vCPUs, AVX2, no GPU.

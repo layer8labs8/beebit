@@ -26,7 +26,7 @@ use beebit::server::{
     run_server_with_listener, DynamicModelConfig, ServerSecurity, ServerState,
 };
 use beebit::speculative::{can_speculate, check_draft_model, step_speculative, DraftModelRunner, SpeculativeStats};
-use beebit::threadpool::{recommended_threads, SubCorePool, ThermalProfile};
+use beebit::threadpool::{SubCorePool, ThermalProfile};
 use beebit::tokenizer::{BpeTokenizer, Utf8Stream};
 use beebit::tui::{run_tui, TuiConfig};
 use std::env;
@@ -395,6 +395,7 @@ struct CliOpts {
     n_predict: usize,
     n_prompt_bench: usize,
     reps: usize,
+    /// 0: found by the pool while writing.
     threads: usize,
     thermal: ThermalProfile,
     cool_ms: u64,
@@ -428,7 +429,6 @@ impl CliOpts {
 
     fn parse_inner(args: &[String], require_model: bool) -> Self {
         let initial_thermal = ThermalProfile::from_env();
-        let mut threads_explicit = false;
         let mut cool_ms_explicit: Option<u64> = None;
 
         let mut env_origins: Vec<String> = env::var("BEEBIT_ORIGINS")
@@ -456,7 +456,7 @@ impl CliOpts {
             n_predict: 128,
             n_prompt_bench: 64,
             reps: 3,
-            threads: recommended_threads(initial_thermal),
+            threads: 0,
             thermal: initial_thermal,
             cool_ms: initial_thermal.default_cool_ms(),
             mode_str: "turbo-dense".to_string(),
@@ -603,7 +603,6 @@ impl CliOpts {
                         die("-t / --threads must be >= 1");
                     }
                     opts.threads = t;
-                    threads_explicit = true;
                 }
                 "--mode" => {
                     let m = next_arg(args, &mut i, "--mode");
@@ -682,9 +681,6 @@ impl CliOpts {
             opts.draft_path = Some(resolve_model_spec(&raw, opts.models_dir.as_deref()));
         }
 
-        if !threads_explicit {
-            opts.threads = recommended_threads(opts.thermal);
-        }
         opts.cool_ms = cool_ms_explicit.unwrap_or_else(|| opts.thermal.default_cool_ms());
 
         if opts.model_path.is_empty() && !require_model {
@@ -927,7 +923,7 @@ fn cmd_run(args: &[String]) {
             None => String::new(),
         },
         load_ms,
-        opts.threads,
+        pool.active_threads(),
         opts.mode_str,
         format_backend_label(&engine),
         if engine.streamed_layer_bytes_per_token > 0 {
@@ -996,7 +992,7 @@ fn cmd_interactive(args: &[String]) {
     println!("==================================================================");
     println!(
         " BeeBit Pure-Rust Interactive Engine | arch={} | mode={} | threads={}",
-        engine.cfg.arch, opts.mode_str, opts.threads
+        engine.cfg.arch, opts.mode_str, pool.active_threads()
     );
     println!(
         " Loaded in {:.1} ms | {} | Type '/exit' to quit",
@@ -1387,7 +1383,7 @@ fn cmd_bench(args: &[String]) {
         "| beebit     | {:<12} | {:>6.1} MiB | {:>7} | {:>9.1} | pp{:<7} | {:>8.2} ± {:>5.2} |",
         opts.mode_str,
         engine.resident_layer_bytes as f64 / (1024.0 * 1024.0),
-        opts.threads,
+        pool.active_threads(),
         load_ms,
         opts.n_prompt_bench,
         pp_mean,
@@ -1397,7 +1393,7 @@ fn cmd_bench(args: &[String]) {
         "| beebit     | {:<12} | {:>6.1} MiB | {:>7} | {:>9.1} | {:<9} | {:>8.2} ± {:>5.2} |",
         opts.mode_str,
         engine.resident_layer_bytes as f64 / (1024.0 * 1024.0),
-        opts.threads,
+        pool.active_threads(),
         load_ms,
         tg_label,
         tg_mean,

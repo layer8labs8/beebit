@@ -181,7 +181,7 @@ pub mod win32_gui {
             model_label,
             engine.cfg.arch,
             mode_name,
-            pool.num_threads(),
+            pool.active_threads(),
             load_ms,
             engine.resident_layer_bytes as f64 / (1024.0 * 1024.0)
         );

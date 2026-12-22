@@ -693,7 +693,7 @@ pub fn run_tui(cfg: TuiConfig) -> io::Result<()> {
         format_mem_mib(active_disk_mib(&st)),
         format_mem_mib(current_rss_mib(&st)),
         st.engine.cfg.max_seq_len,
-        st.pool.num_threads()
+        st.pool.active_threads()
     )?;
 
     loop {
@@ -741,7 +741,7 @@ pub fn run_tui(cfg: TuiConfig) -> io::Result<()> {
                         "  backend: {} · mode={} · threads={}",
                         format_backend_short(&st.engine),
                         st.mode_name,
-                        st.pool.num_threads()
+                        st.pool.active_threads()
                     )?;
                     writeln!(
                         out,

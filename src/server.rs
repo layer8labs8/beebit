@@ -274,7 +274,7 @@ impl ServerState {
             ctx_len: self.engine.cfg.max_seq_len,
             ctx_max: self.engine.cfg.train_ctx,
             kv_bytes_per_token: self.engine.cfg.kv_bytes_per_token() as usize,
-            threads: self.pool.num_threads(),
+            threads: self.pool.active_threads(),
             has_draft: self.draft_runner.is_some(),
             active_path: dynamic.map(|d| d.active_path.clone()),
             models_dir: dynamic.and_then(|d| d.models_dir.clone()),

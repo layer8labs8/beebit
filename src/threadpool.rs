@@ -12,6 +12,7 @@ use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 /// CPU power / thermal management profile for `SubCorePool` and decode loops.
 #[repr(u8)]
@@ -109,13 +110,7 @@ pub fn recommended_threads(profile: ThermalProfile) -> usize {
         .map(|n| n.get())
         .unwrap_or(4);
     match profile {
-        ThermalProfile::Performance => {
-            if logical >= 8 {
-                6
-            } else {
-                logical
-            }
-        }
+        ThermalProfile::Performance => logical,
         ThermalProfile::Balanced => physical_core_estimate().min(logical).max(1),
         ThermalProfile::Cool => physical_core_estimate().min(4).max(1),
     }
@@ -182,15 +177,126 @@ struct SharedPool {
     latest_job: AtomicU32,
     shutdown: AtomicBool,
     sleeping: AtomicBool,
-    oversubscribed: bool,
+    /// Threads allowed to work, the main one included; the others sleep.
+    active: AtomicUsize,
+    hw_threads: usize,
+    /// Yield between jobs whatever the number of threads (balanced and cool profiles).
+    yields: bool,
     thermal: AtomicU8,
     park_lock: Mutex<u32>,
     park_cvar: Condvar,
     slots: [JobSlot; RING_SLOTS],
 }
 
+impl SharedPool {
+    /// With a thread on every logical CPU the system's own work shares at least one of them, so idle
+    /// workers should yield sooner instead of hogging SMT execution ports.
+    #[inline]
+    fn oversubscribed(&self) -> bool {
+        self.yields || self.active.load(Ordering::Relaxed) >= self.hw_threads
+    }
+}
+
+/// Finds the fastest number of threads while a reply is written. More threads usually win by a few
+/// percent, but not when another program is busy or the CPU is hot, and it differs between CPUs. So
+/// now and then a few words are written in turns with the current and with another number, and the
+/// faster one is kept. The text does not depend on the number of threads.
+struct Tuner {
+    /// Numbers of threads to choose from, ascending.
+    levels: Vec<usize>,
+    cur: usize,
+    probe: Option<Probe>,
+    /// Words since the last comparison, and how many to write before the next one.
+    since: u32,
+    wait: u32,
+    up_next: bool,
+    /// Time of a word at the last comparison, and how many words in a row took much longer.
+    base: f64,
+    slow: u32,
+}
+
+struct Probe {
+    other: usize,
+    /// Seconds with the current and with the other number, in pairs: AB BA AB BA ...
+    times: [Vec<f64>; 2],
+}
+
+impl Tuner {
+    const PAIRS: usize = 6;
+    const FIRST_WAIT: u32 = 16;
+    const MAX_WAIT: u32 = 256;
+    /// Below the highest number: when the other program ends, a word gets only a little faster, too
+    /// little to notice, so more threads are tried often.
+    const MAX_WAIT_BELOW: u32 = 32;
+
+    fn new(max: usize) -> Self {
+        let mut levels = vec![max.div_ceil(2), (max * 3).div_ceil(4), max];
+        levels.dedup();
+        let cur = levels.len() - 1;
+        Self { levels, cur, probe: None, since: 0, wait: Self::FIRST_WAIT, up_next: false, base: 0.0, slow: 0 }
+    }
+
+    /// Whether the next word of a comparison is written with the other number.
+    fn other_turn(p: &Probe) -> bool {
+        matches!((p.times[0].len() + p.times[1].len()) % 4, 1 | 2)
+    }
+
+    fn best(&self) -> usize {
+        self.levels[self.cur]
+    }
+
+    /// Threads for the next word.
+    fn next(&mut self) -> usize {
+        if self.probe.is_none() && self.levels.len() > 1 && (self.since >= self.wait || self.slow >= 6) {
+            let up = self.cur == 0 || (self.up_next && self.cur + 1 < self.levels.len());
+            self.up_next = !up;
+            let other = if up { self.cur + 1 } else { self.cur - 1 };
+            self.probe = Some(Probe { other, times: [Vec::new(), Vec::new()] });
+        }
+        match &self.probe {
+            Some(p) if Self::other_turn(p) => self.levels[p.other],
+            _ => self.best(),
+        }
+    }
+
+    /// Time the word took with the number `next` gave.
+    fn record(&mut self, secs: f64) {
+        let Some(p) = &mut self.probe else {
+            self.since += 1;
+            self.slow = if self.base > 0.0 && secs > 1.15 * self.base { self.slow + 1 } else { 0 };
+            return;
+        };
+        let turn = Self::other_turn(p) as usize;
+        p.times[turn].push(secs);
+        if p.times[0].len() < Self::PAIRS || p.times[1].len() < Self::PAIRS {
+            return;
+        }
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0
+        };
+        let ratio = median(p.times[1].iter().zip(&p.times[0]).map(|(o, c)| o / c).collect());
+        let [cur, other] = [median(p.times[0].clone()), median(p.times[1].clone())];
+        // Steps over several words gain more from extra threads, so fewer must win clearly.
+        let up = p.other > self.cur;
+        let switch = ratio < if up { 1.0 } else { 0.97 };
+        if switch {
+            self.cur = p.other;
+            self.up_next = up;
+            self.wait = Self::FIRST_WAIT;
+        } else {
+            let below = self.cur + 1 < self.levels.len();
+            self.wait = (self.wait * 2).min(if below { Self::MAX_WAIT_BELOW } else { Self::MAX_WAIT });
+        }
+        self.base = if switch { other } else { cur };
+        (self.probe, self.since, self.slow) = (None, 0, 0);
+    }
+}
+
 pub struct SubCorePool {
     n_threads: usize,
+    /// `Some`: the number of threads is found while writing.
+    tuner: Option<Mutex<Tuner>>,
     next_job_id: UnsafeCell<u32>,
     shared: Arc<SharedPool>,
     handles: Vec<JoinHandle<()>>,
@@ -204,22 +310,23 @@ impl SubCorePool {
         Self::with_thermal(n_threads, ThermalProfile::Performance)
     }
 
+    /// `n_threads` 0: as many as the CPU has, and in the performance profile the pool finds out while
+    /// writing how many of them are fastest (see `step`).
     pub fn with_thermal(n_threads: usize, thermal: ThermalProfile) -> Self {
-        let n_threads = n_threads.max(1);
+        let auto = n_threads == 0;
+        let n_threads = if auto { recommended_threads(ThermalProfile::Performance) } else { n_threads };
         let n_workers = n_threads - 1;
         let hw_threads = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        // When `n_threads >= hw_threads`, Windows background processes share at least 1 logical CPU,
-        // so idle workers should cooperatively yield sooner instead of hogging SMT execution ports.
-        let oversubscribed = n_threads >= hw_threads || thermal != ThermalProfile::Performance;
-
         let slots = std::array::from_fn(|_| JobSlot::new());
         let shared = Arc::new(SharedPool {
             latest_job: AtomicU32::new(0),
             shutdown: AtomicBool::new(false),
             sleeping: AtomicBool::new(true),
-            oversubscribed,
+            active: AtomicUsize::new(if auto { recommended_threads(thermal) } else { n_threads }),
+            hw_threads,
+            yields: thermal != ThermalProfile::Performance,
             thermal: AtomicU8::new(thermal as u8),
             park_lock: Mutex::new(0),
             park_cvar: Condvar::new(),
@@ -239,6 +346,7 @@ impl SubCorePool {
 
         Self {
             n_threads,
+            tuner: auto.then(|| Mutex::new(Tuner::new(n_threads))),
             next_job_id: UnsafeCell::new(1),
             shared,
             handles,
@@ -248,6 +356,44 @@ impl SubCorePool {
     #[inline]
     pub fn num_threads(&self) -> usize {
         self.n_threads
+    }
+
+    /// Threads at work now: at most `num_threads()`.
+    pub fn active_threads(&self) -> usize {
+        self.shared.active.load(Ordering::Relaxed)
+    }
+
+    fn set_active(&self, n: usize) {
+        let n = n.clamp(1, self.n_threads);
+        if self.active_threads() != n {
+            let _g = self.shared.park_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.active.store(n, Ordering::Relaxed);
+            self.shared.park_cvar.notify_all();
+        }
+    }
+
+    /// Runs one pass of the model over `words` tokens. A pool that chooses its number of threads
+    /// learns from passes over one word, uses what it learned for a few words, and reads prompts
+    /// with all threads.
+    pub fn step<R>(&self, words: usize, f: impl FnOnce() -> R) -> R {
+        let Some(tuner) = &self.tuner else { return f() };
+        let thermal = self.thermal_profile();
+        if thermal != ThermalProfile::Performance {
+            self.set_active(recommended_threads(thermal));
+            return f();
+        }
+        let lock = || tuner.lock().unwrap_or_else(|e| e.into_inner());
+        self.set_active(match words {
+            1 => lock().next(),
+            2..=16 => lock().best(),
+            _ => self.n_threads,
+        });
+        let start = Instant::now();
+        let r = f();
+        if words == 1 {
+            lock().record(start.elapsed().as_secs_f64());
+        }
+        r
     }
 
     #[inline]
@@ -359,7 +505,7 @@ impl SubCorePool {
         let mut wait_spins = 0u32;
         while slot.completed.load(Ordering::Acquire) < n_items {
             wait_spins = wait_spins.wrapping_add(1);
-            if self.shared.oversubscribed && (wait_spins & 255) == 0 {
+            if (wait_spins & 255) == 0 && self.shared.oversubscribed() {
                 // If an active ticket-holder was preempted on an oversubscribed CPU, yield our SMT slot!
                 thread::yield_now();
             } else {
@@ -406,11 +552,12 @@ fn worker_loop(tid: usize, sh: Arc<SharedPool>) {
 
     loop {
         let thermal = ThermalProfile::from_u8(sh.thermal.load(Ordering::Relaxed));
+        let oversubscribed = sh.oversubscribed();
         let yield_mask = match thermal {
             ThermalProfile::Cool => 31u32,
             ThermalProfile::Balanced => 63u32,
             ThermalProfile::Performance => {
-                if sh.oversubscribed {
+                if oversubscribed {
                     127u32
                 } else {
                     1023u32
@@ -422,27 +569,29 @@ fn worker_loop(tid: usize, sh: Arc<SharedPool>) {
             ThermalProfile::Balanced => 256u32,
             ThermalProfile::Performance => 1_000u32,
         };
-        let yield_enabled = sh.oversubscribed || thermal != ThermalProfile::Performance;
+        let yield_enabled = oversubscribed || thermal != ThermalProfile::Performance;
 
         let mut spins = 0u32;
         let cur_job = loop {
             if sh.shutdown.load(Ordering::Acquire) {
                 return;
             }
+            let idle = tid >= sh.active.load(Ordering::Relaxed);
             let j = sh.latest_job.load(Ordering::Acquire);
-            if j != 0 && j != last_seen {
+            if !idle && j != 0 && j != last_seen {
                 break j;
             }
-            if sh.sleeping.load(Ordering::Relaxed) && spins > park_spin_limit {
+            if idle || (sh.sleeping.load(Ordering::Relaxed) && spins > park_spin_limit) {
                 let guard = sh.park_lock.lock().unwrap_or_else(|e| e.into_inner());
                 if sh.shutdown.load(Ordering::Acquire) {
                     return;
                 }
+                let idle = tid >= sh.active.load(Ordering::Relaxed);
                 let j2 = sh.latest_job.load(Ordering::Acquire);
-                if j2 != 0 && j2 != last_seen {
+                if !idle && j2 != 0 && j2 != last_seen {
                     break j2;
                 }
-                if sh.sleeping.load(Ordering::Relaxed) {
+                if idle || sh.sleeping.load(Ordering::Relaxed) {
                     let _guard = sh.park_cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                 }
                 spins = 0;
@@ -475,6 +624,65 @@ impl Drop for SubCorePool {
         }
         for h in self.handles.drain(..) {
             let _ = h.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes `words` words on a made-up computer where a word takes `ms(threads, word)`; returns the
+    /// number of threads in use at the end and how many words were written with another number.
+    fn write(t: &mut Tuner, words: usize, ms: impl Fn(usize, usize) -> f64) -> (usize, usize) {
+        let mut used = Vec::new();
+        for w in 0..words {
+            let n = t.next();
+            t.record(ms(n, w));
+            used.push(n);
+        }
+        (t.best(), used.iter().filter(|&&n| n != t.best()).count())
+    }
+
+    /// Repeatable noise of up to +-`share`, with a long stall now and then.
+    fn noise(w: usize, share: f64) -> f64 {
+        let x = (w as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+        let stall = if x % 29 == 0 { 2.0 } else { 1.0 };
+        stall * (1.0 + share * ((x % 1000) as f64 / 500.0 - 1.0))
+    }
+
+    #[test]
+    fn tuner_keeps_the_fastest_number_of_threads() {
+        // All threads are fastest: stays there and spends few words on comparing.
+        let mut t = Tuner::new(8);
+        let (best, others) = write(&mut t, 1000, |n, w| (60.0 - n as f64) * noise(w, 0.05));
+        assert_eq!(best, 8);
+        assert!(others <= 60, "{others} of 1000 words with another number");
+        // Another program takes two threads: goes down, and back up when it ends.
+        assert_eq!(write(&mut t, 300, |n, w| if n > 6 { 90.0 } else { 70.0 } * noise(w, 0.05)).0, 6);
+        assert_eq!(write(&mut t, 700, |n, w| (60.0 - n as f64) * noise(w, 0.02)).0, 8);
+        // Busy for long, so that a word gets only 5% faster when the other program ends (Qwen3-8B on
+        // 4 threads): still back at all threads soon.
+        let mut t = Tuner::new(4);
+        assert_eq!(write(&mut t, 900, |n, w| if n > 3 { 275.0 } else { 258.0 } * noise(w, 0.02)).0, 3);
+        assert_eq!(write(&mut t, 110, |n, w| if n > 3 { 222.0 } else { 245.0 } * noise(w, 0.02)).0, 4);
+        // Twice as many threads as useful: reaches the lowest level.
+        assert_eq!(write(&mut Tuner::new(16), 300, |n, w| (50.0 + 3.0 * n as f64) * noise(w, 0.05)).0, 8);
+        assert_eq!(Tuner::new(1).next(), 1);
+    }
+
+    #[test]
+    fn pool_runs_every_item_with_any_number_of_active_threads() {
+        let pool = SubCorePool::new(8);
+        let _burst = pool.burst_guard(true);
+        for round in 0..400 {
+            let active = [8, 1, 6, 4, 3][round % 5];
+            pool.set_active(active);
+            let hits: Vec<AtomicUsize> = (0..97).map(|_| AtomicUsize::new(0)).collect();
+            pool.parallel_for(hits.len(), |_, i| {
+                hits[i].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1), "round {round}, {active} threads");
         }
     }
 }

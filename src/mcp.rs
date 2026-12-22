@@ -347,6 +347,7 @@ pub fn parse_json(input: &str) -> Result<JsonValue, String> {
 pub struct McpConfig {
     pub default_model: Option<String>,
     pub models_dir: Option<PathBuf>,
+    /// 0: found by the pool while writing.
     pub threads: usize,
     pub ctx_len: usize,
     pub ram_budget_mb: Option<usize>,
@@ -361,14 +362,10 @@ pub struct McpConfig {
 
 impl Default for McpConfig {
     fn default() -> Self {
-        let logical_cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        let threads = if logical_cpus >= 8 { 6 } else { logical_cpus };
         Self {
             default_model: None,
             models_dir: None,
-            threads,
+            threads: 0,
             ctx_len: 2048,
             ram_budget_mb: None,
             mode: EngineMode::Turbo,

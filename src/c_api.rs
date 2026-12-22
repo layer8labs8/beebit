@@ -86,7 +86,7 @@ pub extern "C" fn beebit_last_error() -> *const c_char {
 
 /// Loads a GGUF model from `model_path` (UTF-8, NUL-terminated).
 ///
-/// - `threads <= 0`: chooses default thread count (`6` on >=8 logical CPUs, else logical CPUs).
+/// - `threads <= 0`: the number of threads is found while writing (at most the logical CPUs).
 /// - `ctx_len <= 0`: defaults to `2048`.
 /// - `gpu_layers`: `-1` = `auto`, `0` = CPU only, `>= 9999` = `all`, `> 0` = exact layer count.
 ///
@@ -110,14 +110,8 @@ pub unsafe extern "C" fn beebit_load(
             return Err("model_path is empty".to_string());
         }
 
-        let n_threads = if threads <= 0 {
-            let cpus = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4);
-            if cpus >= 8 { 6 } else { cpus }
-        } else {
-            threads as usize
-        };
+        // 0: the pool finds the fastest number while writing.
+        let n_threads = threads.max(0) as usize;
         let max_ctx = if ctx_len <= 0 { 2048 } else { (ctx_len as usize).max(16) };
         let gpu_mode = if gpu_layers < 0 {
             GpuLayersMode::Auto

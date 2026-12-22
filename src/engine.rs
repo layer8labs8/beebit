@@ -3013,7 +3013,7 @@ impl Engine {
         }
 
         match &self.layers {
-            LayerBackend::InMemory(layers) => pool.step(1, || {
+            LayerBackend::InMemory(layers) => pool.step(1, self.moe_store.is_some(), || {
                 for (l_local, layer) in layers.iter().enumerate() {
                     self.run_layer_inmem(self.gpu_layers + l_local, layer, pos, kv, scratch, pool);
                 }
@@ -3755,7 +3755,7 @@ impl Engine {
         scratch: &mut DecodeScratch,
         pool: &SubCorePool,
     ) {
-        pool.step(tokens.len(), || self.batch_pass(layers, tokens, start_pos, kv, scratch, pool));
+        pool.step(tokens.len(), self.moe_store.is_some(), || self.batch_pass(layers, tokens, start_pos, kv, scratch, pool));
     }
 
     fn batch_pass(

@@ -374,12 +374,17 @@ impl SubCorePool {
 
     /// Runs one pass of the model over `words` tokens. A pool that chooses its number of threads
     /// learns from passes over one word, uses what it learned for a few words, and reads prompts
-    /// with all threads.
-    pub fn step<R>(&self, words: usize, f: impl FnOnce() -> R) -> R {
+    /// with all threads. It also uses all threads when `disk` says that the pass may read experts from
+    /// disk: the time of a word then says little about the threads.
+    pub fn step<R>(&self, words: usize, disk: bool, f: impl FnOnce() -> R) -> R {
         let Some(tuner) = &self.tuner else { return f() };
         let thermal = self.thermal_profile();
         if thermal != ThermalProfile::Performance {
             self.set_active(recommended_threads(thermal));
+            return f();
+        }
+        if disk {
+            self.set_active(self.n_threads);
             return f();
         }
         let lock = || tuner.lock().unwrap_or_else(|e| e.into_inner());

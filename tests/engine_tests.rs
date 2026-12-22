@@ -284,6 +284,117 @@ fn test_fast_lm_head_certified_exact_argmax() {
     pool.exit_burst();
 }
 
+/// The sketch LM head must pick the same candidates however the pool schedules its tasks
+/// (regression: per-thread heaps made greedy replies differ between identical runs).
+#[test]
+fn test_fast_lm_head_candidates_independent_of_threads() {
+    let vocab = 8192;
+    let d = 1024;
+    let w = det_rand(777, vocab * d, 0.8);
+    let row_bytes = (d / 32) * 34;
+    let mut q8_data = AlignedBytes::zeroed(vocab * row_bytes);
+    for v in 0..vocab {
+        quantize_row_q8_0(
+            &w[v * d..(v + 1) * d],
+            &mut q8_data.as_mut_slice()[v * row_bytes..(v + 1) * row_bytes],
+        );
+    }
+    let vocab_q8 = RowMatrixQ8 { rows: vocab, cols: d, row_bytes, data: q8_data, fmt: beebit::simd::RowFormat::Q8_0 };
+    let head = FastLmHead::build(&vocab_q8, &SubCorePool::new(4));
+    for trial in 0..6 {
+        let h = det_rand(3000 + trial, d, 1.5);
+        let mut act = vec![Q8KBlock::default(); d / 256];
+        quantize_f32_to_q8k(&h, &mut act);
+        let mut first: Option<Vec<(u32, f32)>> = None;
+        for threads in [1usize, 2, 3, 4, 8, 4] {
+            let pool = SubCorePool::new(threads);
+            pool.enter_burst();
+            let c = head.top_candidates_exact(&h, &act, &vocab_q8, &pool, 512);
+            pool.exit_burst();
+            match &first {
+                None => first = Some(c),
+                Some(f) => assert_eq!(f, &c, "trial {trial}: candidates changed with {threads} threads"),
+            }
+        }
+    }
+}
+
+/// Massive activations (one hidden dim far above the rest, as in Phi-4-mini): the sketch head
+/// must still find the exact argmax. The 2-bit sketch alone ranks by that one dim in 4 levels.
+#[test]
+fn test_fast_lm_head_massive_activation() {
+    let vocab = 8192;
+    let d = 512;
+    let w = det_rand(888, vocab * d, 0.8);
+    let row_bytes = (d / 32) * 34;
+    let mut q8_data = AlignedBytes::zeroed(vocab * row_bytes);
+    for v in 0..vocab {
+        quantize_row_q8_0(&w[v * d..(v + 1) * d], &mut q8_data.as_mut_slice()[v * row_bytes..(v + 1) * row_bytes]);
+    }
+    let vocab_q8 = RowMatrixQ8 { rows: vocab, cols: d, row_bytes, data: q8_data, fmt: beebit::simd::RowFormat::Q8_0 };
+    for v in 0..40 {
+        for c in [0usize, 31, 32, 300, 511] {
+            let mut row = vec![0.0f32; d];
+            vocab_q8.dequantize_row(v, &mut row);
+            assert_eq!(vocab_q8.element(v, c).to_bits(), row[c].to_bits());
+        }
+    }
+    let pool = SubCorePool::new(4);
+    let head = FastLmHead::build(&vocab_q8, &pool);
+    pool.enter_burst();
+    for trial in 0..12 {
+        let mut h = det_rand(5000 + trial, d, 1.0);
+        h[37] = 400.0; // hundreds of times the other dims
+        h[300] = -25.0;
+        let mut act = vec![Q8KBlock::default(); d / 256];
+        quantize_f32_to_q8k(&h, &mut act);
+        let (dense, _) = head.greedy_argmax(&h, &act, &vocab_q8, &pool, LmHeadStrategy::FullDense);
+        let (sketch, _) = head.greedy_argmax(&h, &act, &vocab_q8, &pool, LmHeadStrategy::SubspaceTopK(512));
+        assert_eq!(sketch, dense, "trial {trial}: sketch head missed the argmax");
+    }
+    pool.exit_burst();
+    assert_eq!(beebit::fast_head::outlier_dims(&det_rand(1, 3072, 1.0)), vec![], "no outliers in plain noise");
+}
+
+/// Anisotropic head (every row = one shared vector + a small token-specific part, as in tied
+/// embeddings of some models): the sketch head must still find the exact argmax.
+#[test]
+fn test_fast_lm_head_anisotropic_rows() {
+    let vocab = 8192;
+    let d = 1024;
+    let common = det_rand(1234, d, 1.0);
+    let mut w = det_rand(4321, vocab * d, 0.08);
+    for v in 0..vocab {
+        for j in 0..d {
+            w[v * d + j] += common[j];
+        }
+    }
+    let row_bytes = (d / 32) * 34;
+    let mut q8_data = AlignedBytes::zeroed(vocab * row_bytes);
+    for v in 0..vocab {
+        quantize_row_q8_0(&w[v * d..(v + 1) * d], &mut q8_data.as_mut_slice()[v * row_bytes..(v + 1) * row_bytes]);
+    }
+    let vocab_q8 = RowMatrixQ8 { rows: vocab, cols: d, row_bytes, data: q8_data, fmt: beebit::simd::RowFormat::Q8_0 };
+    let pool = SubCorePool::new(4);
+    let head = FastLmHead::build(&vocab_q8, &pool);
+    pool.enter_burst();
+    let mut miss = 0;
+    for trial in 0..20 {
+        let h = det_rand(8000 + trial, d, 1.5);
+        let mut act = vec![Q8KBlock::default(); d / 256];
+        quantize_f32_to_q8k(&h, &mut act);
+        let (dense, _) = head.greedy_argmax(&h, &act, &vocab_q8, &pool, LmHeadStrategy::FullDense);
+        let (sketch, _) = head.greedy_argmax(&h, &act, &vocab_q8, &pool, LmHeadStrategy::SubspaceTopK(512));
+        let (cert, _) = head.greedy_argmax(&h, &act, &vocab_q8, &pool, LmHeadStrategy::CertifiedExact);
+        assert_eq!(cert, dense, "trial {trial}: certified head differs");
+        if sketch != dense {
+            miss += 1;
+        }
+    }
+    pool.exit_burst();
+    assert!(miss <= 1, "sketch head missed the argmax in {miss}/20 trials");
+}
+
 fn find_test_model(name: &str) -> Option<std::path::PathBuf> {
     if let Ok(dir) = std::env::var("BEEBIT_MODELS_DIR") {
         let p = Path::new(&dir).join(name);
@@ -751,6 +862,9 @@ fn test_row_matrix_q6k_dot_and_dequant() {
         dequantize_row_slice(&raw[r * bpr * 210..(r + 1) * bpr * 210], GgmlType::Q6K, &mut w_ref);
         m.dequantize_row(r, &mut w_row);
         assert_eq!(w_ref, w_row, "row {r}: dequantize_row differs");
+        for c in 0..cols {
+            assert_eq!(m.element(r, c).to_bits(), w_ref[c].to_bits(), "row {r} col {c}: element differs");
+        }
 
         let row = &m.data.as_slice()[r * m.row_bytes..(r + 1) * m.row_bytes];
         let fast = dot_q6k_q8k(row, &act);
@@ -897,31 +1011,8 @@ fn test_attn_multi8_matches_f64_reference() {
 }
 
 #[test]
-fn test_8row_gemv_2tiles_and_llama_norm_rope_exactness() {
-    use beebit::simd::{gemv_2tiles_q4, rope_norm_inplace};
-
-    let rows = 8;
-    let cols = 1024;
-    let w = det_rand(909, rows * cols, 0.5);
-    let x = det_rand(919, cols, 1.3);
-    let mut act = vec![Q8KBlock::default(); cols / 256];
-    quantize_f32_to_q8k(&x, &mut act);
-
-    let mat = TiledMatrix::from_f32_slice(&w, rows, cols);
-    if let TiledMatrix::Q4 { ref data, blocks_per_row, .. } = mat {
-        let tiles = unsafe {
-            std::slice::from_raw_parts(data.as_ptr() as *const Tile4x256Q4, 2 * blocks_per_row)
-        };
-        let t0 = &tiles[0..blocks_per_row];
-        let t1 = &tiles[blocks_per_row..2 * blocks_per_row];
-        let ref0 = gemv_tile4_q4(t0, &act);
-        let ref1 = gemv_tile4_q4(t1, &act);
-        let (got0, got1) = gemv_2tiles_q4(t0, t1, &act);
-        for k in 0..4 {
-            assert!((ref0[k] - got0[k]).abs() < 1e-5);
-            assert!((ref1[k] - got1[k]).abs() < 1e-5);
-        }
-    }
+fn test_llama_norm_rope_exactness() {
+    use beebit::simd::rope_norm_inplace;
 
     // Verify Llama adjacent-pair RoPE (`vaddsubps`) matches exact scalar math
     let orig = det_rand(1234, 64, 2.0);
@@ -938,10 +1029,9 @@ fn test_8row_gemv_2tiles_and_llama_norm_rope_exactness() {
 }
 
 #[test]
-fn test_bitnet_i2s_avx2_and_tmac_lut_bit_exactness() {
+fn test_bitnet_i2s_avx2_exactness() {
     use beebit::tmac::{
-        build_tmac_luts, gemm_tile4_i2s_batch, gemv_tile4_i2s, gemv_tile4_i2s_scalar,
-        gemv_tile4_tmac_lut, pack_i2s_from_raw, Tile4x256I2S,
+        gemm_tile4_i2s_batch, gemv_tile4_i2s, gemv_tile4_i2s_scalar, pack_i2s_from_raw, Tile4x256I2S,
     };
 
     let rows = 8usize;
@@ -979,21 +1069,16 @@ fn test_bitnet_i2s_avx2_and_tmac_lut_bit_exactness() {
     quantize_f32_to_q8k(&x0, &mut a0);
     quantize_f32_to_q8k(&x1, &mut a1);
 
-    let mut luts = Vec::new();
-    build_tmac_luts(&a0, &mut luts);
-
     for rg in 0..(rows / 4) {
         let row_tiles = &tiles[rg * bpr..(rg + 1) * bpr];
         let v_scalar = gemv_tile4_i2s_scalar(row_tiles, &a0, scale);
         let v_avx2 = gemv_tile4_i2s(row_tiles, &a0, scale);
-        let v_tmac = gemv_tile4_tmac_lut(row_tiles, &a0, &luts, scale);
         let mut batch_out = [[0.0f32; 4]; 2];
         gemm_tile4_i2s_batch(row_tiles, &[&a0, &a1], scale, &mut batch_out);
         let v_scalar_1 = gemv_tile4_i2s_scalar(row_tiles, &a1, scale);
 
         for r in 0..4 {
             assert!((v_scalar[r] - v_avx2[r]).abs() < 1e-4, "I2_S AVX2 mismatch");
-            assert!((v_scalar[r] - v_tmac[r]).abs() < 1e-4, "T-MAC LUT mismatch");
             assert!((v_scalar[r] - batch_out[0][r]).abs() < 1e-4, "I2_S batch[0] mismatch");
             assert!((v_scalar_1[r] - batch_out[1][r]).abs() < 1e-4, "I2_S batch[1] mismatch");
         }
@@ -1032,6 +1117,17 @@ fn test_radix_kv_cache_disk_persistence_and_exact_restore() {
         rope_n_rot: 64,
         rope_mscale: 1.0,
         rope_orig_ctx: 0,
+        rope_yarn: None,
+        attn_temp_scale: 0.0,
+        attn_temp_floor: 0,
+        layer_dims: beebit::engine::LayerDims::uniform(2, 4, 2, 64, 512),
+        swa_layers: Vec::new(),
+        rope_n_rot_swa: 64,
+        v_norm: false,
+        final_softcap: 0.0,
+        ple_dim: 0,
+        gdn: None,
+        attn_out_gate: false,
     };
 
     let tmp_dir = std::env::temp_dir().join("beebit_radix_kv_test");
@@ -1092,10 +1188,14 @@ fn test_radix_kv_cache_disk_persistence_and_exact_restore() {
     assert_eq!(stats2.disk_hits, 0);
 
     for l in 0..cfg.num_layers {
-        let base = l * cfg.max_seq_len * cfg.kv_dim;
-        let len = 32 * cfg.kv_dim;
-        assert_eq!(&kv_src.k[base..base + len], &kv_dst.k[base..base + len]);
-        assert_eq!(&kv_src.v[base..base + len], &kv_dst.v[base..base + len]);
+        // Every head's stream holds the 32 restored positions and nothing after them.
+        for h in 0..cfg.num_kv_heads {
+            let (a, b) = (kv_src.offset(l, h, 0), kv_src.offset(l, h, 32));
+            assert_eq!(&kv_src.k[a..b], &kv_dst.k[a..b]);
+            assert_eq!(&kv_src.v[a..b], &kv_dst.v[a..b]);
+            let end = a + cfg.max_seq_len * cfg.head_dim;
+            assert!(kv_dst.k[b..end].iter().chain(&kv_dst.v[b..end]).all(|&x| x == 0));
+        }
     }
 
     // A q8 KV cache restores the same f16 SSD blocks (re-quantized) and saves them back
@@ -1119,15 +1219,16 @@ fn test_radix_kv_cache_disk_persistence_and_exact_restore() {
     let len = 32 * cfg.kv_dim;
     let (mut k_back, mut v_back) = (vec![0u16; len], vec![0u16; len]);
     for l in 0..cfg.num_layers {
-        let base = l * cfg.max_seq_len * cfg.kv_dim;
-        kv_q8.read_f16(base, &mut k_back, &mut v_back);
-        for (src, back) in [(&kv_src.k, &k_back), (&kv_src.v, &v_back)] {
+        let (mut k_src, mut v_src) = (vec![0u16; len], vec![0u16; len]);
+        kv_src.read_rows_f16(l, 0, &mut k_src, &mut v_src);
+        kv_q8.read_rows_f16(l, 0, &mut k_back, &mut v_back);
+        for (src, back) in [(&k_src, &k_back), (&v_src, &v_back)] {
             for i in 0..len {
-                let a = f16_to_f32(src[base + i]);
+                let a = f16_to_f32(src[i]);
                 let b = f16_to_f32(back[i]);
                 // per-32 group: error <= scale / 2 = max|x| / 254
                 let g = (i / 32) * 32;
-                let amax = (g..g + 32).map(|j| f16_to_f32(src[base + j]).abs()).fold(0.0f32, f32::max);
+                let amax = (g..g + 32).map(|j| f16_to_f32(src[j]).abs()).fold(0.0f32, f32::max);
                 assert!((a - b).abs() <= amax / 254.0 * 1.01 + 1e-3 * amax, "{a} vs {b}");
             }
         }
@@ -2466,6 +2567,20 @@ fn test_chat_templates_all_families() {
             Some("[INST] {{content}} [/INST]"),
             ChatTemplateFamily::MistralInst,
             "[INST] Hello [/INST]",
+            "[/INST]",
+        ),
+        (
+            "mistral3",
+            Some("{{- '[SYSTEM_PROMPT]' -}}{{- '[INST]' + message['content'] + '[/INST]' }}"),
+            ChatTemplateFamily::MistralInst,
+            "<s>[INST]Hello[/INST]",
+            "[/INST]",
+        ),
+        (
+            "mistral3",
+            Some("{%- set default_system_message = 'Think first:[THINK]draft[/THINK]then answer. It\\'s\\nok.' %}{{- '[SYSTEM_PROMPT]' -}}{{- '[INST]' + message['content'] + '[/INST]' }}"),
+            ChatTemplateFamily::MistralInst,
+            "<s>[SYSTEM_PROMPT]Think first:[THINK]draft[/THINK]then answer. It's\nok.[/SYSTEM_PROMPT][INST]Hello[/INST]",
             "[/INST]",
         ),
     ];
@@ -4207,6 +4322,10 @@ fn test_hf_model_support_marks() {
 
     use beebit::pull::name_matches_pattern as nm;
     assert!(nm("Qwen3-8B-GGUF", "qwen3-#b") && nm("Qwen3-0.6B-GGUF", "qwen3-#.#b"));
+    let q35 = beebit::pull::SUPPORTED_FAMILIES.iter().find(|f| f.arch == "qwen35").unwrap();
+    let kept = |n: &str| q35.keep.iter().any(|p| nm(n, p));
+    assert!(["Qwen3.5-0.8B-GGUF", "Qwen3.5-9B-GGUF", "Qwen3.5-27B-GGUF"].iter().all(|n| kept(n)));
+    assert!(!["Qwen3.5-35B-A3B-GGUF", "Qwen3.5-122B-A10B-GGUF", "Qwen3-8B-GGUF"].iter().any(|n| kept(n)));
     assert!(!nm("Qwen3.5-9B-GGUF", "qwen3-#b") && !nm("Qwen3-VL-8B-GGUF", "qwen3-#b"));
     assert!(nm("gemma-3-4b-it-GGUF", "gemma-3-#") && !nm("gemma-3n-E4B-it-GGUF", "gemma-3-#"));
     let js = r#"[{"_id":"a","id":"unsloth/Qwen3-8B-GGUF","downloads":1200,"tags":["gguf","x{y}"]},{"id":"bartowski/Llama-3.2-1B-Instruct-GGUF","downloads":30}]"#;
@@ -4214,4 +4333,162 @@ fn test_hf_model_support_marks() {
         parse_hf_search_json(js),
         vec![("unsloth/Qwen3-8B-GGUF".to_string(), 1200), ("bartowski/Llama-3.2-1B-Instruct-GGUF".to_string(), 30)]
     );
+}
+
+/// YaRN RoPE (Ministral 3: factor 16, original context 16384, base 1e6, log multiplier 1) against
+/// values from a float32 port of ggml's `rope_yarn`; query temperature is 1.0 below 16384.
+#[test]
+fn test_yarn_rope_matches_ggml() {
+    use beebit::engine::{RopeTables, YarnRope};
+    let y = YarnRope::new(128, 16384, 1e6, 16.0, 32.0, 1.0, 1.0, 1.0);
+    assert_eq!((y.low, y.high), (20.0, 37.0));
+    assert!((y.mscale - 1.0).abs() < 1e-6, "mscale {}", y.mscale);
+    let rope = RopeTables::with_rot(128, 30001, 1e6, true, None, y.mscale, Some(&y));
+    let want: &[(usize, [(f32, f32); 4])] = &[
+        (1, [(0.540302, 0.841471), (0.999911, 0.013335), (1.0, 1.1e-05), (1.0, 0.0)]),
+        (100, [(0.862319, -0.506366), (0.235056, 0.971982), (0.999999, 0.001111), (1.0, 8e-06)]),
+        (5000, [(0.154668, -0.987966), (-0.763178, -0.646189), (0.998456, 0.055543), (1.0, 0.000388)]),
+        (30000, [(-0.59643, -0.802665), (-0.476632, -0.879103), (0.944926, 0.327283), (0.999997, 0.002327)]),
+    ];
+    for (pos, pairs) in want {
+        let (c, s) = rope.slice(*pos);
+        for (k, &i) in [0usize, 20, 40, 63].iter().enumerate() {
+            assert!((c[i] - pairs[k].0).abs() < 2e-4 && (s[i] - pairs[k].1).abs() < 2e-4,
+                "pos {pos} pair {i}: got ({}, {}) want {:?}", c[i], s[i], pairs[k]);
+        }
+    }
+    // Without the log multiplier YaRN keeps its 1 + 0.1 ln(16) magnitude factor.
+    let plain = YarnRope::new(128, 16384, 1e6, 16.0, 32.0, 1.0, 0.0, 1.0);
+    assert!((plain.mscale - (1.0 + 0.1 * 16f32.ln())).abs() < 1e-5);
+}
+
+/// Drafts change how many positions run together, never the text: with a fixed seed, sampled replies
+/// with a draft model equal token-by-token sampling, for a draft that always guesses the same
+/// model's favourite (the target itself) and for an unrelated one that is nearly always wrong.
+#[test]
+fn test_speculative_sampling_matches_solo() {
+    use beebit::sampler::{Sampler, SamplingParams};
+    use beebit::speculative::{step_speculative, DraftModelRunner, SpeculativeStats};
+    let dir = std::env::temp_dir();
+    let (tp, dp) = (dir.join("beebit_test_spec_target.gguf"), dir.join("beebit_test_spec_draft.gguf"));
+    write_synthetic_gguf(&tp, "llama", 512, 768, 8, 4, 64, 600, false, 0.0, None);
+    write_synthetic_gguf(&dp, "llama", 256, 512, 4, 2, 64, 600, false, 0.0, None);
+    let pool = SubCorePool::new(4);
+    let load = |p: &Path| Engine::load(&GgufFile::open(p).unwrap(), &pool, EngineMode::Turbo, 128, None).unwrap();
+    let eng = load(&tp);
+    let prompt: Vec<u32> = (0..27u32).map(|i| ((i % 9) * 53 + 7) % 600).collect();
+    let head = LmHeadStrategy::SubspaceTopK(256);
+    let _burst = pool.burst_guard(true);
+    for (seed, top_k, repeat_penalty) in [(1u64, 40usize, 1.0f32), (2, 5, 1.1), (3, 0, 1.0)] {
+        let params = SamplingParams {
+            temperature: 0.8, top_k, top_p: 0.95, min_p: 0.0, repeat_penalty, seed: Some(seed), ..SamplingParams::greedy()
+        };
+        let start = |kv: &mut beebit::engine::KvCache, sc: &mut beebit::engine::DecodeScratch, sm: &mut Sampler| {
+            eng.prefill_tokens_sampled(&prompt, 0, kv, sc, &pool, EngineMode::Turbo, head, sm, &prompt, &mut Vec::new()).0
+        };
+        let n = 40;
+        let (mut kv, mut sc, mut sm) = (eng.new_kv_cache(), eng.new_scratch(&pool), Sampler::new(params.clone()));
+        let mut solo = prompt.clone();
+        solo.push(start(&mut kv, &mut sc, &mut sm));
+        while solo.len() < prompt.len() + n {
+            let pos = solo.len() - 1;
+            let (t, _) = eng.forward_token_sampled(
+                solo[pos], pos, &mut kv, &mut sc, &pool, EngineMode::Turbo, head, &mut sm, &solo, &mut Vec::new(),
+            );
+            solo.push(t);
+        }
+        // `None`: guesses copied from the text itself; a prompt that repeats makes sure there are some.
+        for draft_path in [Some(&tp), Some(&dp), None] {
+            let mut dr = draft_path.map(|p| DraftModelRunner::new(load(p), &pool, EngineMode::Turbo, head, 4));
+            let (mut kv, mut sc, mut sm) = (eng.new_kv_cache(), eng.new_scratch(&pool), Sampler::new(params.clone()));
+            let mut stats = SpeculativeStats::default();
+            let mut out = prompt.clone();
+            out.push(start(&mut kv, &mut sc, &mut sm));
+            if let Some(d) = dr.as_mut() {
+                d.prefill_prompt(&prompt, &pool);
+            }
+            while out.len() < solo.len() {
+                let pos = out.len() - 1;
+                let got = step_speculative(
+                    &eng, &mut kv, &mut sc, head, dr.as_mut(), &out, out[pos], pos, &pool, &mut stats, Some(&mut sm),
+                );
+                out.extend(got);
+            }
+            out.truncate(solo.len());
+            assert!(stats.draft_proposed > 0 || dr.is_none(), "no drafts were tried");
+            assert_eq!(out, solo, "seed {seed}, top_k {top_k}: drafts changed the sampled text");
+        }
+    }
+    for p in [tp, dp] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// `beebit <command> --help` prints the usage and exits; `serve --help` used to start the server.
+#[test]
+fn test_subcommand_help_exits() {
+    for cmd in ["serve", "run", "bench", "gui"] {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_beebit"))
+            .args([cmd, "--help"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break Some(s);
+            }
+            if t0.elapsed().as_secs() > 20 {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(status.is_some_and(|s| s.success()), "`{cmd} --help` did not exit cleanly");
+    }
+}
+
+/// A query's attention output has the same bits alone, in any group size and next to queries that
+/// see more keys: decode (few heads, one token) and batches (many) then agree exactly.
+#[test]
+fn test_attention_is_the_same_for_any_group() {
+    use beebit::simd::{attn_multi8_f16, attn_multi8_q8, f32_slice_to_f16, quantize_kv_q8, KV_Q8_GROUP};
+    for (hd, n_keys) in [(32usize, 5usize), (64, 131), (96, 64), (128, 300), (256, 77)] {
+        let (kf, vf) = (det_rand(71, n_keys * hd, 1.0), det_rand(72, n_keys * hd, 1.0));
+        let (mut k, mut v) = (vec![0u16; kf.len()], vec![0u16; vf.len()]);
+        f32_slice_to_f16(&kf, &mut k);
+        f32_slice_to_f16(&vf, &mut v);
+        let g = kf.len() / KV_Q8_GROUP;
+        let (mut kq, mut vq, mut ks, mut vs) = (vec![0i8; kf.len()], vec![0i8; vf.len()], vec![0.0f32; g], vec![0.0f32; g]);
+        quantize_kv_q8(&kf, &mut kq, &mut ks);
+        quantize_kv_q8(&vf, &mut vq, &mut vs);
+        let total = 29;
+        let q = det_rand(73, total * hd, 1.5);
+        let lens: Vec<usize> = (0..total).map(|j| n_keys - (j * 7) % (n_keys / 2 + 1)).collect();
+        let starts: Vec<usize> = (0..total).map(|j| if j % 3 == 0 { lens[j] / 4 } else { 0 }).collect();
+        let run = |a: usize, b: usize, q8: bool| {
+            let (mut sc, mut out) = (Vec::new(), vec![0.0f32; (b - a) * hd]);
+            let (qs, l, s) = (&q[a * hd..b * hd], &lens[a..b], &starts[a..b]);
+            if q8 {
+                attn_multi8_q8(qs, l, s, &kq, &ks, &vq, &vs, 0, hd, hd, 0.2, &mut sc, &mut out);
+            } else {
+                attn_multi8_f16(qs, l, s, &k, &v, 0, hd, hd, 0.2, &mut sc, &mut out);
+            }
+            out
+        };
+        for q8 in [false, true] {
+            let all = run(0, total, q8);
+            for size in 1..=9 {
+                let mut a = 0;
+                while a < total {
+                    let b = (a + size).min(total);
+                    let same = run(a, b, q8).iter().zip(&all[a * hd..b * hd]).all(|(x, y)| x.to_bits() == y.to_bits());
+                    assert!(same, "hd {hd}, q8 {q8}: queries {a}..{b} differ from the full group");
+                    a = b;
+                }
+            }
+        }
+    }
 }

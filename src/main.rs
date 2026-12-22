@@ -25,7 +25,7 @@ use beebit::sampler::{Sampler, SamplingParams};
 use beebit::server::{
     run_server_with_listener, DynamicModelConfig, ServerSecurity, ServerState,
 };
-use beebit::speculative::{step_lossless_speculative, DraftModelRunner, SpeculativeStats};
+use beebit::speculative::{can_speculate, check_draft_model, step_speculative, DraftModelRunner, SpeculativeStats};
 use beebit::threadpool::{recommended_threads, SubCorePool, ThermalProfile};
 use beebit::tokenizer::{BpeTokenizer, Utf8Stream};
 use beebit::tui::{run_tui, TuiConfig};
@@ -222,6 +222,11 @@ fn main() {
     }
 
     let subcmd = args[1].as_str();
+    // `beebit serve --help` must not start a server (`pull` prints its own list).
+    if args.get(2).is_some_and(|a| a == "--help" || a == "-h") && !matches!(subcmd, "pull" | "download") {
+        print_usage();
+        return;
+    }
     match subcmd {
         "pull" | "download" => cmd_pull(&args[2..]),
         "gpu" | "gpus" => cmd_gpu(),
@@ -878,6 +883,8 @@ fn cmd_run(args: &[String]) {
             t_d.elapsed().as_secs_f64() * 1000.0,
             opts.draft_k
         );
+        let d_tok = or_die(BpeTokenizer::from_gguf(&d_gguf), "Failed to load draft tokenizer");
+        or_die(check_draft_model(&d_eng, &d_tok, &tokenizer), "Cannot use this draft model");
         DraftModelRunner::new(
             d_eng,
             &pool,
@@ -1110,7 +1117,8 @@ fn run_generation_turn(
         engine.sync_kv_range_from_gpu(kv, cached_tokens, prompt_tokens.len());
         rkv.store_prefix(prompt_tokens, cached_tokens, kv);
     }
-    let is_spec = is_greedy && (matches!(engine_mode, EngineMode::Speculative) || draft_runner.is_some());
+    let opted_in = matches!(engine_mode, EngineMode::Speculative) || draft_runner.is_some();
+    let is_spec = can_speculate(engine, is_greedy, opted_in);
     if is_spec {
         if let Some(ref mut dr) = draft_runner {
             dr.prefill_prompt(prompt_tokens, pool);
@@ -1142,7 +1150,7 @@ fn run_generation_turn(
 
     while generated < n_predict && pos + 1 < ctx_len {
         if is_spec && pos + 8 < ctx_len {
-            let accepted = step_lossless_speculative(
+            let accepted = step_speculative(
                 engine,
                 kv,
                 scratch,
@@ -1153,6 +1161,7 @@ fn run_generation_turn(
                 pos,
                 pool,
                 &mut spec_stats,
+                (!is_greedy).then_some(&mut sampler),
             );
             let mut hit_stop = false;
             for &tok in &accepted {
@@ -1234,7 +1243,7 @@ fn run_generation_turn(
     } else {
         String::new()
     };
-    let spec_note = if is_spec && spec_stats.verify_steps > 0 {
+    let spec_note = if is_spec && spec_stats.draft_proposed > 0 {
         format!(
             " | Speculative: {:.2} tok/step ({}/{} accepted, {:.1}%, {} lookup hits)",
             spec_stats.tokens_per_step(),
@@ -1630,6 +1639,8 @@ fn build_server_state(opts: CliOpts) -> (ServerState, String, u16) {
             Engine::load(&d_gguf, &pool, EngineMode::Turbo, opts.ctx_len, None),
             "Failed to load draft engine",
         );
+        let d_tok = or_die(BpeTokenizer::from_gguf(&d_gguf), "Failed to load draft tokenizer");
+        or_die(check_draft_model(&d_eng, &d_tok, &tokenizer), "Cannot use this draft model");
         DraftModelRunner::new(
             d_eng,
             &pool,

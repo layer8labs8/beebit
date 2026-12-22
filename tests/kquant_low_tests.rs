@@ -2,7 +2,7 @@
 //! llama.cpp does. Checked against an f64 reference, scalar against SIMD, and batch against decode.
 
 use beebit::gguf::{dequantize_row_slice, f32_to_f16, GgmlType};
-use beebit::simd::{quantize_f32_to_q8k, Q8KBlock, TiledMatrix};
+use beebit::simd::{iq_unpacked_tile_bytes, quantize_f32_to_q8k, Q8KBlock, TiledMatrix};
 
 /// Deterministic pseudo-random bytes.
 fn bytes(n: usize, seed: u64) -> Vec<u8> {
@@ -46,9 +46,34 @@ fn reference(raw_row: &[u8], dtype: GgmlType, act: &[Q8KBlock], cols: usize) -> 
 }
 
 fn check(dtype: GgmlType) {
-    let (rows, cols, b) = (8usize, 768usize, 5usize);
+    let (rows, cols) = (8usize, 768usize);
     let raw = rows_raw(dtype, rows, cols);
-    let m = TiledMatrix::from_gguf_raw(&raw, dtype, rows, cols, false);
+    let packed = match dtype {
+        GgmlType::IQ2XXS => TiledMatrix::pack_iq2_tiles_from_raw::<0, 64>(&raw, rows, cols),
+        GgmlType::IQ2XS => TiledMatrix::pack_iq2_tiles_from_raw::<1, 72>(&raw, rows, cols),
+        GgmlType::IQ2S => TiledMatrix::pack_iq2_tiles_from_raw::<2, 80>(&raw, rows, cols),
+        GgmlType::IQ3XXS => TiledMatrix::pack_iq3_tiles_from_raw::<false>(&raw, rows, cols),
+        GgmlType::IQ3S => TiledMatrix::pack_iq3_tiles_from_raw::<true>(&raw, rows, cols),
+        _ => TiledMatrix::from_gguf_raw(&raw, dtype, rows, cols, false),
+    };
+    let want = check_matrix(&packed, dtype, &raw);
+    // The unpacked `IQ2`/`IQ3` layout must give the same output bits.
+    let unpacked = match dtype {
+        GgmlType::IQ2XXS => TiledMatrix::unpack_iq2_from_raw::<0>(&raw, rows, cols),
+        GgmlType::IQ2XS => TiledMatrix::unpack_iq2_from_raw::<1>(&raw, rows, cols),
+        GgmlType::IQ2S => TiledMatrix::unpack_iq2_from_raw::<2>(&raw, rows, cols),
+        GgmlType::IQ3XXS => TiledMatrix::unpack_iq3_from_raw::<false>(&raw, rows, cols),
+        GgmlType::IQ3S => TiledMatrix::unpack_iq3_from_raw::<true>(&raw, rows, cols),
+        _ => return,
+    };
+    assert!(iq_unpacked_tile_bytes(dtype) > 0);
+    assert_eq!(check_matrix(&unpacked, dtype, &raw), want, "{dtype:?}: unpacked layout changed the output bits");
+}
+
+/// Checks `m` (8 x 768) against the reference and returns the decode output bits.
+fn check_matrix(m: &TiledMatrix, dtype: GgmlType, raw: &[u8]) -> Vec<u32> {
+    let (rows, cols, b) = (8usize, 768usize, 5usize);
+    let mut bits = Vec::new();
     let bpr = cols / 256;
     let row_bytes = raw.len() / rows;
     let acts: Vec<Vec<Q8KBlock>> = (0..b)
@@ -80,9 +105,11 @@ fn check(dtype: GgmlType) {
                 assert!((v[k] as f64 - want).abs() <= 1e-4 * want.abs().max(1.0), "{dtype:?} row {r}: {} vs {want}", v[k]);
                 assert_eq!(v[k].to_bits(), sc[k].to_bits(), "{dtype:?} row {r}: SIMD differs from scalar");
                 assert_eq!(v[k].to_bits(), out[rg * b + bi][k].to_bits(), "{dtype:?} row {r}: batch differs from decode");
+                bits.push(v[k].to_bits());
             }
         }
     }
+    bits
 }
 
 #[test]

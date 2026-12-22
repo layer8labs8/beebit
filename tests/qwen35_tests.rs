@@ -1,0 +1,418 @@
+//! Qwen3.5 on a small synthetic model: Gated DeltaNet layers (convolution, L2-normed q/k, gated
+//! delta rule with more value heads than key heads, gated output norm) between attention layers
+//! with an output gate and partial RoPE. The engine is checked against a plain f32 reference
+//! written from llama.cpp's `qwen35.cpp` and its CPU ops, and decode against prefill.
+
+use beebit::engine::{Engine, EngineMode};
+use beebit::gguf::GgufFile;
+use beebit::threadpool::SubCorePool;
+use std::fs::File;
+use std::io::Write;
+use std::path::Path;
+
+fn det_rand(seed: u64, n: usize, scale: f32) -> Vec<f32> {
+    let mut s = seed ^ 0xA5A5_5A5A_F0F0_0F0Fu64;
+    (0..n)
+        .map(|_| {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            let u = (s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        })
+        .collect()
+}
+
+const D: usize = 256;
+const N_LAYERS: usize = 4;
+const INTERVAL: usize = 2; // layers 1 and 3 attend, 0 and 2 are Gated DeltaNet
+const FFN: usize = 256;
+const N_HEADS: usize = 4;
+const N_KV: usize = 2;
+const HD: usize = 64;
+const N_ROT: usize = 32;
+const THETA: f64 = 10_000.0;
+const CONV_K: usize = 4;
+const DS: usize = 64; // state size: key and value head size
+const NK: usize = 2;
+const NV: usize = 4;
+const VOCAB: usize = 300;
+const EPS: f32 = 1e-6;
+
+const KEY_DIM: usize = DS * NK;
+const VALUE_DIM: usize = DS * NV;
+const CONV_DIM: usize = 2 * KEY_DIM + VALUE_DIM;
+
+fn recurrent(l: usize) -> bool {
+    (l + 1) % INTERVAL != 0
+}
+
+struct Model {
+    t: Vec<(String, Vec<u64>, Vec<f32>)>,
+}
+
+impl Model {
+    fn new() -> Self {
+        let mut t: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
+        let mut seed = 1u64;
+        let mut rnd = |n: usize, s: f32| {
+            seed += 1;
+            det_rand(seed, n, s)
+        };
+        let norm = |n: usize, seed: u64| det_rand(seed, n, 0.3).into_iter().map(|v| 1.0 + v).collect::<Vec<f32>>();
+        t.push(("token_embd.weight".into(), vec![D as u64, VOCAB as u64], rnd(VOCAB * D, 0.5)));
+        t.push(("output_norm.weight".into(), vec![D as u64], norm(D, 900)));
+        for l in 0..N_LAYERS {
+            let b = |s: &str| format!("blk.{l}.{s}");
+            t.push((b("attn_norm.weight"), vec![D as u64], norm(D, 100 + l as u64)));
+            t.push((b("post_attention_norm.weight"), vec![D as u64], norm(D, 200 + l as u64)));
+            if recurrent(l) {
+                t.push((b("attn_qkv.weight"), vec![D as u64, CONV_DIM as u64], rnd(CONV_DIM * D, 0.1)));
+                t.push((b("attn_gate.weight"), vec![D as u64, VALUE_DIM as u64], rnd(VALUE_DIM * D, 0.1)));
+                t.push((b("ssm_alpha.weight"), vec![D as u64, NV as u64], rnd(NV * D, 0.1)));
+                t.push((b("ssm_beta.weight"), vec![D as u64, NV as u64], rnd(NV * D, 0.1)));
+                t.push((b("ssm_conv1d.weight"), vec![CONV_K as u64, CONV_DIM as u64], rnd(CONV_DIM * CONV_K, 0.5)));
+                t.push((b("ssm_dt.bias"), vec![NV as u64], rnd(NV, 1.0)));
+                let a: Vec<f32> = rnd(NV, 1.0).into_iter().map(|v| -(v.exp())).collect();
+                t.push((b("ssm_a"), vec![NV as u64], a));
+                t.push((b("ssm_norm.weight"), vec![DS as u64], norm(DS, 300 + l as u64)));
+                t.push((b("ssm_out.weight"), vec![VALUE_DIM as u64, D as u64], rnd(D * VALUE_DIM, 0.1)));
+            } else {
+                t.push((b("attn_q.weight"), vec![D as u64, (2 * N_HEADS * HD) as u64], rnd(2 * N_HEADS * HD * D, 0.1)));
+                t.push((b("attn_k.weight"), vec![D as u64, (N_KV * HD) as u64], rnd(N_KV * HD * D, 0.1)));
+                t.push((b("attn_v.weight"), vec![D as u64, (N_KV * HD) as u64], rnd(N_KV * HD * D, 0.1)));
+                t.push((b("attn_q_norm.weight"), vec![HD as u64], norm(HD, 400 + l as u64)));
+                t.push((b("attn_k_norm.weight"), vec![HD as u64], norm(HD, 500 + l as u64)));
+                t.push((b("attn_output.weight"), vec![(N_HEADS * HD) as u64, D as u64], rnd(D * N_HEADS * HD, 0.1)));
+            }
+            t.push((b("ffn_gate.weight"), vec![D as u64, FFN as u64], rnd(FFN * D, 0.1)));
+            t.push((b("ffn_up.weight"), vec![D as u64, FFN as u64], rnd(FFN * D, 0.1)));
+            t.push((b("ffn_down.weight"), vec![FFN as u64, D as u64], rnd(D * FFN, 0.1)));
+        }
+        Self { t }
+    }
+
+    fn get(&self, name: &str) -> &[f32] {
+        &self.t.iter().find(|(n, _, _)| n == name).unwrap_or_else(|| panic!("no {name}")).2
+    }
+
+    fn matvec(&self, name: &str, x: &[f32], rows: usize) -> Vec<f32> {
+        let w = self.get(name);
+        let cols = x.len();
+        assert_eq!(w.len(), rows * cols, "{name}");
+        (0..rows).map(|r| (0..cols).map(|c| w[r * cols + c] as f64 * x[c] as f64).sum::<f64>() as f32).collect()
+    }
+
+    fn write(&self, path: &Path) {
+        fn u32_(b: &mut Vec<u8>, v: u32) {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        fn u64_(b: &mut Vec<u8>, v: u64) {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        fn s_(b: &mut Vec<u8>, s: &str) {
+            u64_(b, s.len() as u64);
+            b.extend_from_slice(s.as_bytes());
+        }
+        let u32s: [(&str, u32); 14] = [
+            ("embedding_length", D as u32),
+            ("feed_forward_length", FFN as u32),
+            ("block_count", N_LAYERS as u32),
+            ("attention.head_count", N_HEADS as u32),
+            ("attention.head_count_kv", N_KV as u32),
+            ("attention.key_length", HD as u32),
+            ("attention.value_length", HD as u32),
+            ("rope.dimension_count", N_ROT as u32),
+            ("ssm.conv_kernel", CONV_K as u32),
+            ("ssm.state_size", DS as u32),
+            ("ssm.group_count", NK as u32),
+            ("ssm.time_step_rank", NV as u32),
+            ("ssm.inner_size", VALUE_DIM as u32),
+            ("full_attention_interval", INTERVAL as u32),
+        ];
+        let f32s: [(&str, f32); 2] = [("rope.freq_base", THETA as f32), ("attention.layer_norm_rms_epsilon", EPS)];
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        u32_(&mut buf, 3);
+        u64_(&mut buf, self.t.len() as u64);
+        u64_(&mut buf, (1 + u32s.len() + f32s.len()) as u64);
+        s_(&mut buf, "general.architecture");
+        u32_(&mut buf, 8);
+        s_(&mut buf, "qwen35");
+        for (k, v) in u32s {
+            s_(&mut buf, &format!("qwen35.{k}"));
+            u32_(&mut buf, 4);
+            u32_(&mut buf, v);
+        }
+        for (k, v) in f32s {
+            s_(&mut buf, &format!("qwen35.{k}"));
+            u32_(&mut buf, 6);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut off = 0u64;
+        for (name, dims, v) in &self.t {
+            s_(&mut buf, name);
+            u32_(&mut buf, dims.len() as u32);
+            for &d in dims {
+                u64_(&mut buf, d);
+            }
+            u32_(&mut buf, 0); // F32
+            u64_(&mut buf, off);
+            off += ((v.len() * 4) as u64 + 31) & !31;
+        }
+        buf.resize(buf.len() + (32 - buf.len() % 32) % 32, 0);
+        for (_, _, v) in &self.t {
+            for x in v {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+            buf.resize(buf.len() + (32 - buf.len() % 32) % 32, 0);
+        }
+        File::create(path).unwrap().write_all(&buf).unwrap();
+    }
+}
+
+fn rmsnorm(x: &[f32], w: Option<&[f32]>, eps: f32) -> Vec<f32> {
+    let ss = x.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / x.len() as f64;
+    let inv = 1.0 / (ss + eps as f64).sqrt();
+    x.iter().enumerate().map(|(i, &v)| (v as f64 * inv) as f32 * w.map_or(1.0, |w| w[i])).collect()
+}
+
+fn silu(x: f64) -> f64 {
+    x / (1.0 + (-x).exp())
+}
+
+fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// NEOX RoPE over the first `N_ROT` dims of a head.
+fn rope(h: &mut [f32], pos: usize) {
+    let half = N_ROT / 2;
+    for i in 0..half {
+        let a = pos as f64 * THETA.powf(-2.0 * i as f64 / N_ROT as f64);
+        let (s, c) = a.sin_cos();
+        let (x0, x1) = (h[i] as f64, h[i + half] as f64);
+        h[i] = (x0 * c - x1 * s) as f32;
+        h[i + half] = (x0 * s + x1 * c) as f32;
+    }
+}
+
+fn l2norm(x: &[f32], eps: f32) -> Vec<f64> {
+    let ss: f64 = x.iter().map(|&v| v as f64 * v as f64).sum();
+    x.iter().map(|&v| v as f64 / (ss + eps as f64).sqrt()).collect()
+}
+
+/// Logits of every position of `tokens`.
+fn reference_logits(m: &Model, tokens: &[u32]) -> Vec<Vec<f32>> {
+    let mut kc: Vec<Vec<Vec<f32>>> = vec![Vec::new(); N_LAYERS];
+    let mut vc: Vec<Vec<Vec<f32>>> = vec![Vec::new(); N_LAYERS];
+    let mut conv_hist: Vec<Vec<Vec<f32>>> = vec![vec![vec![0.0; CONV_DIM]; CONV_K - 1]; N_LAYERS];
+    // S[layer][head][i][j], i over keys, j over values.
+    let mut ssm: Vec<Vec<f64>> = vec![vec![0.0; NV * DS * DS]; N_LAYERS];
+    let emb = m.get("token_embd.weight");
+    let mut all = Vec::new();
+    for (p, &tok) in tokens.iter().enumerate() {
+        let mut x: Vec<f32> = emb[tok as usize * D..(tok as usize + 1) * D].to_vec();
+        for l in 0..N_LAYERS {
+            let b = |s: &str| format!("blk.{l}.{s}");
+            let xn = rmsnorm(&x, Some(m.get(&b("attn_norm.weight"))), EPS);
+            let mix: Vec<f32> = if recurrent(l) {
+                let qkv = m.matvec(&b("attn_qkv.weight"), &xn, CONV_DIM);
+                let z = m.matvec(&b("attn_gate.weight"), &xn, VALUE_DIM);
+                let al = m.matvec(&b("ssm_alpha.weight"), &xn, NV);
+                let be = m.matvec(&b("ssm_beta.weight"), &xn, NV);
+                let w = m.get(&b("ssm_conv1d.weight"));
+                let conv: Vec<f32> = (0..CONV_DIM)
+                    .map(|c| {
+                        let mut s = 0.0f64;
+                        for k in 0..CONV_K - 1 {
+                            s += conv_hist[l][k][c] as f64 * w[c * CONV_K + k] as f64;
+                        }
+                        s += qkv[c] as f64 * w[c * CONV_K + CONV_K - 1] as f64;
+                        silu(s) as f32
+                    })
+                    .collect();
+                conv_hist[l].remove(0);
+                conv_hist[l].push(qkv.clone());
+                let (dt, a, nw) = (m.get(&b("ssm_dt.bias")), m.get(&b("ssm_a")), m.get(&b("ssm_norm.weight")));
+                let mut o = vec![0.0f32; VALUE_DIM];
+                for h in 0..NV {
+                    let hk = h % NK;
+                    let q = l2norm(&conv[hk * DS..(hk + 1) * DS], EPS);
+                    let k = l2norm(&conv[KEY_DIM + hk * DS..KEY_DIM + (hk + 1) * DS], EPS);
+                    let v = &conv[2 * KEY_DIM + h * DS..2 * KEY_DIM + (h + 1) * DS];
+                    let beta = sigmoid(be[h] as f64);
+                    let sp = {
+                        let t = (al[h] + dt[h]) as f64;
+                        if t > 20.0 {
+                            t
+                        } else {
+                            (1.0 + t.exp()).ln()
+                        }
+                    };
+                    let decay = (sp * a[h] as f64).exp();
+                    let s = &mut ssm[l][h * DS * DS..(h + 1) * DS * DS];
+                    for e in s.iter_mut() {
+                        *e *= decay;
+                    }
+                    for j in 0..DS {
+                        let kv: f64 = (0..DS).map(|i| s[i * DS + j] * k[i]).sum();
+                        let delta = (v[j] as f64 - kv) * beta;
+                        for i in 0..DS {
+                            s[i * DS + j] += k[i] * delta;
+                        }
+                    }
+                    let oh: Vec<f32> = (0..DS)
+                        .map(|j| ((0..DS).map(|i| s[i * DS + j] * q[i]).sum::<f64>() / (DS as f64).sqrt()) as f32)
+                        .collect();
+                    let on = rmsnorm(&oh, Some(nw), EPS);
+                    for j in 0..DS {
+                        o[h * DS + j] = (on[j] as f64 * silu(z[h * DS + j] as f64)) as f32;
+                    }
+                }
+                m.matvec(&b("ssm_out.weight"), &o, D)
+            } else {
+                let qg = m.matvec(&b("attn_q.weight"), &xn, 2 * N_HEADS * HD);
+                let k = m.matvec(&b("attn_k.weight"), &xn, N_KV * HD);
+                let v = m.matvec(&b("attn_v.weight"), &xn, N_KV * HD);
+                let mut kk = Vec::new();
+                for g in 0..N_KV {
+                    let mut kh = rmsnorm(&k[g * HD..(g + 1) * HD], Some(m.get(&b("attn_k_norm.weight"))), EPS);
+                    rope(&mut kh, p);
+                    kk.extend(kh);
+                }
+                kc[l].push(kk);
+                vc[l].push(v);
+                let mut att = vec![0.0f32; N_HEADS * HD];
+                for h in 0..N_HEADS {
+                    let mut q = rmsnorm(&qg[2 * h * HD..(2 * h + 1) * HD], Some(m.get(&b("attn_q_norm.weight"))), EPS);
+                    rope(&mut q, p);
+                    let gate = &qg[(2 * h + 1) * HD..(2 * h + 2) * HD];
+                    let g = h / (N_HEADS / N_KV);
+                    let sc: Vec<f64> = (0..=p)
+                        .map(|t| (0..HD).map(|i| q[i] as f64 * kc[l][t][g * HD + i] as f64).sum::<f64>() / (HD as f64).sqrt())
+                        .collect();
+                    let mx = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    let e: Vec<f64> = sc.iter().map(|s| (s - mx).exp()).collect();
+                    let zs: f64 = e.iter().sum();
+                    for i in 0..HD {
+                        let o: f64 = (0..=p).map(|t| e[t] / zs * vc[l][t][g * HD + i] as f64).sum();
+                        att[h * HD + i] = (o * sigmoid(gate[i] as f64)) as f32;
+                    }
+                }
+                m.matvec(&b("attn_output.weight"), &att, D)
+            };
+            for i in 0..D {
+                x[i] += mix[i];
+            }
+            let f = rmsnorm(&x, Some(m.get(&b("post_attention_norm.weight"))), EPS);
+            let g = m.matvec(&b("ffn_gate.weight"), &f, FFN);
+            let u = m.matvec(&b("ffn_up.weight"), &f, FFN);
+            let a: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| (silu(g as f64) * u as f64) as f32).collect();
+            let y = m.matvec(&b("ffn_down.weight"), &a, D);
+            for i in 0..D {
+                x[i] += y[i];
+            }
+        }
+        let xn = rmsnorm(&x, Some(m.get("output_norm.weight")), EPS);
+        all.push(m.matvec("token_embd.weight", &xn, VOCAB));
+    }
+    all
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+    let na: f64 = a.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
+    let nb: f64 = b.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
+    dot / (na * nb)
+}
+
+#[test]
+fn qwen35_synthetic_matches_reference() {
+    let m = Model::new();
+    let path = std::env::temp_dir().join("beebit_test_qwen35_synth.gguf");
+    m.write(&path);
+    let gguf = GgufFile::open(&path).expect("open synthetic qwen35");
+    let pool = SubCorePool::new(4);
+    let eng = Engine::load(&gguf, &pool, EngineMode::Exact, 64, None).expect("load synthetic qwen35");
+    assert_eq!(eng.cfg.layer_dims.iter().map(|ld| ld.recurrent).collect::<Vec<_>>(), vec![true, false, true, false]);
+    assert_eq!(eng.cfg.kv_values_per_token(), 2 * N_KV * HD);
+
+    let tokens: Vec<u32> = (0..12u32).map(|i| (i * 37 + 5) % VOCAB as u32).collect();
+    let want = reference_logits(&m, &tokens);
+
+    let (mut kv_d, mut sc_d) = (eng.new_kv_cache(), eng.new_scratch(&pool));
+    let mut logits = Vec::new();
+    let mut decode = Vec::new();
+    for (p, &t) in tokens.iter().enumerate() {
+        eng.forward_token_logits(t, p, &mut kv_d, &mut sc_d, &pool, EngineMode::Exact, &mut logits);
+        let c = cosine(&logits, &want[p]);
+        // Q8 weights and activations: 0.995-0.999 (a wrong key head per value head gives 0.1-0.9).
+        assert!(c > 0.99, "decode pos {p}: cosine {c} to the reference");
+        decode.push(logits.clone());
+    }
+
+    // Prefill of every prefix: the same bits as decode (the recurrent state restarts at 0).
+    for n in [1usize, 5, 12] {
+        let (mut kv_b, mut sc_b) = (eng.new_kv_cache(), eng.new_scratch(&pool));
+        let mut lb = Vec::new();
+        eng.prefill_tokens_logits(&tokens[..n], 0, &mut kv_b, &mut sc_b, &pool, EngineMode::Exact, &mut lb);
+        assert!(lb == decode[n - 1], "prefill of {n} tokens differs from decode");
+    }
+    // Prefill in two chunks continues the state.
+    let (mut kv_c, mut sc_c) = (eng.new_kv_cache(), eng.new_scratch(&pool));
+    let mut lc = Vec::new();
+    eng.prefill_tokens_logits(&tokens[..7], 0, &mut kv_c, &mut sc_c, &pool, EngineMode::Exact, &mut lc);
+    eng.prefill_tokens_logits(&tokens[7..], 7, &mut kv_c, &mut sc_c, &pool, EngineMode::Exact, &mut lc);
+    assert!(lc == decode[11], "chunked prefill differs from decode");
+    // A reused cache starts over at position 0.
+    eng.prefill_tokens_logits(&tokens[..5], 0, &mut kv_c, &mut sc_c, &pool, EngineMode::Exact, &mut lc);
+    assert!(lc == decode[4], "state not reset at position 0");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Chat turns of a recurrent model continue from the state saved at the shared prefix: same next
+/// token and logits as running the whole prompt, for a longer prompt and for a retry; a prompt that
+/// differs, or a restart at position 0, must not use it.
+#[test]
+fn qwen35_resumes_from_saved_state() {
+    let path = std::env::temp_dir().join("beebit_test_qwen35_resume.gguf");
+    Model::new().write(&path);
+    let gguf = GgufFile::open(&path).unwrap();
+    let pool = SubCorePool::new(4);
+    let eng = Engine::load(&gguf, &pool, EngineMode::Exact, 64, None).unwrap();
+    let ids = |r: std::ops::Range<u32>| r.map(|i| (i * 37 + 5) % VOCAB as u32).collect::<Vec<u32>>();
+    let decode = |kv: &mut beebit::engine::KvCache, toks: &[u32], start: usize| {
+        let mut sc = eng.new_scratch(&pool);
+        let mut logits = Vec::new();
+        for (i, &t) in toks.iter().enumerate() {
+            eng.forward_token_logits(t, start + i, kv, &mut sc, &pool, EngineMode::Exact, &mut logits);
+        }
+        logits
+    };
+    let mut kv = eng.new_kv_cache();
+    let first = ids(0..14);
+    assert_eq!(kv.resume_recurrent(&first), 0);
+    decode(&mut kv, &first[..10], 0);
+    kv.save_recurrent(&first[..10]);
+    decode(&mut kv, &first[10..], 10); // rest of the prompt and a "reply"
+    decode(&mut kv, &[3, 4, 5], 14);
+
+    // Next turn: same 10 tokens, then a different rendering of the reply and a new message.
+    let mut next = first[..10].to_vec();
+    next.extend(ids(40..52));
+    for _ in 0..2 {
+        assert_eq!(kv.resume_recurrent(&next), 10);
+        let got = decode(&mut kv, &next[10..], 10);
+        let want = decode(&mut eng.new_kv_cache(), &next, 0);
+        assert!(got == want, "resumed logits differ from a full run");
+    }
+    let mut other = next.clone();
+    other[4] ^= 1;
+    assert_eq!(kv.resume_recurrent(&other), 0);
+    assert_eq!(kv.resume_recurrent(&next[..10]), 0, "nothing left to run");
+    decode(&mut kv, &other, 0);
+    assert_eq!(kv.resume_recurrent(&next), 0, "a restart at position 0 drops the saved state");
+    let _ = std::fs::remove_file(&path);
+}

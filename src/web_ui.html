@@ -778,7 +778,8 @@ function splitThink(text) {
   const t = text || '';
   const m = t.match(/^\s*<think>([\s\S]*?)(<\/think>|$)/);
   if (!m) return { think: null, answer: t, done: true };
-  return { think: m[1].trim(), answer: t.slice(m[0].length).replace(/^\s+/, ''), done: m[2] === '</think>' };
+  // Gemma 4 opens its thinking channel with the word "thought".
+  return { think: m[1].replace(/^thought\n/, '').trim(), answer: t.slice(m[0].length).replace(/^\s+/, ''), done: m[2] === '</think>' };
 }
 function stripThink(text) {
   return splitThink(text).answer;
@@ -1051,6 +1052,54 @@ function updateFooter() {
   elFoot.textContent = parts.join(' · ');
 }
 
+// Family shown in the model picker, from the GGUF architecture (and the name where one
+// architecture covers several families).
+function modelFamily(m) {
+  const arch = (m.details && m.details.family) || '';
+  const n = (m.beebit_file || m.name || '').toLowerCase();
+  if (n.includes('deepseek')) return 'DeepSeek-R1';
+  if (arch === 'llama' && n.includes('mistral')) return 'Mistral';
+  const names = { qwen3: 'Qwen3', qwen3moe: 'Qwen3 MoE', qwen2: 'Qwen2.5', llama: 'Llama 3', gemma3: 'Gemma 3', gemma4: 'Gemma 4', qwen35: 'Qwen3.5',
+    phi3: 'Phi-4', mistral3: 'Ministral 3', 'bitnet-b1.58': 'BitNet' };
+  return names[arch] || 'Other';
+}
+function paramsB(m) {
+  const p = ((m.details && m.details.parameter_size) || '').match(/^([0-9.]+)\s*([BM])/i);
+  return p ? parseFloat(p[1]) / (p[2].toUpperCase() === 'M' ? 1000 : 1) : null;
+}
+// Very low bits on a small model: answers may come out broken.
+function lowBitWarning(m) {
+  const q = ((m.details && m.details.quantization_level) || '').toUpperCase();
+  const b = paramsB(m);
+  return b !== null && b < 2 && /^(Q2_K|IQ1|IQ2|IQ3_XXS)/.test(q);
+}
+// Local models grouped by family, smallest first; low-bit small models carry a warning.
+function fillModelSelect(models, current) {
+  elModelSel.innerHTML = '';
+  const groups = new Map();
+  for (const m of models) {
+    const f = modelFamily(m);
+    if (!groups.has(f)) groups.set(f, []);
+    groups.get(f).push(m);
+  }
+  for (const f of [...groups.keys()].sort()) {
+    const og = document.createElement('optgroup');
+    og.label = f;
+    const list = groups.get(f).sort((a, b) => (paramsB(a) ?? 1e9) - (paramsB(b) ?? 1e9) || (a.size || 0) - (b.size || 0));
+    for (const m of list) {
+      const opt = document.createElement('option');
+      opt.value = m.name;
+      const sz = m.size ? ` (${fmtMem(m.size / (1024 * 1024))})` : '';
+      const warn = lowBitWarning(m);
+      opt.textContent = shortModelName(m.beebit_file || m.name) + sz + (warn ? ' \u26a0' : '');
+      opt.title = (m.beebit_file || m.name) + (warn ? ' \u00b7 very low bits for a small model: answers may be broken' : '');
+      if (m.name === current) opt.selected = true;
+      og.appendChild(opt);
+    }
+    elModelSel.appendChild(og);
+  }
+}
+
 async function refreshServer() {
   try {
     const [stR, tgR] = await Promise.all([fetch('/api/beebit/status'), fetch('/api/tags')]);
@@ -1069,15 +1118,7 @@ async function refreshServer() {
     const models = tg.models || [];
     // File name -> model name, so a HuggingFace file already on disk offers "Load", not "Pull".
     state.localFiles = new Map(models.map(m => [(m.beebit_file || m.name).toLowerCase(), m.name]));
-    elModelSel.innerHTML = '';
-    for (const m of models) {
-      const opt = document.createElement('option');
-      opt.value = m.name;
-      const sz = m.size ? ` (${fmtMem(m.size / (1024 * 1024))})` : '';
-      opt.textContent = shortModelName(m.beebit_file || m.name) + sz;
-      if (m.name === st.model) opt.selected = true;
-      elModelSel.appendChild(opt);
-    }
+    fillModelSelect(models, st.model);
   } catch (_) {
     elSideModel.textContent = 'Server unreachable';
   }
@@ -1464,7 +1505,7 @@ async function loadSupportUI() {
       b.className = 'ctrl-pill';
       b.textContent = f.label;
       b.title = 'Find ' + f.label + ' GGUF files on HuggingFace';
-      b.onclick = () => searchHf({ search: f.search, family: f.arch }, f.label);
+      b.onclick = () => searchHf({ search: f.search, family: f.label }, f.label);
       box.appendChild(b);
     }
     document.getElementById('support-note').textContent =

@@ -11,12 +11,12 @@
 //! 5. Dynamic-energy `FastLmHead` candidate filter + greedy n-gram speculative batch verification.
 
 use crate::fast_head::{FastLmHead, LmHeadStrategy};
-use crate::gguf::{f16_to_f32, f32_to_f16, GgufFile};
+use crate::gguf::{f16_to_f32, f32_to_f16, GgufFile, MetadataValue};
 use crate::gpu::{GpuEngine, GpuLayersMode};
 use crate::memory::{ChunkDescriptor, MiniChunkRing};
 use crate::moe::{ExpertStore, MoeFfn, MoeParams, MoeScratch};
 use crate::simd::{
-    attn_multi8_f16, attn_multi8_q8, axpy_f16_to_f32, ATTN_MAX_SETS, axpy_q8_to_f32, dot_f32_f16, dot_f32_q8,
+    attn_multi8_f16, attn_multi8_q8, ATTN_MAX_SETS,
     f32_slice_to_f16, gemv_raw_q4_bytes, quantize_kv_q8, KV_Q8_GROUP,
     quantize_f32_to_q8_0, quantize_f32_to_q8k, relu2_mul_inplace_f32, rmsnorm, rmsnorm_inplace,
     rope_neox_inplace, rope_norm_inplace, silu, silu_mul_inplace_f32, transpose_q8k_subblocks,
@@ -35,12 +35,16 @@ const BEESTREAM_VERSION: u32 = 2;
 const BEESTREAM_HEADER_BYTES: usize = 64;
 
 thread_local! {
-    /// Per-thread score scratch for batched prefill attention (`8 * seq_len` floats).
+    /// Per-thread score scratch for attention (`8 * seq_len` floats per set of 8 queries).
     static ATTN_SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Per-thread reusable GEMM output scratch (eliminates concurrent heap malloc/free during prefill & verify!).
     static BATCH_OUT_TMP: std::cell::RefCell<Vec<[f32; 4]>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// Per-thread reusable head buffers for batched QKV (`b` heads of up to 256 floats).
-    static BATCH_HEAD_BUFS: std::cell::RefCell<Vec<[f32; 256]>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Per-thread reusable head buffers for batched QKV (`b` heads of up to `MAX_HEAD_DIM` floats).
+    static BATCH_HEAD_BUFS: std::cell::RefCell<Vec<[f32; MAX_HEAD_DIM]>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Per-thread query and output blocks of batched prefill attention.
+    static ATTN_QO: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Per-thread scratch for the Gemma 4 per-layer embedding step.
+    static BATCH_PLE_TMP: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Per-thread reusable norm/quant scratch for parallel batch activation prep.
     static BATCH_NORM_TMP: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
     static BATCH_Q8K_TMP: std::cell::RefCell<Vec<Q8KBlock>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -92,8 +96,13 @@ impl ModelConfig {
             })
         };
         let get_usize = |suffix: &str| -> io::Result<usize> {
+            // Per-layer arrays (Gemma 4) give their largest value here.
             get_meta(suffix)
-                .and_then(|v| v.as_usize())
+                .and_then(|v| match v {
+                    MetadataValue::ArrayI32(a) => a.iter().map(|&x| x.max(0) as usize).max(),
+                    MetadataValue::ArrayU32(a) => a.iter().map(|&x| x as usize).max(),
+                    _ => v.as_usize(),
+                })
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -122,9 +131,7 @@ impl ModelConfig {
                 ),
             ));
         }
-        let num_kv_heads = get_meta("attention.head_count_kv")
-            .and_then(|v| v.as_usize())
-            .unwrap_or(num_heads);
+        let num_kv_heads = get_usize("attention.head_count_kv").unwrap_or(num_heads);
         if num_kv_heads == 0 || num_heads % num_kv_heads != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -134,12 +141,105 @@ impl ModelConfig {
         let head_dim = get_meta("attention.key_length")
             .and_then(|v| v.as_usize())
             .unwrap_or(hidden_size / num_heads);
-        if head_dim == 0 || head_dim > 256 || head_dim % 4 != 0 || (num_heads * head_dim) % 32 != 0 {
+        let is_gemma4 = arch == "gemma4";
+        // Gemma 4: sliding-window layers have their own head size; the last `shared_kv_layers`
+        // layers reuse the K/V of the last earlier layer of the same kind.
+        let swa_layers: Vec<bool> = match get_meta("attention.sliding_window_pattern") {
+            Some(MetadataValue::ArrayBool(p)) if is_gemma4 && p.len() == num_layers => p.clone(),
+            _ => Vec::new(),
+        };
+        let head_dim_swa = get_meta("attention.key_length_swa").and_then(|v| v.as_usize()).unwrap_or(head_dim);
+        let n_shared = if is_gemma4 {
+            get_meta("attention.shared_kv_layers").and_then(|v| v.as_usize()).unwrap_or(0)
+        } else {
+            0
+        };
+        if is_gemma4 && get_meta("expert_count").and_then(|v| v.as_usize()).unwrap_or(0) > 0 {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Unsupported head_dim={head_dim} (must be multiple of 4 in 4..=256 with q_dim multiple of 32)"),
+                io::ErrorKind::Unsupported,
+                "Gemma 4 mixture-of-experts models (26B-A4B) are not supported yet; the dense Gemma 4 models are",
             ));
         }
+        // Qwen3.5: every `full_attention_interval`-th layer attends; the others are Gated DeltaNet.
+        let is_qwen35 = arch == "qwen35" || arch == "qwen35moe";
+        if is_qwen35 && get_meta("expert_count").and_then(|v| v.as_usize()).unwrap_or(0) > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Qwen3.5 mixture-of-experts models are not supported yet; the dense Qwen3.5 models are",
+            ));
+        }
+        let gdn = if is_qwen35 {
+            let g = |k: &str| get_meta(k).and_then(|v| v.as_usize()).unwrap_or(0);
+            let dims = crate::gdn::GdnDims {
+                conv_k: g("ssm.conv_kernel"),
+                d: g("ssm.state_size"),
+                n_k: g("ssm.group_count"),
+                n_v: g("ssm.time_step_rank"),
+            };
+            if dims.conv_k == 0
+                || dims.d == 0
+                || dims.d % 4 != 0
+                || dims.n_k == 0
+                || dims.n_v % dims.n_k != 0
+                || g("ssm.inner_size") != dims.value_dim()
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Unsupported Gated DeltaNet shape {dims:?}")));
+            }
+            Some(dims)
+        } else {
+            None
+        };
+        let full_attn_interval = get_meta("full_attention_interval").and_then(|v| v.as_usize()).unwrap_or(4).max(1);
+        let kv_from = num_layers.saturating_sub(n_shared);
+        if n_shared > 0 && kv_from < 2 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "too many shared KV layers"));
+        }
+        let per_layer = |suffix: &str, l: usize, dflt: usize| get_meta(suffix).and_then(|v| v.usize_at(l)).unwrap_or(dflt);
+        let mut layer_dims: Vec<LayerDims> = (0..num_layers)
+            .map(|l| {
+                let swa = swa_layers.get(l).copied().unwrap_or(false);
+                LayerDims {
+                    num_heads: per_layer("attention.head_count", l, num_heads),
+                    num_kv_heads: per_layer("attention.head_count_kv", l, num_kv_heads),
+                    head_dim: if swa { head_dim_swa } else { head_dim },
+                    ffn: per_layer("feed_forward_length", l, intermediate_size),
+                    kv_src: if l >= kv_from { kv_from - if swa { 2 } else { 1 } } else { l },
+                    recurrent: gdn.is_some() && (l + 1) % full_attn_interval != 0,
+                }
+            })
+            .collect();
+        for ld in layer_dims.iter_mut().filter(|ld| ld.recurrent) {
+            ld.num_heads = 0;
+            ld.num_kv_heads = 0;
+        }
+        for (l, ld) in layer_dims.iter().enumerate() {
+            if ld.recurrent {
+                if ld.ffn == 0 || ld.ffn % 32 != 0 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Unsupported layer {l}: ffn={}", ld.ffn)));
+                }
+                continue;
+            }
+            let hd = ld.head_dim;
+            if hd == 0
+                || hd > MAX_HEAD_DIM
+                || hd % 4 != 0
+                || ld.num_kv_heads == 0
+                || ld.num_heads % ld.num_kv_heads != 0
+                || ld.q_dim() % 32 != 0
+                || ld.ffn % 32 != 0
+                || layer_dims[ld.kv_src].head_dim != hd
+                || layer_dims[ld.kv_src].num_kv_heads != ld.num_kv_heads
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Unsupported layer {l}: heads={}/{}, head_dim={hd}, ffn={} (head_dim must be a multiple of 4 up to {MAX_HEAD_DIM}, q_dim and ffn multiples of 32)",
+                        ld.num_heads, ld.num_kv_heads, ld.ffn
+                    ),
+                ));
+            }
+        }
+        let head_dim = layer_dims.iter().map(|ld| ld.head_dim).max().unwrap_or(head_dim);
         if max_seq_len == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -156,7 +256,7 @@ impl ModelConfig {
         let is_relu2 = arch.starts_with("bitnet");
         // Gemma 3: GELU gate, embedding times sqrt(d), 5 of every 6 layers use a sliding window
         // with their own RoPE base (10000); the global layers may use linear RoPE scaling.
-        let is_gemma3 = arch == "gemma3";
+        let is_gemma3 = arch == "gemma3" || is_gemma4;
         let swa_window = if is_gemma3 {
             get_meta("attention.sliding_window").and_then(|v| v.as_usize()).unwrap_or(0)
         } else {
@@ -167,7 +267,9 @@ impl ModelConfig {
             _ => 1.0,
         };
         // llama.cpp: Gemma 3 27B scales queries by 1/sqrt(d / heads), the others by 1/sqrt(head_dim).
-        let attn_scale = if is_gemma3 && num_layers == 62 {
+        let attn_scale = if is_gemma4 {
+            1.0 // Gemma 4 normalizes Q and K instead.
+        } else if is_gemma3 && num_layers == 62 {
             1.0 / ((hidden_size / num_heads) as f32).sqrt()
         } else {
             1.0 / (head_dim as f32).sqrt()
@@ -178,8 +280,35 @@ impl ModelConfig {
             .and_then(|v| v.as_usize())
             .filter(|&r| r > 0 && r <= head_dim && r % 2 == 0)
             .unwrap_or(head_dim);
-        let rope_mscale = get_meta("rope.scaling.attn_factor").and_then(|v| v.as_f32()).unwrap_or(1.0);
-        let rope_orig_ctx = get_meta("rope.scaling.original_context_length").and_then(|v| v.as_usize()).unwrap_or(0);
+        let rope_n_rot_swa = get_meta("rope.dimension_count_swa")
+            .and_then(|v| v.as_usize())
+            .filter(|&r| r > 0 && r <= head_dim_swa && r % 2 == 0)
+            .unwrap_or(head_dim_swa);
+        let mut rope_mscale = get_meta("rope.scaling.attn_factor").and_then(|v| v.as_f32()).unwrap_or(1.0);
+        let mut rope_orig_ctx = get_meta("rope.scaling.original_context_length").and_then(|v| v.as_usize()).unwrap_or(0);
+        // YaRN (Ministral 3, long-context Qwen3 files): llama.cpp applies it at every context length.
+        let rope_yarn = match (get_meta("rope.scaling.type").and_then(|v| v.as_str()), rope_orig_ctx) {
+            (Some("yarn"), orig) if orig > 0 => {
+                let factor = get_meta("rope.scaling.factor").and_then(|v| v.as_f32()).unwrap_or(1.0);
+                let beta_fast = get_meta("rope.scaling.yarn_beta_fast").and_then(|v| v.as_f32()).unwrap_or(32.0);
+                let beta_slow = get_meta("rope.scaling.yarn_beta_slow").and_then(|v| v.as_f32()).unwrap_or(1.0);
+                let log_mul = get_meta("rope.scaling.yarn_log_multiplier").and_then(|v| v.as_f32()).unwrap_or(0.0);
+                let yarn = YarnRope::new(rope_n_rot, orig, rope_theta, factor, beta_fast, beta_slow, log_mul, rope_mscale);
+                rope_mscale = yarn.mscale;
+                Some(yarn)
+            }
+            _ => None,
+        };
+        if rope_yarn.is_some() {
+            rope_orig_ctx = 0; // not LongRoPE
+        }
+        // Llama 4 style query temperature (Ministral 3): `1 + s * ln(1 + floor(pos / n))`, 1.0 below n.
+        let attn_temp_scale = get_meta("attention.temperature_scale").and_then(|v| v.as_f32()).unwrap_or(0.0);
+        let attn_temp_floor = if attn_temp_scale != 0.0 {
+            get_meta("rope.scaling.original_context_length").and_then(|v| v.as_usize()).unwrap_or(0)
+        } else {
+            0
+        };
         // Phi-3 style: one window for every layer, only when it is shorter than the trained context.
         let phi3_window = if arch == "phi3" {
             get_meta("attention.sliding_window")
@@ -189,8 +318,23 @@ impl ModelConfig {
         } else {
             0
         };
-        let kv_dim = num_kv_heads * head_dim;
+        let num_kv_heads = layer_dims.iter().map(|ld| ld.num_kv_heads).max().unwrap_or(num_kv_heads);
+        let q_dim = layer_dims.iter().map(LayerDims::q_dim).max().unwrap_or(num_heads * head_dim);
+        let kv_dim = layer_dims.iter().map(LayerDims::kv_dim).max().unwrap_or(num_kv_heads * head_dim);
+        let final_softcap = get_meta("final_logit_softcapping").and_then(|v| v.as_f32()).unwrap_or(0.0);
+        let ple_dim = if is_gemma4 {
+            get_meta("embedding_length_per_layer_input").and_then(|v| v.as_usize()).unwrap_or(0)
+        } else {
+            0
+        };
 
+        let rope_theta_swa = if is_gemma4 {
+            get_meta("rope.freq_base_swa").and_then(|v| v.as_f32()).unwrap_or(10_000.0)
+        } else if is_gemma3 {
+            10_000.0
+        } else {
+            rope_theta
+        };
         let emb_info = gguf.tensors.get("token_embd.weight").ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "Missing token_embd.weight")
         })?;
@@ -215,7 +359,7 @@ impl ModelConfig {
             num_heads,
             num_kv_heads,
             head_dim,
-            q_dim: num_heads * head_dim,
+            q_dim,
             kv_dim,
             vocab_size,
             rms_eps,
@@ -228,19 +372,83 @@ impl ModelConfig {
             embed_scale: if is_gemma3 { (hidden_size as f32).sqrt() } else { 1.0 },
             attn_scale,
             swa_window: if phi3_window > 0 { phi3_window } else { swa_window },
-            swa_period: if is_gemma3 && swa_window > 0 {
+            swa_period: if is_gemma4 {
+                0
+            } else if is_gemma3 && swa_window > 0 {
                 6
             } else if phi3_window > 0 {
                 usize::MAX
             } else {
                 0
             },
-            rope_theta_swa: if is_gemma3 { 10_000.0 } else { rope_theta },
+            rope_theta_swa,
             rope_linear_scale,
             rope_n_rot,
             rope_mscale,
             rope_orig_ctx,
+            rope_yarn,
+            attn_temp_scale: if attn_temp_floor > 0 { attn_temp_scale } else { 0.0 },
+            attn_temp_floor,
+            layer_dims,
+            swa_layers,
+            rope_n_rot_swa,
+            v_norm: is_gemma4,
+            final_softcap,
+            ple_dim,
+            gdn,
+            attn_out_gate: is_qwen35,
         })
+    }
+}
+
+/// YaRN RoPE scaling as ggml computes it (`rope_yarn`, `ggml_rope_yarn_corr_dims`, and the
+/// attention factor from `llama_model::get_yarn_attn_factor`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct YarnRope {
+    /// `1 / factor`.
+    pub freq_scale: f32,
+    /// Ramp ends in rotation-pair units (`corr_dims`).
+    pub low: f32,
+    pub high: f32,
+    /// Final factor on cos/sin.
+    pub mscale: f32,
+}
+
+impl YarnRope {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        n_rot: usize,
+        orig_ctx: usize,
+        base: f32,
+        factor: f32,
+        beta_fast: f32,
+        beta_slow: f32,
+        log_mul: f32,
+        rope_attn_factor: f32,
+    ) -> Self {
+        let freq_scale = 1.0f32 / factor;
+        let corr_dim = |beta: f32| {
+            n_rot as f32 * (orig_ctx as f32 / (beta * 2.0 * std::f32::consts::PI)).ln() / (2.0 * base.ln())
+        };
+        let low = corr_dim(beta_fast).floor().max(0.0);
+        let high = corr_dim(beta_slow).ceil().min(n_rot as f32 - 1.0);
+        let get_mscale = |scale: f32, m: f32| if scale <= 1.0 { 1.0 } else { 0.1 * m * scale.ln() + 1.0 };
+        let f = 1.0f32 / freq_scale;
+        let mut attn = if log_mul != 0.0 { get_mscale(f, 1.0) / get_mscale(f, log_mul) } else { get_mscale(f, 1.0) };
+        // llama.cpp cancels the factor ggml applies again inside the rope.
+        attn *= 1.0 / (1.0 + 0.1 * f.ln());
+        attn *= rope_attn_factor;
+        let mscale = attn * (1.0 + 0.1 * (1.0f32 / freq_scale).ln());
+        Self { freq_scale, low, high, mscale }
+    }
+
+    /// Angle of rotation pair `i` for the unscaled angle `theta_extrap`.
+    #[inline]
+    pub fn angle(&self, theta_extrap: f32, i: usize) -> f32 {
+        let theta_interp = self.freq_scale * theta_extrap;
+        let y = (i as f32 - self.low) / (self.high - self.low).max(0.001);
+        let ramp = 1.0 - y.clamp(0.0, 1.0);
+        theta_interp * (1.0 - ramp) + theta_extrap * ramp
     }
 }
 
@@ -286,12 +494,79 @@ pub struct ModelConfig {
     pub rope_mscale: f32,
     /// LongRoPE: contexts above this use the long frequency factors (0 = no LongRoPE).
     pub rope_orig_ctx: usize,
+    /// YaRN RoPE scaling (`rope_mscale` then holds its cos/sin factor).
+    pub rope_yarn: Option<YarnRope>,
+    /// Query temperature `1 + s * ln(1 + floor(pos / attn_temp_floor))` (0.0 = none).
+    pub attn_temp_scale: f32,
+    pub attn_temp_floor: usize,
+    /// Head counts, head size, FFN width and K/V source of every layer (the fields above hold
+    /// the largest values, which size the scratch buffers).
+    pub layer_dims: Vec<LayerDims>,
+    /// Gemma 4: which layers use the sliding window (empty = `swa_period` decides).
+    pub swa_layers: Vec<bool>,
+    /// Dimensions RoPE rotates in the sliding-window layers.
+    pub rope_n_rot_swa: usize,
+    /// RMS-normalize V heads without a weight (Gemma 4).
+    pub v_norm: bool,
+    /// `c * tanh(logit / c)` on the output logits (0.0 = none).
+    pub final_softcap: f32,
+    /// Gemma 4 per-layer token embeddings: width per layer (0 = none).
+    pub ple_dim: usize,
+    /// Qwen3.5 Gated DeltaNet shapes (recurrent layers are marked in `layer_dims`).
+    pub gdn: Option<crate::gdn::GdnDims>,
+    /// Qwen3.5: `attn_q` also yields a per-head output gate, `out *= sigmoid(gate)`.
+    pub attn_out_gate: bool,
+}
+
+/// Largest attention head size the kernels and stack buffers take.
+pub const MAX_HEAD_DIM: usize = 512;
+
+/// Shape of one transformer layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerDims {
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    /// FFN width.
+    pub ffn: usize,
+    /// Layer whose K/V cache this layer attends to (itself unless it reuses an earlier one).
+    pub kv_src: usize,
+    /// Gated DeltaNet layer (Qwen3.5): no attention and no K/V, a recurrent state instead.
+    pub recurrent: bool,
+}
+
+impl LayerDims {
+    #[inline]
+    pub fn q_dim(&self) -> usize {
+        self.num_heads * self.head_dim
+    }
+    #[inline]
+    pub fn kv_dim(&self) -> usize {
+        self.num_kv_heads * self.head_dim
+    }
+    /// Same shape in every layer, each with its own K/V (all families but Gemma 4).
+    pub fn uniform(num_layers: usize, num_heads: usize, num_kv_heads: usize, head_dim: usize, ffn: usize) -> Vec<Self> {
+        (0..num_layers).map(|l| Self { num_heads, num_kv_heads, head_dim, ffn, kv_src: l, recurrent: false }).collect()
+    }
 }
 
 impl ModelConfig {
+    /// Factor on the roped query at `pos` (llama.cpp `llm_graph_input_attn_temp`), 1.0 if none.
+    #[inline]
+    pub fn q_temperature(&self, pos: usize) -> f32 {
+        if self.attn_temp_floor == 0 {
+            return 1.0;
+        }
+        let steps = (pos as f32 / self.attn_temp_floor as f32).floor() as f64;
+        ((steps + 1.0).ln() * self.attn_temp_scale as f64 + 1.0) as f32
+    }
+
     /// True when layer `l` attends only to the last `swa_window` tokens.
     #[inline]
     pub fn is_swa_layer(&self, l: usize) -> bool {
+        if !self.swa_layers.is_empty() {
+            return self.swa_layers[l];
+        }
         self.swa_period > 0 && (l + 1) % self.swa_period != 0
     }
 
@@ -314,13 +589,31 @@ impl ModelConfig {
             || self.embed_scale != 1.0
             || self.rope_n_rot != self.head_dim
             || self.rope_mscale != 1.0
+            || self.rope_yarn.is_some()
+            || self.attn_temp_floor > 0
             || self.arch == "phi3"
+            || self.v_norm
+            || self.ple_dim > 0
+            || self.final_softcap != 0.0
+            || self.gdn.is_some()
+            || self.attn_out_gate
     }
 
     /// KV-cache memory per token of context, in bytes.
     pub fn kv_bytes_per_token(&self) -> usize {
         let per_value = if self.kv_q8 { 1.0 + 4.0 / KV_Q8_GROUP as f64 } else { 2.0 };
-        (self.num_layers as f64 * self.kv_dim as f64 * per_value * 2.0) as usize
+        (self.kv_values_per_token() as f64 * per_value * 2.0) as usize
+    }
+
+    /// K (or V) values the cache keeps per token: every layer with its own K/V.
+    pub fn kv_values_per_token(&self) -> usize {
+        self.layer_dims.iter().enumerate().filter(|(l, ld)| ld.kv_src == *l).map(|(_, ld)| ld.kv_dim()).sum()
+    }
+
+    /// Shape of layer `l`.
+    #[inline]
+    pub fn ld(&self, l: usize) -> &LayerDims {
+        &self.layer_dims[l]
     }
 }
 
@@ -378,6 +671,52 @@ pub fn fit_context(requested: usize, train_ctx: usize, kv_bytes_per_token: usize
         }
     }
     ctx
+}
+
+/// Whether the `IQ2`/`IQ3` weights can be kept unpacked (see [`crate::simd::set_iq_unpack`]): the
+/// model, its KV cache and the unpacked growth must fit the RAM budget. `BEEBIT_IQ_PACKED=1` keeps
+/// the packed layout.
+fn iq_unpack_fits(gguf: &GgufFile, kv_bytes: u64, ram_budget_mb: Option<usize>) -> bool {
+    if std::env::var("BEEBIT_IQ_PACKED").is_ok_and(|v| v == "1") {
+        return false;
+    }
+    // Expert streaming sizes its cache by the packed experts.
+    if std::env::var("BEEBIT_MOE_STREAM").is_ok_and(|v| v == "1") || MOE_CACHE_FRACTION.with(|c| c.get()).is_some() {
+        return false;
+    }
+    let budget = match ram_budget_mb {
+        Some(mb) => (mb as u64) << 20,
+        None => match crate::memory::available_ram_bytes() {
+            0 => return true,
+            free => free.saturating_sub((free / 10).max(1 << 30)),
+        },
+    };
+    let need: u64 = gguf
+        .tensors
+        .values()
+        .map(|t| {
+            let tile = crate::simd::iq_unpacked_tile_bytes(t.ggml_type) as u64;
+            // The embedding / head rows become Q8_0 rows plus the 2-bit head sketch.
+            let head = matches!(t.name.as_str(), "token_embd.weight" | "output.weight");
+            match (head, tile) {
+                (true, _) => t.n_elements() as u64 * 11 / 8,
+                (_, 0) => t.byte_len as u64,
+                _ => t.n_elements() as u64 / 1024 * tile,
+            }
+        })
+        .sum();
+    need + kv_bytes <= budget
+}
+
+/// The sketched LM head, or no sketch for models where it picks wrong tokens: on Phi-4-mini 37 of
+/// 117 greedy tokens differed from the full head and the replies were nonsense.
+fn build_fast_head(gguf: &GgufFile, arch: &str, head: &RowMatrixQ8, pool: &SubCorePool) -> FastLmHead {
+    if arch == "phi3" {
+        return FastLmHead::empty();
+    }
+    let mut h = FastLmHead::build(head, pool);
+    h.always_verify = special_token_ids(gguf);
+    h
 }
 
 /// Decode-time split per token with `BEEBIT_PROFILE=1`: attention part of each layer, FFN/MoE part
@@ -485,6 +824,14 @@ struct InMemoryLayer {
     relu2_exact_ffn: Option<(RowMatrixI2S, ColumnMajorI2S)>,
     /// Mixture-of-experts FFN (replaces the dense FFN matrices, which are then empty).
     moe: Option<MoeFfn>,
+    /// Gemma 4 per-layer embedding weights.
+    ple: Option<crate::ple::PleLayer>,
+    /// Gemma 4 `layer_output_scale` (1.0 = none).
+    out_scale: f32,
+    /// Qwen3.5 Gated DeltaNet mixer (replaces attention; the attention matrices are empty).
+    gdn: Option<crate::gdn::GdnLayer>,
+    /// Qwen3.5 attention output gate rows of `attn_q` (`q_dim` x hidden).
+    w_qgate: Option<TiledMatrix>,
 }
 
 impl InMemoryLayer {
@@ -573,7 +920,7 @@ impl RopeTables {
         is_norm_rope: bool,
         freq_factors: Option<&[f32]>,
     ) -> Self {
-        Self::with_rot(head_dim, max_seq_len, theta, is_norm_rope, freq_factors, 1.0)
+        Self::with_rot(head_dim, max_seq_len, theta, is_norm_rope, freq_factors, 1.0, None)
     }
 
     /// Tables that rotate the first `n_rot` dims of a head and scale cos/sin by `mscale`.
@@ -584,6 +931,7 @@ impl RopeTables {
         is_norm_rope: bool,
         freq_factors: Option<&[f32]>,
         mscale: f32,
+        yarn: Option<&YarnRope>,
     ) -> Self {
         let head_dim = n_rot;
         let half_dim = head_dim / 2;
@@ -598,7 +946,10 @@ impl RopeTables {
             let p = pos as f32;
             let row = pos * half_dim;
             for i in 0..half_dim {
-                let angle = p * inv_freq[i];
+                let mut angle = p * inv_freq[i];
+                if let Some(y) = yarn {
+                    angle = y.angle(angle, i);
+                }
                 cos[row + i] = angle.cos();
                 sin[row + i] = angle.sin();
             }
@@ -634,12 +985,34 @@ impl RopeTables {
     }
 }
 
-/// Attention key/value cache: `[layer][pos][kv_dim]`, stored as f16 or, with `--kv-type q8`,
-/// as int8 with one f32 scale per 32 values (about half the RAM).
+/// Multiplies a roped query head by its temperature (no-op at 1.0).
+#[inline]
+fn scale_query(head: &mut [f32], t: f32) {
+    if t != 1.0 {
+        for v in head {
+            *v *= t;
+        }
+    }
+}
+
+/// Attention key/value cache: `[layer][KV head][pos][head_dim]`, stored as f16 or, with
+/// `--kv-type q8`, as int8 with one f32 scale per 32 values (about half the RAM). Attention reads
+/// all positions of one head, so each head is one contiguous stream (interleaving the heads per
+/// position made long contexts several times slower). Layers that reuse another layer's K/V
+/// (Gemma 4) have no storage of their own.
 pub struct KvCache {
     pub num_layers: usize,
     pub max_seq_len: usize,
+    /// Largest per-layer K/V width.
     pub kv_dim: usize,
+    /// Start of each layer's region (a sharing layer points at its source).
+    pub layer_off: Vec<usize>,
+    /// K/V width of each layer.
+    pub layer_kv_dim: Vec<usize>,
+    /// Head size of each layer.
+    pub layer_head_dim: Vec<usize>,
+    /// Whether each layer has storage of its own.
+    pub layer_own: Vec<bool>,
     /// f16 storage (empty in q8 mode).
     pub k: Vec<u16>,
     pub v: Vec<u16>,
@@ -648,22 +1021,95 @@ pub struct KvCache {
     pub vq: Vec<i8>,
     pub ks: Vec<f32>,
     pub vs: Vec<f32>,
+    /// Gated DeltaNet state of every recurrent layer (empty for other models), at `rs_off[l]`.
+    pub rs: Vec<f32>,
+    pub rs_off: Vec<usize>,
+    /// Copy of `rs` after a prefix of the current sequence (the tokens of that prefix).
+    rs_snap: Option<(Vec<u32>, Vec<f32>)>,
 }
 
 impl KvCache {
     pub fn new(cfg: &ModelConfig) -> Self {
-        let total = cfg.num_layers * cfg.max_seq_len * cfg.kv_dim;
+        let mut layer_off = vec![0usize; cfg.num_layers];
+        let mut total = 0usize;
+        for (l, ld) in cfg.layer_dims.iter().enumerate() {
+            if ld.kv_src == l {
+                layer_off[l] = total;
+                total += cfg.max_seq_len * ld.kv_dim();
+            } else {
+                layer_off[l] = layer_off[ld.kv_src];
+            }
+        }
         let (f16_len, q8_len) = if cfg.kv_q8 { (0, total) } else { (total, 0) };
+        let mut rs_off = vec![usize::MAX; cfg.num_layers];
+        let mut rs_total = 0usize;
+        if let Some(g) = cfg.gdn {
+            for (l, ld) in cfg.layer_dims.iter().enumerate() {
+                if ld.recurrent {
+                    rs_off[l] = rs_total;
+                    rs_total += g.state_len();
+                }
+            }
+        }
         Self {
             num_layers: cfg.num_layers,
             max_seq_len: cfg.max_seq_len,
             kv_dim: cfg.kv_dim,
+            layer_off,
+            layer_kv_dim: cfg.layer_dims.iter().map(LayerDims::kv_dim).collect(),
+            layer_head_dim: cfg.layer_dims.iter().map(|ld| ld.head_dim).collect(),
+            layer_own: cfg.layer_dims.iter().enumerate().map(|(l, ld)| ld.kv_src == l).collect(),
             k: vec![0u16; f16_len],
             v: vec![0u16; f16_len],
             kq: vec![0i8; q8_len],
             vq: vec![0i8; q8_len],
             ks: vec![0.0f32; q8_len / KV_Q8_GROUP],
             vs: vec![0.0f32; q8_len / KV_Q8_GROUP],
+            rs: vec![0.0f32; rs_total],
+            rs_off,
+            rs_snap: None,
+        }
+    }
+
+    /// Recurrent state of layer `l` (Gated DeltaNet layers only).
+    #[inline]
+    pub fn recurrent_state(&mut self, l: usize, len: usize) -> &mut [f32] {
+        let off = self.rs_off[l];
+        &mut self.rs[off..off + len]
+    }
+
+    /// Clears the recurrent state: a sequence restarts at position 0.
+    #[inline]
+    pub fn reset_recurrent(&mut self) {
+        self.rs.fill(0.0);
+        // Positions from 0 on are about to be overwritten, so the saved prefix is gone too.
+        self.rs_snap = None;
+    }
+
+    /// Remembers the recurrent state reached after exactly `tokens`, so that a later prompt that
+    /// starts with them can continue from there (the state cannot be rolled back like K/V).
+    pub fn save_recurrent(&mut self, tokens: &[u32]) {
+        if self.rs.is_empty() {
+            return;
+        }
+        let (mut t, mut rs) = self.rs_snap.take().unwrap_or_default();
+        t.clear();
+        t.extend_from_slice(tokens);
+        rs.clear();
+        rs.extend_from_slice(&self.rs);
+        self.rs_snap = Some((t, rs));
+    }
+
+    /// Restores the saved state when `prompt` starts with its tokens and has at least one more.
+    /// Returns how many tokens need no prefill (0 = start over). K/V of those positions is still
+    /// in place: every sequence that restarts at position 0 drops the saved state.
+    pub fn resume_recurrent(&mut self, prompt: &[u32]) -> usize {
+        match &self.rs_snap {
+            Some((t, rs)) if t.len() < prompt.len() && prompt.starts_with(t) => {
+                self.rs.copy_from_slice(rs);
+                t.len()
+            }
+            _ => 0,
         }
     }
 
@@ -696,25 +1142,24 @@ impl KvCache {
         }
     }
 
-    /// `<q, key at off>`.
-    #[inline]
-    pub fn dot_k(&self, q: &[f32], off: usize) -> f32 {
-        let n = q.len();
+    /// Attention outputs of queries that share one KV head: key 0 is at flat offset `off0`, the
+    /// next ones follow every `hd` values. See [`attn_multi8_f16`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend(
+        &self,
+        q: &[f32],
+        lens: &[usize],
+        starts: &[usize],
+        off0: usize,
+        hd: usize,
+        scale: f32,
+        scores: &mut Vec<f32>,
+        out: &mut [f32],
+    ) {
         if self.is_q8() {
-            dot_f32_q8(q, &self.kq[off..off + n], &self.ks[off / KV_Q8_GROUP..])
+            attn_multi8_q8(q, lens, starts, &self.kq, &self.ks, &self.vq, &self.vs, off0, hd, hd, scale, scores, out);
         } else {
-            dot_f32_f16(q, &self.k[off..off + n])
-        }
-    }
-
-    /// `out += w * value at off`.
-    #[inline]
-    pub fn axpy_v(&self, w: f32, off: usize, out: &mut [f32]) {
-        let n = out.len();
-        if self.is_q8() {
-            axpy_q8_to_f32(w, &self.vq[off..off + n], &self.vs[off / KV_Q8_GROUP..], out);
-        } else {
-            axpy_f16_to_f32(w, &self.v[off..off + n], out);
+            attn_multi8_f16(q, lens, starts, &self.k, &self.v, off0, hd, hd, scale, scores, out);
         }
     }
 
@@ -747,9 +1192,36 @@ impl KvCache {
         }
     }
 
+    /// Flat offset of KV head `head` of `layer` at position `pos`; the next position follows
+    /// `layer_head_dim[layer]` values later.
     #[inline]
-    pub fn layer_pos_offset(&self, layer: usize, pos: usize) -> usize {
-        (layer * self.max_seq_len + pos) * self.kv_dim
+    pub fn offset(&self, layer: usize, head: usize, pos: usize) -> usize {
+        self.layer_off[layer] + (head * self.max_seq_len + pos) * self.layer_head_dim[layer]
+    }
+
+    /// Copies positions `pos..` of `layer` out as f16 rows `[pos][kv_dim]` (prefix cache, GPU).
+    pub fn read_rows_f16(&self, layer: usize, pos: usize, k_out: &mut [u16], v_out: &mut [u16]) {
+        let (kvd, hd) = (self.layer_kv_dim[layer], self.layer_head_dim[layer]);
+        for (t, (k, v)) in k_out.chunks_exact_mut(kvd).zip(v_out.chunks_exact_mut(kvd)).enumerate() {
+            for (h, (k, v)) in k.chunks_exact_mut(hd).zip(v.chunks_exact_mut(hd)).enumerate() {
+                self.read_f16(self.offset(layer, h, pos + t), k, v);
+            }
+        }
+    }
+
+    /// Writes f16 rows `[pos][kv_dim]` into positions `pos..` of `layer`.
+    pub fn write_rows_f16(&mut self, layer: usize, pos: usize, k_in: &[u16], v_in: &[u16]) {
+        let (kvd, hd) = (self.layer_kv_dim[layer], self.layer_head_dim[layer]);
+        for (t, (k, v)) in k_in.chunks_exact(kvd).zip(v_in.chunks_exact(kvd)).enumerate() {
+            for (h, (k, v)) in k.chunks_exact(hd).zip(v.chunks_exact(hd)).enumerate() {
+                self.write_f16(self.offset(layer, h, pos + t), k, v);
+            }
+        }
+    }
+
+    /// `(layer, kv_dim)` of every layer with its own storage, in layer order.
+    pub fn own_layers(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        (0..self.num_layers).filter(|&l| self.layer_own[l]).map(|l| (l, self.layer_kv_dim[l]))
     }
 }
 
@@ -1000,7 +1472,20 @@ pub struct DecodeScratch {
     active_ffn_val: Vec<f32>,
     batch: BatchScratch,
     moe: MoeScratch,
+    /// Gemma 4 per-layer embedding inputs of the current token (`n_layers * ple_dim`).
+    ple_inp: Vec<f32>,
+    /// Scratch for one layer's per-layer embedding step.
+    ple_tmp: Vec<f32>,
+    /// Per-layer embedding inputs of a batch (`b * n_layers * ple_dim`).
+    ple_batch: Vec<f32>,
+    /// Qwen3.5: Gated DeltaNet scratch, normed batch inputs, attention output gates.
+    gdn: crate::gdn::GdnScratch,
+    gdn_xn: Vec<f32>,
+    qgate: Vec<f32>,
 }
+
+/// RMSNorm weight of ones (Gemma 4 normalizes V heads without a weight).
+static ONES: [f32; MAX_HEAD_DIM] = [1.0; MAX_HEAD_DIM];
 
 impl DecodeScratch {
     pub fn new(cfg: &ModelConfig, _n_threads: usize) -> Self {
@@ -1032,6 +1517,12 @@ impl DecodeScratch {
             active_ffn_val: Vec::with_capacity(cfg.intermediate_size),
             batch: BatchScratch::empty(),
             moe: MoeScratch::default(),
+            ple_inp: vec![0.0f32; cfg.ple_dim * cfg.num_layers],
+            ple_tmp: Vec::new(),
+            ple_batch: Vec::new(),
+            gdn: Default::default(),
+            gdn_xn: Vec::new(),
+            qgate: Vec::new(),
         }
     }
 }
@@ -1061,6 +1552,8 @@ pub struct Engine {
     pub moe_experts: Option<(usize, usize)>,
     /// Set when routed experts are read from the GGUF on demand instead of kept in RAM.
     pub moe_store: Option<Arc<ExpertStore>>,
+    /// Gemma 4 per-layer embeddings (E2B/E4B).
+    ple: Option<crate::ple::PleModel>,
 }
 
 /// Control and user-defined token ids from GGUF `tokenizer.ggml.token_type` (types 3 and 4),
@@ -1132,13 +1625,14 @@ impl Engine {
             && matches!(gpu_mode, GpuLayersMode::CpuOnly | GpuLayersMode::Auto);
         cfg.max_seq_len = fit_context(cfg.max_seq_len, cfg.train_ctx, cfg.kv_bytes_per_token());
         let max_seq_len = cfg.max_seq_len;
+        let kv_bytes = (max_seq_len * cfg.kv_bytes_per_token()) as u64;
+        crate::simd::set_iq_unpack(iq_unpack_fits(gguf, kv_bytes, ram_budget_mb));
         let emb_info = gguf.tensors.get("token_embd.weight").ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "Missing token_embd.weight")
         })?;
         let vocab_size = cfg.vocab_size;
         let hidden_size = cfg.hidden_size;
         let num_layers = cfg.num_layers;
-        let head_dim = cfg.head_dim;
         let rope_theta = cfg.rope_theta;
 
         let mut file = File::open(&gguf.path)?;
@@ -1183,8 +1677,8 @@ impl Engine {
         } else {
             None
         };
-        let is_norm_rope = cfg.arch == "llama";
-        let linear_factors = (cfg.rope_linear_scale != 1.0).then(|| vec![cfg.rope_linear_scale; head_dim / 2]);
+        let is_norm_rope = matches!(cfg.arch.as_str(), "llama" | "mistral3");
+        let linear_factors = (cfg.rope_linear_scale != 1.0).then(|| vec![cfg.rope_linear_scale; cfg.rope_n_rot / 2]);
         let rope = RopeTables::with_rot(
             cfg.rope_n_rot,
             max_seq_len,
@@ -1192,9 +1686,10 @@ impl Engine {
             is_norm_rope,
             rope_freqs.as_deref().or(linear_factors.as_deref()),
             cfg.rope_mscale,
+            cfg.rope_yarn.as_ref(),
         );
-        let rope_swa = (cfg.swa_period > 0 && cfg.rope_theta_swa != rope_theta)
-            .then(|| RopeTables::new(head_dim, max_seq_len, cfg.rope_theta_swa, is_norm_rope, None));
+        let rope_swa = ((cfg.swa_period > 0 || !cfg.swa_layers.is_empty()) && cfg.rope_theta_swa != rope_theta)
+            .then(|| RopeTables::with_rot(cfg.rope_n_rot_swa, max_seq_len, cfg.rope_theta_swa, is_norm_rope, None, 1.0, None));
 
         let prefer_q4 = matches!(mode, EngineMode::TurboQ4);
         // Mixture-of-experts models run on the CPU with all layers in RAM (no GPU or streaming yet).
@@ -1231,8 +1726,7 @@ impl Engine {
 
         if use_streaming {
             let head_ref = lm_head_q8.as_ref().unwrap_or(&token_embd_q8);
-            let mut fast_head = FastLmHead::build(head_ref, pool);
-            fast_head.always_verify = special_token_ids(gguf);
+            let fast_head = build_fast_head(gguf, &cfg.arch, head_ref, pool);
             Self::load_streaming_backend(
                 gguf,
                 &mut file,
@@ -1250,24 +1744,65 @@ impl Engine {
 
             for l in 0..num_layers {
                 let norms = read_layer_norms(gguf, &mut file, l, &cfg)?;
+                let ld = *cfg.ld(l);
 
                 let qkv_name = format!("blk.{l}.attn_qkv.weight");
-                let (mut wq, mut wk, mut wv) = if gguf.tensors.contains_key(&qkv_name) {
+                let v_name = format!("blk.{l}.attn_v.weight");
+                let gdn = if ld.recurrent {
+                    let g = crate::gdn::GdnLayer::load(gguf, &mut file, l, hidden_size, cfg.gdn.as_ref().unwrap())?;
+                    resident_layer_bytes += g.byte_len();
+                    Some(g)
+                } else {
+                    None
+                };
+                let mut w_qgate = None;
+                let (mut wq, mut wk, mut wv) = if ld.recurrent {
+                    (TiledMatrix::empty(), TiledMatrix::empty(), TiledMatrix::empty())
+                } else if cfg.attn_out_gate {
+                    // Qwen3.5: per head, `head_dim` query rows then `head_dim` gate rows.
+                    let name = format!("blk.{l}.attn_q.weight");
+                    let hd = ld.head_dim;
+                    let pick = |gate: bool| (0..ld.num_heads).map(move |h| (2 * h + gate as usize) * hd..(2 * h + gate as usize + 1) * hd);
+                    let q = load_tiled_row_ranges(gguf, &mut file, &name, pick(false), prefer_q4)?;
+                    w_qgate = Some(load_tiled_row_ranges(gguf, &mut file, &name, pick(true), prefer_q4)?);
+                    (
+                        q,
+                        load_tiled(gguf, &mut file, &format!("blk.{l}.attn_k.weight"), prefer_q4)?,
+                        load_tiled(gguf, &mut file, &v_name, prefer_q4)?,
+                    )
+                } else if ld.kv_src != l {
+                    // Gemma 4: attends to an earlier layer's K/V; only Q is computed here.
+                    (
+                        load_tiled(gguf, &mut file, &format!("blk.{l}.attn_q.weight"), prefer_q4)?,
+                        TiledMatrix::empty(),
+                        TiledMatrix::empty(),
+                    )
+                } else if gguf.tensors.contains_key(&qkv_name) {
                     // Fused Q|K|V rows (Phi-3/4).
-                    let (q, kv) = (cfg.q_dim, cfg.kv_dim);
+                    let (q, kv) = (ld.q_dim(), ld.kv_dim());
                     (
                         load_tiled_rows(gguf, &mut file, &qkv_name, 0, q, prefer_q4)?,
                         load_tiled_rows(gguf, &mut file, &qkv_name, q, q + kv, prefer_q4)?,
                         load_tiled_rows(gguf, &mut file, &qkv_name, q + kv, q + 2 * kv, prefer_q4)?,
                     )
                 } else {
+                    let k_name = format!("blk.{l}.attn_k.weight");
+                    // Gemma 4 full-attention layers without `attn_v` use the K projection as V.
+                    let v_src = if !gguf.tensors.contains_key(&v_name) && cfg.v_norm { &k_name } else { &v_name };
                     (
                         load_tiled(gguf, &mut file, &format!("blk.{l}.attn_q.weight"), prefer_q4)?,
-                        load_tiled(gguf, &mut file, &format!("blk.{l}.attn_k.weight"), prefer_q4)?,
-                        load_tiled(gguf, &mut file, &format!("blk.{l}.attn_v.weight"), prefer_q4)?,
+                        load_tiled(gguf, &mut file, &k_name, prefer_q4)?,
+                        load_tiled(gguf, &mut file, v_src, prefer_q4)?,
                     )
                 };
-                let wo = load_tiled(gguf, &mut file, &format!("blk.{l}.attn_output.weight"), prefer_q4)?;
+                let wo = if ld.recurrent {
+                    TiledMatrix::empty()
+                } else {
+                    load_tiled(gguf, &mut file, &format!("blk.{l}.attn_output.weight"), prefer_q4)?
+                };
+                if let Some(ref g) = w_qgate {
+                    resident_layer_bytes += g.byte_len();
+                }
                 let gate_name = format!("blk.{l}.ffn_gate.weight");
                 let up_name = format!("blk.{l}.ffn_up.weight");
                 let down_name = format!("blk.{l}.ffn_down.weight");
@@ -1292,7 +1827,7 @@ impl Engine {
                 let mut w_gate = if moe.is_some() {
                     TiledMatrix::empty()
                 } else if fused_up {
-                    load_tiled_rows(gguf, &mut file, &up_name, 0, cfg.intermediate_size, prefer_q4)?
+                    load_tiled_rows(gguf, &mut file, &up_name, 0, ld.ffn, prefer_q4)?
                 } else {
                     load_tiled(gguf, &mut file, &gate_name, prefer_q4)?
                 };
@@ -1371,7 +1906,7 @@ impl Engine {
                         Some((up_rows, dn_cols)),
                     )
                 } else {
-                    let ff = cfg.intermediate_size;
+                    let ff = ld.ffn;
                     (
                         if fused_up {
                             load_tiled_rows(gguf, &mut file, &up_name, ff, 2 * ff, prefer_q4)?
@@ -1383,7 +1918,7 @@ impl Engine {
                     )
                 };
 
-                let same_qkv_kind = wq.same_tile_kind(&wk) && wq.same_tile_kind(&wv);
+                let same_qkv_kind = ld.kv_src == l && !ld.recurrent && wq.same_tile_kind(&wk) && wq.same_tile_kind(&wv);
                 let wqkv_merged = if same_qkv_kind {
                     let q_take = std::mem::replace(&mut wq, TiledMatrix::empty());
                     let k_take = std::mem::replace(&mut wk, TiledMatrix::empty());
@@ -1419,6 +1954,20 @@ impl Engine {
                 if let Some(ref m) = moe {
                     resident_layer_bytes += m.byte_len();
                 }
+                let ple = if cfg.ple_dim > 0 {
+                    Some(crate::ple::PleLayer::load(gguf, &mut file, l, cfg.ple_dim, cfg.hidden_size)?)
+                } else {
+                    None
+                };
+                if let Some(ref p) = ple {
+                    resident_layer_bytes += p.byte_len();
+                }
+                let scale_name = format!("blk.{l}.layer_output_scale.weight");
+                let out_scale = if gguf.tensors.contains_key(&scale_name) {
+                    gguf.read_tensor_f32(&mut file, &scale_name)?.first().copied().unwrap_or(1.0)
+                } else {
+                    1.0
+                };
 
                 layers.push(InMemoryLayer {
                     norms,
@@ -1433,8 +1982,19 @@ impl Engine {
                     w_down,
                     relu2_exact_ffn,
                     moe,
+                    ple,
+                    out_scale,
+                    gdn,
+                    w_qgate,
                 });
             }
+            let ple = if cfg.ple_dim > 0 {
+                let p = crate::ple::PleModel::load(gguf, &mut file, cfg.ple_dim, num_layers, hidden_size, cfg.rms_eps)?;
+                resident_layer_bytes += p.byte_len();
+                Some(p)
+            } else {
+                None
+            };
 
             // If ALL layers fit on GPU, also try uploading LM-Head to GPU (skips CPU FastLmHead build + saves ~100 MiB RAM!)
             let mut gpu_layers = 0usize;
@@ -1466,9 +2026,7 @@ impl Engine {
                 FastLmHead::empty()
             } else {
                 let head_ref = lm_head_q8.as_ref().unwrap_or(&token_embd_q8);
-                let mut head = FastLmHead::build(head_ref, pool);
-                head.always_verify = special_token_ids(gguf);
-                head
+                build_fast_head(gguf, &cfg.arch, head_ref, pool)
             };
 
             Ok(Self {
@@ -1489,6 +2047,7 @@ impl Engine {
                 streamed_layer_bytes_per_token: 0,
                 moe_experts: moe_params.as_ref().map(|p| (p.n_expert, p.n_used)),
                 moe_store,
+                ple,
             })
         }
     }
@@ -1613,6 +2172,7 @@ impl Engine {
             streamed_layer_bytes_per_token,
             moe_experts: None,
             moe_store: None,
+            ple: None,
         })
     }
 
@@ -1639,6 +2199,11 @@ impl Engine {
 
     /// Returns `true` when all transformer layers and the LM head run on the GPU
     /// (so CPU worker threads do not need spin-wait burst mode during generation).
+    #[inline]
+    pub fn layers_in_memory(&self) -> bool {
+        matches!(self.layers, LayerBackend::InMemory(_))
+    }
+
     #[inline]
     pub fn is_full_gpu(&self) -> bool {
         self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head
@@ -1763,10 +2328,21 @@ impl Engine {
             let e = (s + chunk).min(vocab);
             let o = unsafe { &mut *out.get() };
             for v in s..e {
-                o[v] = head_q8.dot_row_exact(v, act, z);
+                o[v] = self.softcap(head_q8.dot_row_exact(v, act, z));
             }
         });
         *logits = out.0.into_inner();
+    }
+
+    /// Gemma 4 final logit softcapping `c * tanh(z / c)` (identity when the model has none).
+    #[inline]
+    fn softcap(&self, z: f32) -> f32 {
+        let c = self.cfg.final_softcap;
+        if c == 0.0 {
+            z
+        } else {
+            (z / c).tanh() * c
+        }
     }
 
     /// `-log p(target)` for several final hidden states (`hiddens`: `targets.len()` rows of
@@ -1806,7 +2382,7 @@ impl Engine {
                 let o = unsafe { &mut *out.get() };
                 for v in c * chunk..((c + 1) * chunk).min(vocab) {
                     for t in 0..n {
-                        o[t * vocab + v] = head_q8.dot_row_exact(v, &acts[t], &zs[t]);
+                        o[t * vocab + v] = self.softcap(head_q8.dot_row_exact(v, &acts[t], &zs[t]));
                     }
                 }
             });
@@ -1904,7 +2480,6 @@ impl Engine {
                             kv,
                             scratch,
                             pool,
-                            true,
                         );
                         let score_start = score_from.saturating_sub(offset);
                         let t_head = profile::now();
@@ -1994,18 +2569,78 @@ impl Engine {
         if sampler.params.is_greedy() {
             return self.forward_token_greedy(token_id, pos, kv, scratch, pool, mode, head_strategy);
         }
+        if pos >= self.cfg.max_seq_len {
+            self.forward_token_logits(token_id, pos, kv, scratch, pool, mode, logits_buf);
+            return sampler.sample(logits_buf, history);
+        }
+        self.forward_hidden(token_id, pos, kv, scratch, pool, mode);
+        self.sample_from_hidden(scratch, pool, head_strategy, sampler, history, logits_buf)
+    }
+
+    /// Samples the next token from the final hidden state in `scratch.x`.
+    fn sample_from_hidden(
+        &self,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+        head_strategy: LmHeadStrategy,
+        sampler: &mut crate::sampler::Sampler,
+        history: &[u32],
+        logits_buf: &mut Vec<f32>,
+    ) -> (u32, f32) {
         if let LmHeadStrategy::SubspaceTopK(k_verify) = head_strategy {
-            if !self.is_full_gpu()
-                && self.fast_head.vocab_size > 0
-                && sampler.params.can_use_subspace_topk()
-                && pos < self.cfg.max_seq_len
-            {
-                self.forward_hidden(token_id, pos, kv, scratch, pool, mode);
+            if !self.is_full_gpu() && self.fast_head.vocab_size > 0 && sampler.params.can_use_subspace_topk() {
                 return self.sample_from_hidden_subspace(scratch, pool, k_verify, sampler, history);
             }
         }
-        self.forward_token_logits(token_id, pos, kv, scratch, pool, mode, logits_buf);
+        self.compute_logits_from_hidden(scratch, pool, logits_buf);
         sampler.sample(logits_buf, history)
+    }
+
+    /// Runs `cur_token` and `drafts` through the model in one sweep, then samples each position with
+    /// the caller's sampler, as token-by-token decoding would, and stops at the first token that is
+    /// not the draft. Every token is drawn from the target's own distribution and uses one random
+    /// number, so with a fixed seed the text is the same as without drafts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn speculative_verify_sampled(
+        &self,
+        cur_token: u32,
+        drafts: &[u32],
+        pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut DecodeScratch,
+        pool: &SubCorePool,
+        head_strategy: LmHeadStrategy,
+        sampler: &mut crate::sampler::Sampler,
+        history: &[u32],
+    ) -> Vec<u32> {
+        let mut logits = Vec::new();
+        let layers = match self.layers {
+            LayerBackend::InMemory(ref layers) if !drafts.is_empty() && self.gpu_layers == 0 => layers,
+            _ => {
+                let (next, _) = self.forward_token_sampled(
+                    cur_token, pos, kv, scratch, pool, EngineMode::Turbo, head_strategy, sampler, history, &mut logits,
+                );
+                return vec![next];
+            }
+        };
+        let mut seq = Vec::with_capacity(1 + drafts.len());
+        seq.push(cur_token);
+        seq.extend_from_slice(drafts);
+        self.forward_hidden_batch_into_scratch(layers, &seq, pos, kv, scratch, pool);
+        let d = self.cfg.hidden_size;
+        let mut hist = history.to_vec();
+        let mut accepted = Vec::with_capacity(seq.len());
+        for idx in 0..seq.len() {
+            // SAFETY: the batch call above filled `seq.len()` rows of `d` floats.
+            scratch.x.copy_from_slice(unsafe { &scratch.batch.xs.as_slice()[idx * d..(idx + 1) * d] });
+            let (tok, _) = self.sample_from_hidden(scratch, pool, head_strategy, sampler, &hist, &mut logits);
+            accepted.push(tok);
+            hist.push(tok);
+            if drafts.get(idx) != Some(&tok) {
+                break;
+            }
+        }
+        accepted
     }
 
     fn sample_from_hidden_subspace(
@@ -2033,6 +2668,11 @@ impl Engine {
             pool,
             n_verify,
         );
+        if self.cfg.final_softcap != 0.0 {
+            for c in cands.iter_mut() {
+                c.1 = self.softcap(c.1);
+            }
+        }
         sampler.sample_sparse(&mut cands, history)
     }
 
@@ -2275,7 +2915,7 @@ impl Engine {
             }
         }
 
-        self.forward_hidden_batch_into_scratch(layers, seq, pos, kv, scratch, pool, true);
+        self.forward_hidden_batch_into_scratch(layers, seq, pos, kv, scratch, pool);
         let head_q8 = self.lm_head_q8.as_ref().unwrap_or(&self.token_embd_q8);
         let d = self.cfg.hidden_size;
 
@@ -2343,7 +2983,16 @@ impl Engine {
         // `_mode` is kept for API stability: the weight format is fixed at load time and every
         // remaining mode runs the same dense per-token path.
         let t_hidden = profile::now();
+        if pos == 0 {
+            kv.reset_recurrent();
+        }
         self.embed_into(token_id, &mut scratch.x);
+        if let Some(ref p) = self.ple {
+            scratch.ple_inp.resize(p.dim * p.n_layers, 0.0);
+            if let Err(err) = p.token_inputs(token_id, &scratch.x, &mut scratch.ple_inp, Some(pool)) {
+                eprintln!("[BeeBit] per-layer embedding read failed: {err}");
+            }
+        }
 
         // GPU layers `0..self.gpu_layers` (followed seamlessly by CPU layers `self.gpu_layers..num_layers`!)
         if let Some(ref g_mtx) = self.gpu {
@@ -2396,211 +3045,248 @@ impl Engine {
         pool: &SubCorePool,
     ) {
         let cfg = &self.cfg;
-        let hd = cfg.head_dim;
+        let ld = cfg.ld(layer_idx);
+        let hd = ld.head_dim;
+        let (n_heads, n_kv) = (ld.num_heads, ld.num_kv_heads);
+        let q_dim = ld.q_dim();
+        let ffn = ld.ffn;
+        // Layers that reuse an earlier layer's K/V compute only Q.
+        let own_kv = ld.kv_src == layer_idx;
         let groups_per_head = hd / 4;
         let t_attn = profile::now();
-
-        // 1. Attention RMSNorm + Activation Quantize (W1.58A8 per-vector for BitNet, Q8K for Qwen/Llama)
-        rmsnorm(
-            &scratch.x,
-            &layer.norms.attn_norm,
-            cfg.rms_eps,
-            &mut scratch.x_norm,
-        );
-        let use_w158a8 = cfg.is_relu2 && matches!(layer.wq, TiledMatrix::I2S { .. });
-        let use_q8_0_qkv = !use_w158a8 && layer.use_q8_0_qkv();
-        if use_w158a8 {
-            scratch.act_d_i8.quantize_from_f32(&scratch.x_norm);
-        } else if use_q8_0_qkv {
-            quantize_f32_to_q8_0(&scratch.x_norm, &mut scratch.act_d_q8_0);
-        } else {
-            quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
-        }
-
-        // 2. SINGLE-BARRIER CONTIGUOUS QKV + QK-RMSNorm + RoPE + F16 KV-Cache Write!
-        let gqa_mul = cfg.num_heads / cfg.num_kv_heads;
-        let inv_sqrt_hd = cfg.attn_scale;
-        let seq_len = pos + 1;
-        let w0 = cfg.attn_window_start(layer_idx, pos);
-        let rope = self.rope_for(layer_idx);
-        let layer_kv_base = layer_idx * cfg.max_seq_len * cfg.kv_dim;
-        let kv_base_off = layer_kv_base + pos * cfg.kv_dim;
-        let act_d = &scratch.act_d;
-        let act_d_q8_0 = &scratch.act_d_q8_0;
-        let act_d_i8 = &scratch.act_d_i8;
-        let attn_out_sync = &scratch.attn_out;
-        let kv_sync = SyncKv(UnsafeCell::new(kv));
-
-        let total_head_tasks = cfg.num_heads + 2 * cfg.num_kv_heads;
-        let q_sync = &scratch.q;
-
-        pool.parallel_for(total_head_tasks, |_tid, h_task| {
-            let mut head_buf = [0.0f32; 256];
-            if let Some(ref wqkv) = layer.wqkv_merged {
-                let rg_base = h_task * groups_per_head;
-                for g in 0..groups_per_head {
-                    let v4 = if use_q8_0_qkv {
-                        wqkv.gemv_row_group_q8_0(rg_base + g, act_d_q8_0)
-                    } else {
-                        wqkv.gemv_row_group(rg_base + g, act_d)
-                    };
-                    head_buf[g * 4..g * 4 + 4].copy_from_slice(&v4);
-                }
-            } else if h_task < cfg.num_heads {
-                let rg_base = h_task * groups_per_head;
-                for g in 0..groups_per_head {
-                    let v4 = if use_w158a8 {
-                        layer.wq.gemv_row_group_w158a8(rg_base + g, act_d_i8)
-                    } else if use_q8_0_qkv {
-                        layer.wq.gemv_row_group_q8_0(rg_base + g, act_d_q8_0)
-                    } else {
-                        layer.wq.gemv_row_group(rg_base + g, act_d)
-                    };
-                    head_buf[g * 4..g * 4 + 4].copy_from_slice(&v4);
-                }
-            } else if h_task < cfg.num_heads + cfg.num_kv_heads {
-                let hk = h_task - cfg.num_heads;
-                let rg_base = hk * groups_per_head;
-                for g in 0..groups_per_head {
-                    let v4 = if use_w158a8 {
-                        layer.wk.gemv_row_group_w158a8(rg_base + g, act_d_i8)
-                    } else if use_q8_0_qkv {
-                        layer.wk.gemv_row_group_q8_0(rg_base + g, act_d_q8_0)
-                    } else {
-                        layer.wk.gemv_row_group(rg_base + g, act_d)
-                    };
-                    head_buf[g * 4..g * 4 + 4].copy_from_slice(&v4);
-                }
-            } else {
-                let hv = h_task - cfg.num_heads - cfg.num_kv_heads;
-                let rg_base = hv * groups_per_head;
-                for g in 0..groups_per_head {
-                    let v4 = if use_w158a8 {
-                        layer.wv.gemv_row_group_w158a8(rg_base + g, act_d_i8)
-                    } else if use_q8_0_qkv {
-                        layer.wv.gemv_row_group_q8_0(rg_base + g, act_d_q8_0)
-                    } else {
-                        layer.wv.gemv_row_group(rg_base + g, act_d)
-                    };
-                    head_buf[g * 4..g * 4 + 4].copy_from_slice(&v4);
-                }
-            }
-
-            if h_task < cfg.num_heads {
-                if let Some(ref qb) = layer.norms.q_bias {
-                    let b_slice = &qb[h_task * hd..(h_task + 1) * hd];
-                    for j in 0..hd {
-                        head_buf[j] += b_slice[j];
-                    }
-                }
-                if let Some(ref qn) = layer.norms.q_norm {
-                    rmsnorm_inplace(&mut head_buf[..hd], qn, cfg.rms_eps);
-                }
-                rope.apply_inplace(&mut head_buf[..hd], pos);
-                unsafe {
-                    let q_dst = &mut (&mut *q_sync.get())[h_task * hd..(h_task + 1) * hd];
-                    q_dst.copy_from_slice(&head_buf[..hd]);
-                }
-            } else if h_task < cfg.num_heads + cfg.num_kv_heads {
-                let hk = h_task - cfg.num_heads;
-                if let Some(ref kb) = layer.norms.k_bias {
-                    let b_slice = &kb[hk * hd..(hk + 1) * hd];
-                    for j in 0..hd {
-                        head_buf[j] += b_slice[j];
-                    }
-                }
-                if let Some(ref kn) = layer.norms.k_norm {
-                    rmsnorm_inplace(&mut head_buf[..hd], kn, cfg.rms_eps);
-                }
-                rope.apply_inplace(&mut head_buf[..hd], pos);
-                unsafe {
-                    let kv_mut = &mut **kv_sync.get();
-                    let off = kv_base_off + hk * hd;
-                    kv_mut.store_k(off, &head_buf[..hd]);
-                }
-            } else {
-                let hv = h_task - cfg.num_heads - cfg.num_kv_heads;
-                if let Some(ref vb) = layer.norms.v_bias {
-                    let b_slice = &vb[hv * hd..(hv + 1) * hd];
-                    for j in 0..hd {
-                        head_buf[j] += b_slice[j];
-                    }
-                }
-                unsafe {
-                    let kv_mut = &mut **kv_sync.get();
-                    let off = kv_base_off + hv * hd;
-                    kv_mut.store_v(off, &head_buf[..hd]);
-                }
-            }
-        });
-
-        let kv_ref: &KvCache = unsafe { *kv_sync.get() };
-        pool.parallel_for(cfg.num_heads, |_tid, hq| {
-            let hkv = hq / gqa_mul;
-            let q_slice = unsafe { &(&*q_sync.get())[hq * hd..(hq + 1) * hd] };
-            let mut out_head = [0.0f32; 256];
-            attention_online_head(
-                q_slice,
-                kv_ref,
-                layer_kv_base + w0 * cfg.kv_dim + hkv * hd,
-                cfg.kv_dim,
-                seq_len - w0,
-                inv_sqrt_hd,
-                &mut out_head[..hd],
+        if let Some(ref g) = layer.gdn {
+            // Qwen3.5 Gated DeltaNet mixer instead of attention.
+            let d = cfg.hidden_size;
+            rmsnorm(&scratch.x, &layer.norms.attn_norm, cfg.rms_eps, &mut scratch.x_norm);
+            let dims = cfg.gdn.expect("Gated DeltaNet layer without dims");
+            let proj = unsafe { &mut (&mut *scratch.proj_tmp.get())[..d] };
+            g.forward(
+                &dims,
+                &scratch.x_norm,
+                1,
+                d,
+                kv.recurrent_state(layer_idx, dims.state_len()),
+                cfg.rms_eps,
+                proj,
+                d,
+                &mut scratch.gdn,
+                pool,
             );
-            unsafe {
-                let dst = &mut (&mut *attn_out_sync.get())[hq * hd..(hq + 1) * hd];
-                dst.copy_from_slice(&out_head[..hd]);
+            for i in 0..d {
+                scratch.x[i] += proj[i];
             }
-        });
-
-        // 4. Optional BitNet `attn_sub_norm` + Output Projection `W_o * attn_out` + Residual Add onto `x`
-        if let Some(ref sub_n) = layer.norms.attn_sub_norm {
-            let attn_mut = unsafe { &mut *attn_out_sync.get() };
-            rmsnorm_inplace(attn_mut, sub_n, cfg.rms_eps);
-        }
-        let attn_slice = unsafe { &*attn_out_sync.get() };
-        let use_q8_0_wo = !use_w158a8 && layer.use_q8_0_wo();
-        if use_w158a8 {
-            scratch.act_q_i8.quantize_from_f32(attn_slice);
-        } else if use_q8_0_wo {
-            quantize_f32_to_q8_0(attn_slice, &mut scratch.act_q_q8_0);
         } else {
-            quantize_f32_to_q8k(attn_slice, &mut scratch.act_q);
-        }
-        let act_q = &scratch.act_q;
-        let act_q_q8_0 = &scratch.act_q_q8_0;
-        let act_q_i8 = &scratch.act_q_i8;
-        let proj_sync = &scratch.proj_tmp;
-        let wo_groups = cfg.hidden_size / 4;
-        let wo_step = 16usize; // 64 rows per micro-task
-        let wo_tasks = (wo_groups + wo_step - 1) / wo_step;
 
-        pool.parallel_for(wo_tasks, |_tid, task_idx| {
-            let g_start = task_idx * wo_step;
-            let g_end = (g_start + wo_step).min(wo_groups);
-            for g in g_start..g_end {
-                let v4 = if use_w158a8 {
-                    layer.wo.gemv_row_group_w158a8(g, act_q_i8)
-                } else if use_q8_0_wo {
-                    layer.wo.gemv_row_group_q8_0(g, act_q_q8_0)
+            // 1. Attention RMSNorm + Activation Quantize (W1.58A8 per-vector for BitNet, Q8K for Qwen/Llama)
+            rmsnorm(
+                &scratch.x,
+                &layer.norms.attn_norm,
+                cfg.rms_eps,
+                &mut scratch.x_norm,
+            );
+            let use_w158a8 = cfg.is_relu2 && matches!(layer.wq, TiledMatrix::I2S { .. });
+            let use_q8_0_qkv = !use_w158a8 && layer.use_q8_0_qkv();
+            if use_w158a8 {
+                scratch.act_d_i8.quantize_from_f32(&scratch.x_norm);
+            } else if use_q8_0_qkv {
+                quantize_f32_to_q8_0(&scratch.x_norm, &mut scratch.act_d_q8_0);
+            } else {
+                quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
+            }
+
+            // 2. SINGLE-BARRIER CONTIGUOUS QKV + QK-RMSNorm + RoPE + F16 KV-Cache Write!
+            let gqa_mul = n_heads / n_kv;
+            let inv_sqrt_hd = cfg.attn_scale;
+            let seq_len = pos + 1;
+            let w0 = cfg.attn_window_start(layer_idx, pos);
+            let rope = self.rope_for(layer_idx);
+            let kv_base_off = kv.offset(layer_idx, 0, pos);
+            let kv_head_stride = kv.max_seq_len * hd;
+            let act_d = &scratch.act_d;
+            let act_d_q8_0 = &scratch.act_d_q8_0;
+            let act_d_i8 = &scratch.act_d_i8;
+            let attn_out_sync = &scratch.attn_out;
+            let kv_sync = SyncKv(UnsafeCell::new(kv));
+
+            let total_head_tasks = n_heads + if own_kv { 2 * n_kv } else { 0 };
+            let q_sync = &scratch.q;
+
+            pool.parallel_for(total_head_tasks, |_tid, h_task| {
+                let mut head_buf = [0.0f32; MAX_HEAD_DIM];
+                if let Some(ref wqkv) = layer.wqkv_merged {
+                    let rg_base = h_task * groups_per_head;
+                    for g in 0..groups_per_head {
+                        let v4 = if use_q8_0_qkv {
+                            wqkv.gemv_row_group_q8_0(rg_base + g, act_d_q8_0)
+                        } else {
+                            wqkv.gemv_row_group(rg_base + g, act_d)
+                        };
+                        head_buf[g * 4..g * 4 + 4].copy_from_slice(&v4);
+                    }
+                } else if h_task < n_heads {
+                    let rg_base = h_task * groups_per_head;
+                    for g in 0..groups_per_head {
+                        let v4 = if use_w158a8 {
+                            layer.wq.gemv_row_group_w158a8(rg_base + g, act_d_i8)
+                        } else if use_q8_0_qkv {
+                            layer.wq.gemv_row_group_q8_0(rg_base + g, act_d_q8_0)
+                        } else {
+                            layer.wq.gemv_row_group(rg_base + g, act_d)
+                        };
+                        head_buf[g * 4..g * 4 + 4].copy_from_slice(&v4);
+                    }
+                } else if h_task < n_heads + n_kv {
+                    let hk = h_task - n_heads;
+                    let rg_base = hk * groups_per_head;
+                    for g in 0..groups_per_head {
+                        let v4 = if use_w158a8 {
+                            layer.wk.gemv_row_group_w158a8(rg_base + g, act_d_i8)
+                        } else if use_q8_0_qkv {
+                            layer.wk.gemv_row_group_q8_0(rg_base + g, act_d_q8_0)
+                        } else {
+                            layer.wk.gemv_row_group(rg_base + g, act_d)
+                        };
+                        head_buf[g * 4..g * 4 + 4].copy_from_slice(&v4);
+                    }
                 } else {
-                    layer.wo.gemv_row_group(g, act_q)
-                };
-                unsafe {
-                    (&mut *proj_sync.get())[g * 4..g * 4 + 4].copy_from_slice(&v4);
+                    let hv = h_task - n_heads - n_kv;
+                    let rg_base = hv * groups_per_head;
+                    for g in 0..groups_per_head {
+                        let v4 = if use_w158a8 {
+                            layer.wv.gemv_row_group_w158a8(rg_base + g, act_d_i8)
+                        } else if use_q8_0_qkv {
+                            layer.wv.gemv_row_group_q8_0(rg_base + g, act_d_q8_0)
+                        } else {
+                            layer.wv.gemv_row_group(rg_base + g, act_d)
+                        };
+                        head_buf[g * 4..g * 4 + 4].copy_from_slice(&v4);
+                    }
+                }
+
+                if h_task < n_heads {
+                    if let Some(ref qb) = layer.norms.q_bias {
+                        let b_slice = &qb[h_task * hd..(h_task + 1) * hd];
+                        for j in 0..hd {
+                            head_buf[j] += b_slice[j];
+                        }
+                    }
+                    if let Some(ref qn) = layer.norms.q_norm {
+                        rmsnorm_inplace(&mut head_buf[..hd], qn, cfg.rms_eps);
+                    }
+                    rope.apply_inplace(&mut head_buf[..hd], pos);
+                    scale_query(&mut head_buf[..hd], cfg.q_temperature(pos));
+                    unsafe {
+                        let q_dst = &mut (&mut *q_sync.get())[h_task * hd..(h_task + 1) * hd];
+                        q_dst.copy_from_slice(&head_buf[..hd]);
+                    }
+                } else if h_task < n_heads + n_kv {
+                    let hk = h_task - n_heads;
+                    if let Some(ref kb) = layer.norms.k_bias {
+                        let b_slice = &kb[hk * hd..(hk + 1) * hd];
+                        for j in 0..hd {
+                            head_buf[j] += b_slice[j];
+                        }
+                    }
+                    if let Some(ref kn) = layer.norms.k_norm {
+                        rmsnorm_inplace(&mut head_buf[..hd], kn, cfg.rms_eps);
+                    }
+                    rope.apply_inplace(&mut head_buf[..hd], pos);
+                    unsafe {
+                        let kv_mut = &mut **kv_sync.get();
+                        let off = kv_base_off + hk * kv_head_stride;
+                        kv_mut.store_k(off, &head_buf[..hd]);
+                    }
+                } else {
+                    let hv = h_task - n_heads - n_kv;
+                    if let Some(ref vb) = layer.norms.v_bias {
+                        let b_slice = &vb[hv * hd..(hv + 1) * hd];
+                        for j in 0..hd {
+                            head_buf[j] += b_slice[j];
+                        }
+                    }
+                    if cfg.v_norm {
+                        rmsnorm_inplace(&mut head_buf[..hd], &ONES[..hd], cfg.rms_eps);
+                    }
+                    unsafe {
+                        let kv_mut = &mut **kv_sync.get();
+                        let off = kv_base_off + hv * kv_head_stride;
+                        kv_mut.store_v(off, &head_buf[..hd]);
+                    }
+                }
+            });
+
+            // Qwen3.5 output gates: the gate rows of `attn_q`, same activations as Q.
+            if let Some(ref wg) = layer.w_qgate {
+                scratch.qgate.resize(q_dim, 0.0);
+                let gp = SyncPtrF32(scratch.qgate.as_mut_ptr());
+                let groups = q_dim / 4;
+                pool.parallel_for(groups.div_ceil(16), |_tid, t| {
+                    for g in t * 16..(t * 16 + 16).min(groups) {
+                        let v4 = if use_q8_0_qkv { wg.gemv_row_group_q8_0(g, act_d_q8_0) } else { wg.gemv_row_group(g, act_d) };
+                        unsafe { std::ptr::copy_nonoverlapping(v4.as_ptr(), gp.get().add(g * 4), 4) };
+                    }
+                });
+            }
+            let kv_ref: &KvCache = unsafe { *kv_sync.get() };
+            unsafe {
+                decode_attention(kv_ref, layer_idx, n_kv, gqa_mul, hd, w0, seq_len, inv_sqrt_hd, &*q_sync.get(), &mut *attn_out_sync.get(), pool);
+            }
+
+            if layer.w_qgate.is_some() {
+                let attn_mut = unsafe { &mut (&mut *attn_out_sync.get())[..q_dim] };
+                for (a, &g) in attn_mut.iter_mut().zip(&scratch.qgate[..q_dim]) {
+                    *a *= 1.0 / (1.0 + (-g).exp());
                 }
             }
-        });
-        if let Some(ref pn) = layer.norms.post_attn_norm {
-            rmsnorm_inplace(unsafe { &mut (&mut *proj_sync.get())[..cfg.hidden_size] }, pn, cfg.rms_eps);
-        }
-        let proj_out = unsafe { &*proj_sync.get() };
-        for i in 0..cfg.hidden_size {
-            scratch.x[i] += proj_out[i];
-        }
+            // 4. Optional BitNet `attn_sub_norm` + Output Projection `W_o * attn_out` + Residual Add onto `x`
+            if let Some(ref sub_n) = layer.norms.attn_sub_norm {
+                let attn_mut = unsafe { &mut (&mut *attn_out_sync.get())[..q_dim] };
+                rmsnorm_inplace(attn_mut, sub_n, cfg.rms_eps);
+            }
+            let attn_slice = unsafe { &(&*attn_out_sync.get())[..q_dim] };
+            let use_q8_0_wo = !use_w158a8 && layer.use_q8_0_wo();
+            if use_w158a8 {
+                scratch.act_q_i8.quantize_from_f32(attn_slice);
+            } else if use_q8_0_wo {
+                quantize_f32_to_q8_0(attn_slice, &mut scratch.act_q_q8_0);
+            } else {
+                quantize_f32_to_q8k(attn_slice, &mut scratch.act_q);
+            }
+            let act_q = &scratch.act_q;
+            let act_q_q8_0 = &scratch.act_q_q8_0;
+            let act_q_i8 = &scratch.act_q_i8;
+            let proj_sync = &scratch.proj_tmp;
+            let wo_groups = cfg.hidden_size / 4;
+            let wo_step = 16usize; // 64 rows per micro-task
+            let wo_tasks = (wo_groups + wo_step - 1) / wo_step;
 
+            pool.parallel_for(wo_tasks, |_tid, task_idx| {
+                let g_start = task_idx * wo_step;
+                let g_end = (g_start + wo_step).min(wo_groups);
+                for g in g_start..g_end {
+                    let v4 = if use_w158a8 {
+                        layer.wo.gemv_row_group_w158a8(g, act_q_i8)
+                    } else if use_q8_0_wo {
+                        layer.wo.gemv_row_group_q8_0(g, act_q_q8_0)
+                    } else {
+                        layer.wo.gemv_row_group(g, act_q)
+                    };
+                    unsafe {
+                        (&mut *proj_sync.get())[g * 4..g * 4 + 4].copy_from_slice(&v4);
+                    }
+                }
+            });
+            if let Some(ref pn) = layer.norms.post_attn_norm {
+                rmsnorm_inplace(unsafe { &mut (&mut *proj_sync.get())[..cfg.hidden_size] }, pn, cfg.rms_eps);
+            }
+            let proj_out = unsafe { &*proj_sync.get() };
+            for i in 0..cfg.hidden_size {
+                scratch.x[i] += proj_out[i];
+            }
+
+        }
         profile::add(&profile::ATTN_NS, t_attn);
+        let proj_sync = &scratch.proj_tmp;
         let t_ffn = profile::now();
         // 5. FFN RMSNorm + Activation Quantize
         rmsnorm(
@@ -2626,7 +3312,7 @@ impl Engine {
         } else if let Some((ref up_rows, ref down_cols)) = layer.relu2_exact_ffn {
             scratch.act_d_i8.quantize_from_f32(&scratch.x_norm);
             let act_d_i8 = &scratch.act_d_i8;
-            let gate_groups = cfg.intermediate_size / 4;
+            let gate_groups = ffn / 4;
             let g_step = 16usize;
             let g_tasks = (gate_groups + g_step - 1) / g_step;
             let ffn_sync = &scratch.ffn_hidden;
@@ -2655,7 +3341,7 @@ impl Engine {
             if let Some(ref sub_n) = layer.norms.ffn_sub_norm {
                 rmsnorm_inplace(unsafe { &mut *ffn_sync.get() }, sub_n, cfg.rms_eps);
             }
-            let ffn_slice = unsafe { &(&*ffn_sync.get())[..cfg.intermediate_size] };
+            let ffn_slice = unsafe { &(&*ffn_sync.get())[..ffn] };
             scratch.active_ffn_idx.clear();
             scratch.active_ffn_val.clear();
             for (m, &val) in ffn_slice.iter().enumerate() {
@@ -2669,7 +3355,7 @@ impl Engine {
                 // added in order. The batched kernel uses the same ranges, so decode, prefill and
                 // speculative verify give the same bits, with any thread count.
                 let d = cfg.hidden_size;
-                let n_ranges = cfg.intermediate_size.div_ceil(I2S_DOWN_RANGE);
+                let n_ranges = ffn.div_ceil(I2S_DOWN_RANGE);
                 let partials_sync = &scratch.thread_partials;
                 let act_idx = &scratch.active_ffn_idx;
                 let act_val = &scratch.active_ffn_val;
@@ -2722,7 +3408,7 @@ impl Engine {
             let act_d = &scratch.act_d;
             let act_d_q8_0 = &scratch.act_d_q8_0;
 
-            let gate_groups = cfg.intermediate_size / 4;
+            let gate_groups = ffn / 4;
             let g_step = 8usize;
             let g_tasks = (gate_groups + g_step - 1) / g_step;
             let ffn_sync = &scratch.ffn_hidden;
@@ -2773,10 +3459,10 @@ impl Engine {
             });
 
             if let Some(ref sub_n) = layer.norms.ffn_sub_norm {
-                let ffn_mut = unsafe { &mut *ffn_sync.get() };
+                let ffn_mut = unsafe { &mut (&mut *ffn_sync.get())[..ffn] };
                 rmsnorm_inplace(ffn_mut, sub_n, cfg.rms_eps);
             }
-            let ffn_slice = unsafe { &*ffn_sync.get() };
+            let ffn_slice = unsafe { &(&*ffn_sync.get())[..ffn] };
             let use_q8_0_down = layer.use_q8_0_down();
             if use_q8_0_down {
                 quantize_f32_to_q8_0(ffn_slice, &mut scratch.act_m_q8_0);
@@ -2812,7 +3498,36 @@ impl Engine {
                 scratch.x[i] += dn_out[i];
             }
         }
+        self.layer_tail(layer, layer_idx, &mut scratch.x, &scratch.ple_inp, &mut scratch.ple_tmp, Some(pool));
         profile::add(&profile::FFN_NS, t_ffn);
+    }
+
+    /// Gemma 4 end of a layer for one token: the per-layer embedding, then `layer_output_scale`.
+    #[inline]
+    fn layer_tail(
+        &self,
+        layer: &InMemoryLayer,
+        l: usize,
+        x: &mut [f32],
+        ple_inp: &[f32],
+        tmp: &mut Vec<f32>,
+        pool: Option<&SubCorePool>,
+    ) {
+        if let Some(ref p) = layer.ple {
+            let dim = self.cfg.ple_dim;
+            let d = self.cfg.hidden_size;
+            if tmp.len() < dim + d {
+                tmp.resize(dim + d, 0.0);
+            }
+            let (t, y) = tmp.split_at_mut(dim);
+            p.apply(x, &ple_inp[l * dim..(l + 1) * dim], self.cfg.rms_eps, t, y, pool);
+        }
+        if layer.out_scale != 1.0 {
+            let s = layer.out_scale;
+            for v in x.iter_mut() {
+                *v *= s;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2846,8 +3561,9 @@ impl Engine {
         let total_head_tasks = cfg.num_heads + 2 * cfg.num_kv_heads;
         let act_d = &scratch.act_d;
         let q_sync = &scratch.q;
+        let kv_base_off = kv.offset(layer_idx, 0, pos);
+        let kv_head_stride = kv.max_seq_len * hd;
         let kv_sync = SyncKv(UnsafeCell::new(kv));
-        let kv_base_off = layer_idx * cfg.max_seq_len * cfg.kv_dim + pos * cfg.kv_dim;
 
         pool.parallel_for(total_head_tasks, |_tid, h_task| {
             let mut head_buf = [0.0f32; 256];
@@ -2867,6 +3583,7 @@ impl Engine {
                     rmsnorm_inplace(&mut head_buf[..hd], qn, cfg.rms_eps);
                 }
                 self.rope_for(layer_idx).apply_inplace(&mut head_buf[..hd], pos);
+                scale_query(&mut head_buf[..hd], cfg.q_temperature(pos));
                 unsafe {
                     (&mut *q_sync.get())[h_task * hd..(h_task + 1) * hd]
                         .copy_from_slice(&head_buf[..hd]);
@@ -2885,7 +3602,7 @@ impl Engine {
                 self.rope_for(layer_idx).apply_inplace(&mut head_buf[..hd], pos);
                 unsafe {
                     let kv_mut = &mut **kv_sync.get();
-                    let off = kv_base_off + hk * hd;
+                    let off = kv_base_off + hk * kv_head_stride;
                     kv_mut.store_k(off, &head_buf[..hd]);
                 }
             } else {
@@ -2898,7 +3615,7 @@ impl Engine {
                 }
                 unsafe {
                     let kv_mut = &mut **kv_sync.get();
-                    let off = kv_base_off + hv * hd;
+                    let off = kv_base_off + hv * kv_head_stride;
                     kv_mut.store_v(off, &head_buf[..hd]);
                 }
             }
@@ -2908,43 +3625,11 @@ impl Engine {
         let gqa_mul = cfg.num_heads / cfg.num_kv_heads;
         let inv_sqrt_hd = 1.0 / (hd as f32).sqrt();
         let seq_len = pos + 1;
-        let layer_kv_base = layer_idx * cfg.max_seq_len * cfg.kv_dim;
         let attn_out_sync = &scratch.attn_out;
 
-        pool.parallel_for(cfg.num_heads, |_tid, hq| {
-            let hkv = hq / gqa_mul;
-            let q_slice = unsafe { &(&*q_sync.get())[hq * hd..(hq + 1) * hd] };
-            let mut out_head = [0.0f32; 256];
-            let mut max_score = f32::NEG_INFINITY;
-            let mut sum_exp = 0.0f32;
-            for t in 0..seq_len {
-                let kv_off = layer_kv_base + t * cfg.kv_dim + hkv * hd;
-                let score = kv_ref.dot_k(q_slice, kv_off) * inv_sqrt_hd;
-                if score > max_score {
-                    let rescale = (max_score - score).exp();
-                    if sum_exp > 0.0 {
-                        for val in &mut out_head[..hd] {
-                            *val *= rescale;
-                        }
-                    }
-                    sum_exp = sum_exp * rescale + 1.0;
-                    max_score = score;
-                    kv_ref.axpy_v(1.0, kv_off, &mut out_head[..hd]);
-                } else {
-                    let w = (score - max_score).exp();
-                    sum_exp += w;
-                    kv_ref.axpy_v(w, kv_off, &mut out_head[..hd]);
-                }
-            }
-            let inv_sum = 1.0 / sum_exp;
-            for val in &mut out_head[..hd] {
-                *val *= inv_sum;
-            }
-            unsafe {
-                (&mut *attn_out_sync.get())[hq * hd..(hq + 1) * hd]
-                    .copy_from_slice(&out_head[..hd]);
-            }
-        });
+        unsafe {
+            decode_attention(kv_ref, layer_idx, cfg.num_kv_heads, gqa_mul, hd, 0, seq_len, inv_sqrt_hd, &*q_sync.get(), &mut *attn_out_sync.get(), pool);
+        }
 
         let attn_slice = unsafe { &*attn_out_sync.get() };
         quantize_f32_to_q8k(attn_slice, &mut scratch.act_q);
@@ -3021,10 +3706,26 @@ impl Engine {
     ) {
         let b = tokens.len();
         let d = self.cfg.hidden_size;
-        self.forward_hidden_batch_into_scratch(layers, tokens, start_pos, kv, scratch, pool, false);
+        // Layers after the last one with its own K/V (Gemma 4) store nothing, so only the last token,
+        // whose hidden state is the result, runs through them.
+        let own = self.cfg.layer_dims.iter().enumerate().filter(|(l, ld)| ld.kv_src == *l).map(|(l, _)| l + 1).max();
+        let split = own.unwrap_or(0).saturating_sub(self.gpu_layers).clamp(1, layers.len().max(1)).min(layers.len());
+        self.forward_hidden_batch_into_scratch(&layers[..split], tokens, start_pos, kv, scratch, pool);
         let last_off = (b - 1) * d;
+        if split < layers.len() {
+            if let Some(ref p) = self.ple {
+                self.embed_into(tokens[b - 1], &mut scratch.x);
+                scratch.ple_inp.resize(p.dim * p.n_layers, 0.0);
+                if let Err(err) = p.token_inputs(tokens[b - 1], &scratch.x, &mut scratch.ple_inp, Some(pool)) {
+                    eprintln!("[BeeBit] per-layer embedding read failed: {err}");
+                }
+            }
+        }
         let last_hidden = unsafe { &scratch.batch.xs.as_slice()[last_off..last_off + d] };
         scratch.x.copy_from_slice(last_hidden);
+        for (i, layer) in layers.iter().enumerate().skip(split) {
+            self.run_layer_inmem(self.gpu_layers + i, layer, start_pos + b - 1, kv, scratch, pool);
+        }
     }
 
     /// Runs `B` tokens simultaneously through all layers, reading each weight tile ONCE per
@@ -3032,8 +3733,8 @@ impl Engine {
     /// temporaries and block-major contiguous activations!
     ///
     /// Final hidden states for token `bi` are written into `scratch.batch.xs[bi * d .. (bi + 1) * d]`.
-    /// `decode_exact_attention = true` computes attention with the same per-head online softmax
-    /// as single-token decode, so speculative verification is bit-identical to normal generation.
+    /// Attention is the same kernel as single-token decode, so speculative verification is
+    /// bit-identical to normal generation.
     #[allow(clippy::too_many_arguments)]
     fn forward_hidden_batch_into_scratch(
         &self,
@@ -3043,19 +3744,12 @@ impl Engine {
         kv: &mut KvCache,
         scratch: &mut DecodeScratch,
         pool: &SubCorePool,
-        decode_exact_attention: bool,
     ) {
         let b = tokens.len();
         let cfg = &self.cfg;
         let d = cfg.hidden_size;
-        let m = cfg.intermediate_size;
         let d_stride = if !cfg.is_relu2 && d % 1024 == 0 { d + 16 } else { d };
-        let m_stride = if !cfg.is_relu2 && m % 1024 == 0 { m + 16 } else { m };
-        let q_dim = cfg.q_dim;
-        let hd = cfg.head_dim;
         let bpr_d = (d + 255) / 256;
-        let bpr_q = (q_dim + 255) / 256;
-        let bpr_m = (m + 255) / 256;
 
         let use_w158a8 =
             cfg.is_relu2 && layers.first().is_some_and(|l| matches!(l.wq, TiledMatrix::I2S { .. }));
@@ -3081,6 +3775,28 @@ impl Engine {
                 self.embed_into(tok, dst);
             }
         }
+
+        if start_pos == 0 {
+            kv.reset_recurrent();
+        }
+        if self.cfg.attn_out_gate && scratch.qgate.len() < b * cfg.q_dim {
+            scratch.qgate.resize(b * cfg.q_dim, 0.0);
+        }
+        let qg_ptr = SyncPtrF32(scratch.qgate.as_mut_ptr());
+
+        // 0a. Gemma 4 per-layer embedding inputs of every token.
+        let ple_n = self.ple.as_ref().map_or(0, |p| p.dim * p.n_layers);
+        if let Some(ref p) = self.ple {
+            if scratch.ple_batch.len() < b * ple_n {
+                scratch.ple_batch.resize(b * ple_n, 0.0);
+            }
+            let x0 = unsafe { std::slice::from_raw_parts(xs.as_mut_ptr() as *const f32, b * d) };
+            let n_layers = self.gpu_layers + layers.len();
+            if let Err(err) = p.batch_inputs(tokens, x0, n_layers, &mut scratch.ple_batch[..b * ple_n], pool) {
+                eprintln!("[BeeBit] per-layer embedding read failed: {err}");
+            }
+        }
+        let ple_batch = SyncPtrF32(scratch.ple_batch.as_mut_ptr());
 
         // 0b. Hybrid GPU+CPU split: run GPU layers `0..self.gpu_layers` first in ONE batched burst!
         if let Some(ref g_mtx) = self.gpu {
@@ -3149,19 +3865,13 @@ impl Engine {
             });
         }
 
-        let total_head_tasks = cfg.num_heads + 2 * cfg.num_kv_heads;
-        let groups_per_head = hd / 4;
-        let gqa_mul = cfg.num_heads / cfg.num_kv_heads;
         let inv_sqrt_hd = cfg.attn_scale;
-        let q_per_kv = b * gqa_mul;
         // Prefill attention takes up to `ATTN_MAX_SETS` sets of 8 queries per K/V pass.
         let q_per_blk = 8 * ATTN_MAX_SETS;
-        let blocks_per_kv = q_per_kv.div_ceil(q_per_blk);
 
         let d_groups = d / 4;
         let d_step = if b >= 256 { 8usize } else { 16usize };
         let d_tasks = (d_groups + d_step - 1) / d_step;
-        let m_groups = m / 4;
 
         if layers.iter().any(|l| l.moe.is_some()) {
             scratch.moe.ensure_input(b, d);
@@ -3170,6 +3880,24 @@ impl Engine {
 
         for (l_local, layer) in layers.iter().enumerate() {
             let l = self.gpu_layers + l_local;
+            let ld = *cfg.ld(l);
+            let hd = ld.head_dim;
+            let (n_heads, n_kv) = (ld.num_heads, ld.num_kv_heads);
+            let q_dim = ld.q_dim();
+            let m = ld.ffn;
+            let m_stride = if !cfg.is_relu2 && m % 1024 == 0 { m + 16 } else { m };
+            let bpr_q = (q_dim + 255) / 256;
+            let bpr_m = (m + 255) / 256;
+            let m_groups = m / 4;
+            // Layers that reuse an earlier layer's K/V compute only Q.
+            let own_kv = ld.kv_src == l;
+            let total_head_tasks = n_heads + if own_kv { 2 * n_kv } else { 0 };
+            let groups_per_head = hd / 4;
+            let gqa_mul = n_heads / n_kv.max(1); // 0 / 1 for Gated DeltaNet layers
+            let q_per_kv = b * gqa_mul;
+            let blocks_per_kv = q_per_kv.div_ceil(q_per_blk);
+            let layer_kv_base = kv.offset(l, 0, 0);
+            let kv_head_stride = kv.max_seq_len * hd;
             let is_moe = layer.moe.is_some();
             let use_q8_0_qkv = !use_w158a8 && layer.use_q8_0_qkv();
             let use_q8_0_wo = !use_w158a8 && layer.use_q8_0_wo();
@@ -3208,260 +3936,252 @@ impl Engine {
             let dn_need_t = layer.w_down.needs_transposed_q8k();
             let dn_need_plain = !dn_need_t || !simd_avail;
 
-            // 1. Attention RMSNorm + Activation Quantize (parallel across tokens when b >= 8!)
-            let prep_attn_tok = |bi: usize| {
-                BATCH_NORM_TMP.with(|nt_cell| {
-                    let mut x_norm = nt_cell.borrow_mut();
-                    if x_norm.len() < d {
-                        x_norm.resize(d, 0.0);
-                    }
-                    let x_src = unsafe { std::slice::from_raw_parts(xs.as_mut_ptr().add(bi * d), d) };
-                    rmsnorm(x_src, &layer.norms.attn_norm, cfg.rms_eps, &mut x_norm[..d]);
-                    if use_w158a8 {
-                        unsafe {
-                            (&mut *batch.acts_d_i8.as_mut_ptr().add(bi))
-                                .quantize_from_f32(&x_norm[..d]);
-                        }
-                    } else if use_q8_0_qkv {
-                        quantize_scatter_q8_0(
-                            &x_norm[..d],
-                            bi,
-                            b,
-                            bpr_d,
-                            unsafe { batch.acts_d_q8_0_flat.as_mut_ptr() },
-                        );
-                    } else {
-                        quantize_scatter_q8k(
-                            &x_norm[..d],
-                            bi,
-                            b,
-                            bpr_d,
-                            unsafe { batch.acts_d_flat.as_mut_ptr() },
-                            unsafe { batch.acts_d_t_flat.as_mut_ptr() },
-                            qkv_need_plain,
-                            qkv_need_t,
-                        );
-                    }
-                });
-            };
-            if b >= 8 {
-                pool.parallel_for(b, |_tid, bi| prep_attn_tok(bi));
-            } else {
+            if let Some(ref g) = layer.gdn {
+                // Qwen3.5 Gated DeltaNet mixer: batched projections, token-by-token recurrence.
+                let dims = cfg.gdn.expect("Gated DeltaNet layer without dims");
+                scratch.gdn_xn.resize(b * d, 0.0);
                 for bi in 0..b {
-                    prep_attn_tok(bi);
+                    let x_src = unsafe { std::slice::from_raw_parts(xs.as_mut_ptr().add(bi * d), d) };
+                    rmsnorm(x_src, &layer.norms.attn_norm, cfg.rms_eps, &mut scratch.gdn_xn[bi * d..(bi + 1) * d]);
                 }
-            }
-
-            // 2. Batched Fused QKV + QK-Norm + RoPE + F16 KV-Cache Write (zero heap allocs!)
-            let kv_sync = SyncKv(UnsafeCell::new(kv));
-            pool.parallel_for(total_head_tasks, |_tid, h_task| {
-                BATCH_HEAD_BUFS.with(|hb_cell| {
-                    BATCH_OUT_TMP.with(|ot_cell| {
-                        let mut head_bufs = hb_cell.borrow_mut();
-                        if head_bufs.len() < b {
-                            head_bufs.resize(b, [0.0f32; 256]);
+                let out = unsafe { std::slice::from_raw_parts_mut(proj_batch.as_mut_ptr(), (b - 1) * d_stride + d) };
+                g.forward(
+                    &dims,
+                    &scratch.gdn_xn,
+                    b,
+                    d,
+                    kv.recurrent_state(l, dims.state_len()),
+                    cfg.rms_eps,
+                    out,
+                    d_stride,
+                    &mut scratch.gdn,
+                    pool,
+                );
+            } else {
+                // 1. Attention RMSNorm + Activation Quantize (parallel across tokens when b >= 8!)
+                let prep_attn_tok = |bi: usize| {
+                    BATCH_NORM_TMP.with(|nt_cell| {
+                        let mut x_norm = nt_cell.borrow_mut();
+                        if x_norm.len() < d {
+                            x_norm.resize(d, 0.0);
                         }
-                        let mut out_tmp = ot_cell.borrow_mut();
-                        let need_out = groups_per_head * b;
-                        if out_tmp.len() < need_out {
-                            out_tmp.resize(need_out, [0.0f32; 4]);
-                        }
-
-                        let (mat, rg0) = if let Some(ref wqkv) = layer.wqkv_merged {
-                            (wqkv, h_task * groups_per_head)
-                        } else if h_task < cfg.num_heads {
-                            (&layer.wq, h_task * groups_per_head)
-                        } else if h_task < cfg.num_heads + cfg.num_kv_heads {
-                            (&layer.wk, (h_task - cfg.num_heads) * groups_per_head)
-                        } else {
-                            (&layer.wv, (h_task - cfg.num_heads - cfg.num_kv_heads) * groups_per_head)
-                        };
-
+                        let x_src = unsafe { std::slice::from_raw_parts(xs.as_mut_ptr().add(bi * d), d) };
+                        rmsnorm(x_src, &layer.norms.attn_norm, cfg.rms_eps, &mut x_norm[..d]);
                         if use_w158a8 {
-                            let acts_i8 = unsafe { &batch.acts_d_i8.as_slice()[..b] };
-                            mat.gemm_row_groups_w158a8_batch(
-                                rg0,
-                                groups_per_head,
-                                acts_i8,
-                                &mut out_tmp[..need_out],
-                            );
+                            unsafe {
+                                (&mut *batch.acts_d_i8.as_mut_ptr().add(bi))
+                                    .quantize_from_f32(&x_norm[..d]);
+                            }
                         } else if use_q8_0_qkv {
-                            let acts_q8_0 = unsafe { &batch.acts_d_q8_0_flat.as_slice()[..bpr_d * b] };
-                            mat.gemm_row_groups_batch_flat_q8_0(
-                                rg0,
-                                groups_per_head,
+                            quantize_scatter_q8_0(
+                                &x_norm[..d],
+                                bi,
                                 b,
-                                acts_q8_0,
-                                &mut out_tmp[..need_out],
+                                bpr_d,
+                                unsafe { batch.acts_d_q8_0_flat.as_mut_ptr() },
                             );
                         } else {
-                            let acts_f = unsafe { &batch.acts_d_flat.as_slice()[..bpr_d * b] };
-                            let acts_tf = unsafe { &batch.acts_d_t_flat.as_slice()[..bpr_d * b] };
-                            mat.gemm_row_groups_batch_flat(
-                                rg0,
-                                groups_per_head,
+                            quantize_scatter_q8k(
+                                &x_norm[..d],
+                                bi,
                                 b,
-                                acts_f,
-                                acts_tf,
-                                &mut out_tmp[..need_out],
+                                bpr_d,
+                                unsafe { batch.acts_d_flat.as_mut_ptr() },
+                                unsafe { batch.acts_d_t_flat.as_mut_ptr() },
+                                qkv_need_plain,
+                                qkv_need_t,
                             );
-                        }
-
-                        for g in 0..groups_per_head {
-                            for bi in 0..b {
-                                head_bufs[bi][g * 4..g * 4 + 4]
-                                    .copy_from_slice(&out_tmp[g * b + bi]);
-                            }
-                        }
-
-                        for bi in 0..b {
-                            let pos = start_pos + bi;
-                            let kv_base = l * cfg.max_seq_len * cfg.kv_dim + pos * cfg.kv_dim;
-
-                            if h_task < cfg.num_heads {
-                                if let Some(ref qb) = layer.norms.q_bias {
-                                    let b_slice = &qb[h_task * hd..(h_task + 1) * hd];
-                                    for j in 0..hd {
-                                        head_bufs[bi][j] += b_slice[j];
-                                    }
-                                }
-                                if let Some(ref qn) = layer.norms.q_norm {
-                                    rmsnorm_inplace(&mut head_bufs[bi][..hd], qn, cfg.rms_eps);
-                                }
-                                self.rope_for(l).apply_inplace(&mut head_bufs[bi][..hd], pos);
-                                unsafe {
-                                    let off = bi * q_dim + h_task * hd;
-                                    std::ptr::copy_nonoverlapping(
-                                        head_bufs[bi].as_ptr(),
-                                        q_batch.as_mut_ptr().add(off),
-                                        hd,
-                                    );
-                                }
-                            } else if h_task < cfg.num_heads + cfg.num_kv_heads {
-                                let hk = h_task - cfg.num_heads;
-                                if let Some(ref kb) = layer.norms.k_bias {
-                                    let b_slice = &kb[hk * hd..(hk + 1) * hd];
-                                    for j in 0..hd {
-                                        head_bufs[bi][j] += b_slice[j];
-                                    }
-                                }
-                                if let Some(ref kn) = layer.norms.k_norm {
-                                    rmsnorm_inplace(&mut head_bufs[bi][..hd], kn, cfg.rms_eps);
-                                }
-                                self.rope_for(l).apply_inplace(&mut head_bufs[bi][..hd], pos);
-                                unsafe {
-                                    let kv_mut = &mut **kv_sync.get();
-                                    let off = kv_base + hk * hd;
-                                    kv_mut.store_k(off, &head_bufs[bi][..hd]);
-                                }
-                            } else {
-                                let hv = h_task - cfg.num_heads - cfg.num_kv_heads;
-                                if let Some(ref vb) = layer.norms.v_bias {
-                                    let b_slice = &vb[hv * hd..(hv + 1) * hd];
-                                    for j in 0..hd {
-                                        head_bufs[bi][j] += b_slice[j];
-                                    }
-                                }
-                                unsafe {
-                                    let kv_mut = &mut **kv_sync.get();
-                                    let off = kv_base + hv * hd;
-                                    kv_mut.store_v(off, &head_bufs[bi][..hd]);
-                                }
-                            }
                         }
                     });
-                });
-            });
+                };
+                if b >= 8 {
+                    pool.parallel_for(b, |_tid, bi| prep_attn_tok(bi));
+                } else {
+                    for bi in 0..b {
+                        prep_attn_tok(bi);
+                    }
+                }
 
-            // 3. Causal Multi-Head Attention
-            let t_pp_attn = profile::now();
-            let kv_ref: &KvCache = unsafe { *kv_sync.get() };
-            let layer_kv_base = l * cfg.max_seq_len * cfg.kv_dim;
-            if decode_exact_attention {
-                // Group the queries that share a KV head: `tb` tokens x all `gqa_mul` heads.
-                let tb = (ATTN_MULTI_MAX_Q / gqa_mul).max(1);
-                let tok_blocks = b.div_ceil(tb);
-                pool.parallel_for(cfg.num_kv_heads * tok_blocks, |_tid, task| {
-                    let hkv = task / tok_blocks;
-                    let t0 = (task % tok_blocks) * tb;
-                    let t1 = (t0 + tb).min(b);
-                    let q_all = unsafe { q_batch.as_slice() };
-                    let mut qs: [&[f32]; ATTN_MULTI_MAX_Q] = [&[]; ATTN_MULTI_MAX_Q];
-                    let mut lens = [0usize; ATTN_MULTI_MAX_Q];
-                    let mut starts = [0usize; ATTN_MULTI_MAX_Q];
-                    let mut q_offs = [0usize; ATTN_MULTI_MAX_Q];
-                    let mut nq = 0;
-                    'fill: for bi in t0..t1 {
-                        for g in 0..gqa_mul {
-                            if nq == ATTN_MULTI_MAX_Q {
-                                break 'fill;
+                // 2. Batched Fused QKV + QK-Norm + RoPE + F16 KV-Cache Write (zero heap allocs!)
+                let kv_sync = SyncKv(UnsafeCell::new(kv));
+                pool.parallel_for(total_head_tasks, |_tid, h_task| {
+                    BATCH_HEAD_BUFS.with(|hb_cell| {
+                        BATCH_OUT_TMP.with(|ot_cell| {
+                            let mut head_bufs = hb_cell.borrow_mut();
+                            if head_bufs.len() < b {
+                                head_bufs.resize(b, [0.0f32; MAX_HEAD_DIM]);
                             }
-                            let q_off = bi * q_dim + (hkv * gqa_mul + g) * hd;
-                            qs[nq] = &q_all[q_off..q_off + hd];
-                            lens[nq] = start_pos + bi + 1;
-                            starts[nq] = cfg.attn_window_start(l, start_pos + bi);
-                            q_offs[nq] = q_off;
-                            nq += 1;
-                        }
-                    }
-                    let mut outs = [[0.0f32; 256]; ATTN_MULTI_MAX_Q];
-                    attention_online_multi(
-                        &qs[..nq],
-                        &lens[..nq],
-                        &starts[..nq],
-                        kv_ref,
-                        layer_kv_base + hkv * hd,
-                        cfg.kv_dim,
-                        inv_sqrt_hd,
-                        &mut outs,
-                        hd,
-                    );
-                    for j in 0..nq {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(outs[j].as_ptr(), attn_batch.as_mut_ptr().add(q_offs[j]), hd);
-                        }
-                    }
-                    // gqa_mul > ATTN_MULTI_MAX_Q: the remaining heads of these tokens, one at a time.
-                    if gqa_mul > ATTN_MULTI_MAX_Q {
-                        for bi in t0..t1 {
-                            for g in 0..gqa_mul {
-                                if (bi - t0) * gqa_mul + g < ATTN_MULTI_MAX_Q {
-                                    continue;
-                                }
-                                let q_off = bi * q_dim + (hkv * gqa_mul + g) * hd;
-                                let mut out_head = [0.0f32; 256];
-                                let w0 = cfg.attn_window_start(l, start_pos + bi);
-                                attention_online_head(
-                                    &q_all[q_off..q_off + hd],
-                                    kv_ref,
-                                    layer_kv_base + w0 * cfg.kv_dim + hkv * hd,
-                                    cfg.kv_dim,
-                                    start_pos + bi + 1 - w0,
-                                    inv_sqrt_hd,
-                                    &mut out_head[..hd],
+                            let mut out_tmp = ot_cell.borrow_mut();
+                            let need_out = groups_per_head * b;
+                            if out_tmp.len() < need_out {
+                                out_tmp.resize(need_out, [0.0f32; 4]);
+                            }
+
+                            let (mat, rg0) = if let Some(ref wqkv) = layer.wqkv_merged {
+                                (wqkv, h_task * groups_per_head)
+                            } else if h_task < n_heads {
+                                (&layer.wq, h_task * groups_per_head)
+                            } else if h_task < n_heads + n_kv {
+                                (&layer.wk, (h_task - n_heads) * groups_per_head)
+                            } else {
+                                (&layer.wv, (h_task - n_heads - n_kv) * groups_per_head)
+                            };
+
+                            if use_w158a8 {
+                                let acts_i8 = unsafe { &batch.acts_d_i8.as_slice()[..b] };
+                                mat.gemm_row_groups_w158a8_batch(
+                                    rg0,
+                                    groups_per_head,
+                                    acts_i8,
+                                    &mut out_tmp[..need_out],
                                 );
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(out_head.as_ptr(), attn_batch.as_mut_ptr().add(q_off), hd);
+                            } else if use_q8_0_qkv {
+                                let acts_q8_0 = unsafe { &batch.acts_d_q8_0_flat.as_slice()[..bpr_d * b] };
+                                mat.gemm_row_groups_batch_flat_q8_0(
+                                    rg0,
+                                    groups_per_head,
+                                    b,
+                                    acts_q8_0,
+                                    &mut out_tmp[..need_out],
+                                );
+                            } else {
+                                let acts_f = unsafe { &batch.acts_d_flat.as_slice()[..bpr_d * b] };
+                                let acts_tf = unsafe { &batch.acts_d_t_flat.as_slice()[..bpr_d * b] };
+                                mat.gemm_row_groups_batch_flat(
+                                    rg0,
+                                    groups_per_head,
+                                    b,
+                                    acts_f,
+                                    acts_tf,
+                                    &mut out_tmp[..need_out],
+                                );
+                            }
+
+                            for g in 0..groups_per_head {
+                                for bi in 0..b {
+                                    head_bufs[bi][g * 4..g * 4 + 4]
+                                        .copy_from_slice(&out_tmp[g * b + bi]);
                                 }
                             }
-                        }
-                    }
+
+                            for bi in 0..b {
+                                let pos = start_pos + bi;
+                                let kv_base = layer_kv_base + pos * hd;
+
+                                if h_task < n_heads {
+                                    if let Some(ref qb) = layer.norms.q_bias {
+                                        let b_slice = &qb[h_task * hd..(h_task + 1) * hd];
+                                        for j in 0..hd {
+                                            head_bufs[bi][j] += b_slice[j];
+                                        }
+                                    }
+                                    if let Some(ref qn) = layer.norms.q_norm {
+                                        rmsnorm_inplace(&mut head_bufs[bi][..hd], qn, cfg.rms_eps);
+                                    }
+                                    self.rope_for(l).apply_inplace(&mut head_bufs[bi][..hd], pos);
+                                    scale_query(&mut head_bufs[bi][..hd], cfg.q_temperature(pos));
+                                    unsafe {
+                                        let off = bi * q_dim + h_task * hd;
+                                        std::ptr::copy_nonoverlapping(
+                                            head_bufs[bi].as_ptr(),
+                                            q_batch.as_mut_ptr().add(off),
+                                            hd,
+                                        );
+                                    }
+                                } else if h_task < n_heads + n_kv {
+                                    let hk = h_task - n_heads;
+                                    if let Some(ref kb) = layer.norms.k_bias {
+                                        let b_slice = &kb[hk * hd..(hk + 1) * hd];
+                                        for j in 0..hd {
+                                            head_bufs[bi][j] += b_slice[j];
+                                        }
+                                    }
+                                    if let Some(ref kn) = layer.norms.k_norm {
+                                        rmsnorm_inplace(&mut head_bufs[bi][..hd], kn, cfg.rms_eps);
+                                    }
+                                    self.rope_for(l).apply_inplace(&mut head_bufs[bi][..hd], pos);
+                                    unsafe {
+                                        let kv_mut = &mut **kv_sync.get();
+                                        let off = kv_base + hk * kv_head_stride;
+                                        kv_mut.store_k(off, &head_bufs[bi][..hd]);
+                                    }
+                                } else {
+                                    let hv = h_task - n_heads - n_kv;
+                                    if let Some(ref vb) = layer.norms.v_bias {
+                                        let b_slice = &vb[hv * hd..(hv + 1) * hd];
+                                        for j in 0..hd {
+                                            head_bufs[bi][j] += b_slice[j];
+                                        }
+                                    }
+                                    if cfg.v_norm {
+                                        rmsnorm_inplace(&mut head_bufs[bi][..hd], &ONES[..hd], cfg.rms_eps);
+                                    }
+                                    unsafe {
+                                        let kv_mut = &mut **kv_sync.get();
+                                        let off = kv_base + hv * kv_head_stride;
+                                        kv_mut.store_v(off, &head_bufs[bi][..hd]);
+                                    }
+                                }
+                            }
+                        });
+                    });
                 });
-            } else {
-                pool.parallel_for(cfg.num_kv_heads * blocks_per_kv, |_tid, task| {
+
+                // Qwen3.5 output gates of every token.
+                if let Some(ref wg) = layer.w_qgate {
+                    let groups = q_dim / 4;
+                    pool.parallel_for(groups.div_ceil(4), |_tid, t| {
+                        let g0 = t * 4;
+                        let n = 4.min(groups - g0);
+                        BATCH_OUT_TMP.with(|ot_cell| {
+                            let mut out_tmp = ot_cell.borrow_mut();
+                            if out_tmp.len() < n * b {
+                                out_tmp.resize(n * b, [0.0f32; 4]);
+                            }
+                            if use_q8_0_qkv {
+                                let acts_q8_0 = unsafe { &batch.acts_d_q8_0_flat.as_slice()[..bpr_d * b] };
+                                wg.gemm_row_groups_batch_flat_q8_0(g0, n, b, acts_q8_0, &mut out_tmp[..n * b]);
+                            } else {
+                                let acts_f = unsafe { &batch.acts_d_flat.as_slice()[..bpr_d * b] };
+                                let acts_tf = unsafe { &batch.acts_d_t_flat.as_slice()[..bpr_d * b] };
+                                wg.gemm_row_groups_batch_flat(g0, n, b, acts_f, acts_tf, &mut out_tmp[..n * b]);
+                            }
+                            for j in 0..n {
+                                for bi in 0..b {
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            out_tmp[j * b + bi].as_ptr(),
+                                            qg_ptr.get().add(bi * q_dim + (g0 + j) * 4),
+                                            4,
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    });
+                }
+
+                // 3. Causal Multi-Head Attention
+                let t_pp_attn = profile::now();
+                let kv_ref: &KvCache = unsafe { *kv_sync.get() };
+                pool.parallel_for(n_kv * blocks_per_kv, |_tid, task| {
                     let hkv = task / blocks_per_kv;
                     let blk = task % blocks_per_kv;
                     let n_real = (q_per_kv - blk * q_per_blk).min(q_per_blk);
-                    let nq = n_real.div_ceil(8) * 8;
 
-                    let mut q8 = [0.0f32; 8 * ATTN_MAX_SETS * 256];
-                    let mut out8 = [0.0f32; 8 * ATTN_MAX_SETS * 256];
+                  ATTN_QO.with(|qo_cell| {
+                    let mut qo = qo_cell.borrow_mut();
+                    if qo.len() < 2 * 8 * ATTN_MAX_SETS * hd {
+                        qo.resize(2 * 8 * ATTN_MAX_SETS * hd, 0.0);
+                    }
+                    let (q8, out8) = qo.split_at_mut(8 * ATTN_MAX_SETS * hd);
                     let mut lens = [1usize; 8 * ATTN_MAX_SETS];
                     let mut starts = [0usize; 8 * ATTN_MAX_SETS];
                     let mut q_offs = [0usize; 8 * ATTN_MAX_SETS];
                     let q_all = unsafe { q_batch.as_slice() };
+                    let nq = n_real;
                     for j in 0..nq {
-                        let qi = blk * q_per_blk + j.min(n_real - 1);
+                        let qi = blk * q_per_blk + j;
                         let bi = qi / gqa_mul;
                         let hq = hkv * gqa_mul + qi % gqa_mul;
                         let q_off = bi * q_dim + hq * hd;
@@ -3476,40 +4196,19 @@ impl Engine {
                         lens[j] -= s0;
                         starts[j] -= s0;
                     }
-                    let kv_off0 = layer_kv_base + s0 * cfg.kv_dim + hkv * hd;
+                    let kv_off0 = layer_kv_base + hkv * kv_head_stride + s0 * hd;
 
                     ATTN_SCORES.with(|sc| {
-                        if kv_ref.is_q8() {
-                            attn_multi8_q8(
-                                &q8[..nq * hd],
-                                &lens[..nq],
-                                &starts[..nq],
-                                &kv_ref.kq,
-                                &kv_ref.ks,
-                                &kv_ref.vq,
-                                &kv_ref.vs,
-                                kv_off0,
-                                cfg.kv_dim,
-                                hd,
-                                inv_sqrt_hd,
-                                &mut sc.borrow_mut(),
-                                &mut out8[..nq * hd],
-                            );
-                        } else {
-                            attn_multi8_f16(
-                                &q8[..nq * hd],
-                                &lens[..nq],
-                                &starts[..nq],
-                                &kv_ref.k,
-                                &kv_ref.v,
-                                kv_off0,
-                                cfg.kv_dim,
-                                hd,
-                                inv_sqrt_hd,
-                                &mut sc.borrow_mut(),
-                                &mut out8[..nq * hd],
-                            );
-                        }
+                        kv_ref.attend(
+                            &q8[..nq * hd],
+                            &lens[..nq],
+                            &starts[..nq],
+                            kv_off0,
+                            hd,
+                            inv_sqrt_hd,
+                            &mut sc.borrow_mut(),
+                            &mut out8[..nq * hd],
+                        )
                     });
 
                     for j in 0..n_real {
@@ -3521,101 +4220,109 @@ impl Engine {
                             );
                         }
                     }
+                  });
                 });
-            }
 
-            profile::add(&profile::PP_ATTN_NS, t_pp_attn);
-            // 4. Optional BitNet `attn_sub_norm` + Quantize `attn_batch` -> Batched `W_o`
-            let prep_wo_tok = |bi: usize| {
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut(attn_batch.as_mut_ptr().add(bi * q_dim), q_dim)
-                };
-                if let Some(ref sub_n) = layer.norms.attn_sub_norm {
-                    rmsnorm_inplace(dst, sub_n, cfg.rms_eps);
-                }
-                if use_w158a8 {
-                    unsafe {
-                        (&mut *batch.acts_q_i8.as_mut_ptr().add(bi)).quantize_from_f32(dst);
-                    }
-                } else if use_q8_0_wo {
-                    quantize_scatter_q8_0(
-                        dst,
-                        bi,
-                        b,
-                        bpr_q,
-                        unsafe { batch.acts_q_q8_0_flat.as_mut_ptr() },
-                    );
-                } else {
-                    quantize_scatter_q8k(
-                        dst,
-                        bi,
-                        b,
-                        bpr_q,
-                        unsafe { batch.acts_q_flat.as_mut_ptr() },
-                        unsafe { batch.acts_q_t_flat.as_mut_ptr() },
-                        wo_need_plain,
-                        wo_need_t,
-                    );
-                }
-            };
-            if b >= 8 {
-                pool.parallel_for(b, |_tid, bi| prep_wo_tok(bi));
-            } else {
-                for bi in 0..b {
-                    prep_wo_tok(bi);
-                }
-            }
-
-            pool.parallel_for(d_tasks, |_tid, t_idx| {
-                let gs = t_idx * d_step;
-                let ge = (gs + d_step).min(d_groups);
-                let n = ge - gs;
-                let need = n * b;
-                BATCH_OUT_TMP.with(|ot_cell| {
-                    let mut out_tmp = ot_cell.borrow_mut();
-                    if out_tmp.len() < need {
-                        out_tmp.resize(need, [0.0f32; 4]);
-                    }
-                    if use_w158a8 {
-                        let acts_q = unsafe { &batch.acts_q_i8.as_slice()[..b] };
-                        layer
-                            .wo
-                            .gemm_row_groups_w158a8_batch(gs, n, acts_q, &mut out_tmp[..need]);
-                    } else if use_q8_0_wo {
-                        let acts_q8_0 = unsafe { &batch.acts_q_q8_0_flat.as_slice()[..bpr_q * b] };
-                        layer.wo.gemm_row_groups_batch_flat_q8_0(
-                            gs,
-                            n,
-                            b,
-                            acts_q8_0,
-                            &mut out_tmp[..need],
-                        );
-                    } else {
-                        let acts_qf = unsafe { &batch.acts_q_flat.as_slice()[..bpr_q * b] };
-                        let acts_qtf = unsafe { &batch.acts_q_t_flat.as_slice()[..bpr_q * b] };
-                        layer.wo.gemm_row_groups_batch_flat(
-                            gs,
-                            n,
-                            b,
-                            acts_qf,
-                            acts_qtf,
-                            &mut out_tmp[..need],
-                        );
-                    }
-                    for bi in 0..b {
-                        let dst_base = unsafe { proj_batch.as_mut_ptr().add(bi * d_stride + gs * 4) };
-                        for j in 0..n {
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    out_tmp[j * b + bi].as_ptr(),
-                                    dst_base.add(j * 4),
-                                    4,
-                                );
-                            }
+                profile::add(&profile::PP_ATTN_NS, t_pp_attn);
+                // 4. Optional BitNet `attn_sub_norm` + Quantize `attn_batch` -> Batched `W_o`
+                let prep_wo_tok = |bi: usize| {
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(attn_batch.as_mut_ptr().add(bi * q_dim), q_dim)
+                    };
+                    if layer.w_qgate.is_some() {
+                        let gate = unsafe { std::slice::from_raw_parts(qg_ptr.get().add(bi * q_dim), q_dim) };
+                        for (x, &g) in dst.iter_mut().zip(gate) {
+                            *x *= 1.0 / (1.0 + (-g).exp());
                         }
                     }
+                    if let Some(ref sub_n) = layer.norms.attn_sub_norm {
+                        rmsnorm_inplace(dst, sub_n, cfg.rms_eps);
+                    }
+                    if use_w158a8 {
+                        unsafe {
+                            (&mut *batch.acts_q_i8.as_mut_ptr().add(bi)).quantize_from_f32(dst);
+                        }
+                    } else if use_q8_0_wo {
+                        quantize_scatter_q8_0(
+                            dst,
+                            bi,
+                            b,
+                            bpr_q,
+                            unsafe { batch.acts_q_q8_0_flat.as_mut_ptr() },
+                        );
+                    } else {
+                        quantize_scatter_q8k(
+                            dst,
+                            bi,
+                            b,
+                            bpr_q,
+                            unsafe { batch.acts_q_flat.as_mut_ptr() },
+                            unsafe { batch.acts_q_t_flat.as_mut_ptr() },
+                            wo_need_plain,
+                            wo_need_t,
+                        );
+                    }
+                };
+                if b >= 8 {
+                    pool.parallel_for(b, |_tid, bi| prep_wo_tok(bi));
+                } else {
+                    for bi in 0..b {
+                        prep_wo_tok(bi);
+                    }
+                }
+
+                pool.parallel_for(d_tasks, |_tid, t_idx| {
+                    let gs = t_idx * d_step;
+                    let ge = (gs + d_step).min(d_groups);
+                    let n = ge - gs;
+                    let need = n * b;
+                    BATCH_OUT_TMP.with(|ot_cell| {
+                        let mut out_tmp = ot_cell.borrow_mut();
+                        if out_tmp.len() < need {
+                            out_tmp.resize(need, [0.0f32; 4]);
+                        }
+                        if use_w158a8 {
+                            let acts_q = unsafe { &batch.acts_q_i8.as_slice()[..b] };
+                            layer
+                                .wo
+                                .gemm_row_groups_w158a8_batch(gs, n, acts_q, &mut out_tmp[..need]);
+                        } else if use_q8_0_wo {
+                            let acts_q8_0 = unsafe { &batch.acts_q_q8_0_flat.as_slice()[..bpr_q * b] };
+                            layer.wo.gemm_row_groups_batch_flat_q8_0(
+                                gs,
+                                n,
+                                b,
+                                acts_q8_0,
+                                &mut out_tmp[..need],
+                            );
+                        } else {
+                            let acts_qf = unsafe { &batch.acts_q_flat.as_slice()[..bpr_q * b] };
+                            let acts_qtf = unsafe { &batch.acts_q_t_flat.as_slice()[..bpr_q * b] };
+                            layer.wo.gemm_row_groups_batch_flat(
+                                gs,
+                                n,
+                                b,
+                                acts_qf,
+                                acts_qtf,
+                                &mut out_tmp[..need],
+                            );
+                        }
+                        for bi in 0..b {
+                            let dst_base = unsafe { proj_batch.as_mut_ptr().add(bi * d_stride + gs * 4) };
+                            for j in 0..n {
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        out_tmp[j * b + bi].as_ptr(),
+                                        dst_base.add(j * 4),
+                                        4,
+                                    );
+                                }
+                            }
+                        }
+                    });
                 });
-            });
+
+            }
 
             // 5. Fused Residual Add + FFN RMSNorm + Quantize (parallel when b >= 8!)
             let prep_ffn_tok = |bi: usize| {
@@ -4025,6 +4732,9 @@ impl Engine {
                 for i in 0..d {
                     x_mut[i] += p_src[i];
                 }
+                if layer.ple.is_none() && layer.out_scale != 1.0 {
+                    x_mut.iter_mut().for_each(|v| *v *= layer.out_scale);
+                }
             };
             if b >= 8 {
                 pool.parallel_for(b, |_tid, bi| add_res_tok(bi));
@@ -4033,147 +4743,79 @@ impl Engine {
                     add_res_tok(bi);
                 }
             }
-        }
-    }
-}
-
-/// Context Suffix N-Gram Speculative Drafter (greedy-exact when paired with `speculative_verify_greedy`).
-pub struct SuffixDrafter {
-    pub max_draft: usize,
-}
-
-impl SuffixDrafter {
-    pub fn new(max_draft: usize) -> Self {
-        Self { max_draft }
-    }
-
-    pub fn propose(&self, history: &[u32]) -> Vec<u32> {
-        let n = history.len();
-        if n < 4 || self.max_draft == 0 {
-            return Vec::new();
-        }
-        // High-confidence 4-gram and 3-gram suffix match (~80%+ acceptance rate, zero wasted compute on 2-grams)
-        for pat_len in [4usize, 3usize] {
-            if n <= pat_len + 1 {
-                continue;
-            }
-            let needle = &history[n - pat_len..];
-            let search_end = n - pat_len - 1;
-            for i in (0..search_end).rev() {
-                if &history[i..i + pat_len] == needle {
-                    let match_next = i + pat_len;
-                    let avail = (n - match_next).min(self.max_draft);
-                    if avail > 0 {
-                        return history[match_next..match_next + avail].to_vec();
+            if let Some(ref p) = layer.ple {
+                // Groups of tokens share one pass over the layer's projections.
+                let step = 16usize.min(b.div_ceil(pool.num_threads()).next_multiple_of(4));
+                pool.parallel_for(b.div_ceil(step), |_tid, t| {
+                    let t0 = t * step;
+                    let n = step.min(b - t0);
+                    // SAFETY: each task owns the hidden states of its tokens.
+                    let x = unsafe { std::slice::from_raw_parts_mut(xs.as_mut_ptr().add(t0 * d), n * d) };
+                    let inp = unsafe {
+                        std::slice::from_raw_parts(ple_batch.get().add(t0 * ple_n + l * cfg.ple_dim), (n - 1) * ple_n + cfg.ple_dim)
+                    };
+                    BATCH_PLE_TMP.with(|tmp| p.apply_batch(x, n, inp, ple_n, cfg.rms_eps, &mut tmp.borrow_mut()));
+                    if layer.out_scale != 1.0 {
+                        x.iter_mut().for_each(|v| *v *= layer.out_scale);
                     }
-                }
+                });
             }
         }
-        Vec::new()
     }
 }
 
-/// Online-softmax attention of one query head over `seq_len` cached keys
-/// (key/value `t` at `base + t * stride`). Single-token decode and speculative verification
-/// both use exactly this operation order, so verification reproduces decode bit for bit.
-/// Most queries one [`attention_online_multi`] call handles.
-const ATTN_MULTI_MAX_Q: usize = 16;
-
-/// [`attention_online_head`] for up to [`ATTN_MULTI_MAX_Q`] queries that share one KV head.
-/// Every query gets exactly the arithmetic of `attention_online_head` (same operations in the
-/// same order), so outputs are bit-identical to decode; the difference is that each K/V row is
-/// read from memory once for all queries while it sits in L1, instead of once per query.
-/// `lens[j]` is the number of keys query `j` sees; `outs[j][..hd]` receives its output.
+/// Attention of one decoded token: every query head over keys `w0..seq_len` of its KV head. Query
+/// heads that share a KV head go together, so its K/V stream is read once for all of them.
 #[allow(clippy::too_many_arguments)]
-fn attention_online_multi(
-    qs: &[&[f32]],
-    lens: &[usize],
-    starts: &[usize],
+fn decode_attention(
     kv: &KvCache,
-    base: usize,
-    stride: usize,
-    scale: f32,
-    outs: &mut [[f32; 256]],
+    layer: usize,
+    n_kv: usize,
+    gqa_mul: usize,
     hd: usize,
-) {
-    let nq = qs.len();
-    debug_assert!(nq <= ATTN_MULTI_MAX_Q && lens.len() == nq && outs.len() >= nq);
-    let mut max_score = [f32::NEG_INFINITY; ATTN_MULTI_MAX_Q];
-    let mut sum_exp = [0.0f32; ATTN_MULTI_MAX_Q];
-    for o in outs.iter_mut().take(nq) {
-        o[..hd].fill(0.0);
-    }
-    let max_len = lens.iter().copied().max().unwrap_or(0);
-    let min_start = starts.iter().copied().min().unwrap_or(0);
-    for t in min_start..max_len {
-        let off = base + t * stride;
-        for j in 0..nq {
-            if t >= lens[j] || t < starts[j] {
-                continue;
-            }
-            let out = &mut outs[j][..hd];
-            let score = kv.dot_k(qs[j], off) * scale;
-            if score > max_score[j] {
-                let rescale = (max_score[j] - score).exp();
-                if sum_exp[j] > 0.0 {
-                    for val in out.iter_mut() {
-                        *val *= rescale;
-                    }
-                }
-                sum_exp[j] = sum_exp[j] * rescale + 1.0;
-                max_score[j] = score;
-                kv.axpy_v(1.0, off, out);
-            } else {
-                let w = (score - max_score[j]).exp();
-                sum_exp[j] += w;
-                kv.axpy_v(w, off, out);
-            }
-        }
-    }
-    for j in 0..nq {
-        let inv_sum = 1.0 / sum_exp[j];
-        for val in outs[j][..hd].iter_mut() {
-            *val *= inv_sum;
-        }
-    }
-}
-
-#[inline]
-fn attention_online_head(
-    q: &[f32],
-    kv: &KvCache,
-    base: usize,
-    stride: usize,
+    w0: usize,
     seq_len: usize,
     scale: f32,
+    q: &[f32],
     out: &mut [f32],
+    pool: &SubCorePool,
 ) {
-    out.fill(0.0);
-    let mut max_score = f32::NEG_INFINITY;
-    let mut sum_exp = 0.0f32;
-    for t in 0..seq_len {
-        let off = base + t * stride;
-        let score = kv.dot_k(q, off) * scale;
-        if score > max_score {
-            let rescale = (max_score - score).exp();
-            if sum_exp > 0.0 {
-                for val in out.iter_mut() {
-                    *val *= rescale;
-                }
-            }
-            sum_exp = sum_exp * rescale + 1.0;
-            max_score = score;
-            kv.axpy_v(1.0, off, out);
-        } else {
-            let w = (score - max_score).exp();
-            sum_exp += w;
-            kv.axpy_v(w, off, out);
-        }
+    let group = attn_group_size(n_kv, gqa_mul, pool.num_threads());
+    let parts = gqa_mul.div_ceil(group);
+    assert!(q.len() >= n_kv * gqa_mul * hd && out.len() >= n_kv * gqa_mul * hd);
+    let out = SyncPtrF32(out.as_mut_ptr());
+    pool.parallel_for(n_kv * parts, |_tid, task| {
+        let hkv = task / parts;
+        let h0 = hkv * gqa_mul + (task % parts) * group;
+        let nq = group.min((hkv + 1) * gqa_mul - h0);
+        // SAFETY: every task writes the outputs of its own query heads.
+        let out = unsafe { std::slice::from_raw_parts_mut(out.get().add(h0 * hd), nq * hd) };
+        ATTN_SCORES.with(|sc| {
+            kv.attend(
+                &q[h0 * hd..(h0 + nq) * hd],
+                &[seq_len - w0; ATTN_MULTI_MAX_Q][..nq],
+                &[0; ATTN_MULTI_MAX_Q][..nq],
+                kv.offset(layer, hkv, w0),
+                hd,
+                scale,
+                &mut sc.borrow_mut(),
+                out,
+            )
+        });
+    });
+}
+
+/// Most query heads one decode attention task handles.
+const ATTN_MULTI_MAX_Q: usize = 16;
+
+/// How many query heads of one KV head a decode task handles: all of them (the K/V stream is then
+/// read once), or fewer when that would leave threads idle.
+fn attn_group_size(n_kv: usize, gqa_mul: usize, threads: usize) -> usize {
+    let mut parts = gqa_mul.div_ceil(ATTN_MULTI_MAX_Q).max(1);
+    while parts < gqa_mul && (n_kv * parts) % threads != 0 && n_kv * parts < 2 * threads {
+        parts += 1;
     }
-    let inv_sum = 1.0 / sum_exp;
-    for val in out.iter_mut() {
-        *val *= inv_sum;
-    }
+    gqa_mul.div_ceil(parts).max(1)
 }
 
 fn read_layer_norms(
@@ -4203,15 +4845,24 @@ fn read_layer_norms(
     let an_name = format!("blk.{l}.attn_norm.weight");
     let fn_name = format!("blk.{l}.ffn_norm.weight");
     let attn_norm = check_len(&an_name, gguf.read_tensor_f32(file, &an_name)?, cfg.hidden_size)?;
+    // Qwen3.5 names its pre-FFN norm `post_attention_norm` and has no `ffn_norm`.
+    let pan_name = format!("blk.{l}.post_attention_norm.weight");
+    let pre_ffn_is_post_attn = !gguf.tensors.contains_key(&fn_name) && gguf.tensors.contains_key(&pan_name);
+    let fn_name = if pre_ffn_is_post_attn { pan_name } else { fn_name };
     let ffn_norm = check_len(&fn_name, gguf.read_tensor_f32(file, &fn_name)?, cfg.hidden_size)?;
-    let q_norm = read_opt(gguf, file, format!("blk.{l}.attn_q_norm.weight"), cfg.head_dim)?;
-    let k_norm = read_opt(gguf, file, format!("blk.{l}.attn_k_norm.weight"), cfg.head_dim)?;
-    let q_bias = read_opt(gguf, file, format!("blk.{l}.attn_q.bias"), cfg.q_dim)?;
-    let k_bias = read_opt(gguf, file, format!("blk.{l}.attn_k.bias"), cfg.kv_dim)?;
-    let v_bias = read_opt(gguf, file, format!("blk.{l}.attn_v.bias"), cfg.kv_dim)?;
-    let attn_sub_norm = read_opt(gguf, file, format!("blk.{l}.attn_sub_norm.weight"), cfg.q_dim)?;
-    let ffn_sub_norm = read_opt(gguf, file, format!("blk.{l}.ffn_sub_norm.weight"), cfg.intermediate_size)?;
-    let post_attn_norm = read_opt(gguf, file, format!("blk.{l}.post_attention_norm.weight"), cfg.hidden_size)?;
+    let ld = cfg.ld(l);
+    let q_norm = read_opt(gguf, file, format!("blk.{l}.attn_q_norm.weight"), ld.head_dim)?;
+    let k_norm = read_opt(gguf, file, format!("blk.{l}.attn_k_norm.weight"), ld.head_dim)?;
+    let q_bias = read_opt(gguf, file, format!("blk.{l}.attn_q.bias"), ld.q_dim())?;
+    let k_bias = read_opt(gguf, file, format!("blk.{l}.attn_k.bias"), ld.kv_dim())?;
+    let v_bias = read_opt(gguf, file, format!("blk.{l}.attn_v.bias"), ld.kv_dim())?;
+    let attn_sub_norm = read_opt(gguf, file, format!("blk.{l}.attn_sub_norm.weight"), ld.q_dim())?;
+    let ffn_sub_norm = read_opt(gguf, file, format!("blk.{l}.ffn_sub_norm.weight"), ld.ffn)?;
+    let post_attn_norm = if pre_ffn_is_post_attn {
+        None
+    } else {
+        read_opt(gguf, file, format!("blk.{l}.post_attention_norm.weight"), cfg.hidden_size)?
+    };
     let post_ffn_norm = read_opt(gguf, file, format!("blk.{l}.post_ffw_norm.weight"), cfg.hidden_size)?;
     Ok(LayerNorms {
         attn_norm,
@@ -4277,6 +4928,33 @@ fn load_tiled_rows(
         info.cols(),
         prefer_q4,
     ))
+}
+
+/// Rows `ranges` (in order) of a row-major GGUF weight, as one matrix.
+fn load_tiled_row_ranges(
+    gguf: &GgufFile,
+    file: &mut File,
+    name: &str,
+    ranges: impl Iterator<Item = std::ops::Range<usize>>,
+    prefer_q4: bool,
+) -> io::Result<TiledMatrix> {
+    let info = gguf
+        .tensors
+        .get(name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("Missing {name}")))?;
+    let rows = info.rows();
+    let raw = gguf.read_tensor_bytes(file, name)?;
+    let row_bytes = raw.len() / rows;
+    let mut picked = Vec::new();
+    let mut n = 0usize;
+    for r in ranges {
+        if r.start >= r.end || r.end > rows {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{name}: rows {r:?} outside 0..{rows}")));
+        }
+        picked.extend_from_slice(&raw[r.start * row_bytes..r.end * row_bytes]);
+        n += r.end - r.start;
+    }
+    Ok(TiledMatrix::from_gguf_raw(&picked, info.ggml_type, n, info.cols(), prefer_q4))
 }
 
 fn load_tiled_q4_stream(
@@ -4481,4 +5159,23 @@ pub fn moe_cache_plan(
 thread_local! {
     /// Set by `Engine::load_with_moe_cache` for the duration of one load.
     static MOE_CACHE_FRACTION: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+mod attn_group_tests {
+    use super::*;
+
+    #[test]
+    fn groups_cover_all_heads_and_keep_threads_busy() {
+        for threads in [1usize, 2, 4, 6, 8, 16] {
+            for (n_kv, gqa) in [(1usize, 4usize), (1, 8), (2, 6), (2, 7), (3, 3), (4, 8), (8, 4), (16, 1), (1, 40)] {
+                let g = attn_group_size(n_kv, gqa, threads);
+                assert!((1..=ATTN_MULTI_MAX_Q).contains(&g) && g <= gqa);
+                let tasks = n_kv * gqa.div_ceil(g);
+                assert!(4 * tasks >= 3 * threads.min(n_kv * gqa.div_ceil(2)), "{n_kv} x {gqa}, {threads} threads: {tasks} tasks");
+            }
+        }
+        // Llama/Ministral on 4 threads: one pass per KV head.
+        assert_eq!(attn_group_size(8, 4, 4), 4);
+    }
 }

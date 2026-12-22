@@ -742,10 +742,6 @@ impl GpuEngine {
         self.layers.len()
     }
 
-    pub fn has_lm_head(&self) -> bool {
-        self.lm_head.is_some()
-    }
-
     pub fn remaining_vram_budget(&self) -> usize {
         self.device.safe_vram_budget().saturating_sub(self.vram_used_bytes)
     }
@@ -955,16 +951,18 @@ impl GpuEngine {
         }
         let copy_elems = matched_tokens * self.cfg.kv_dim;
         let copy_bytes = copy_elems * 2;
+        let (mut k_rows, mut v_rows) = (vec![0u16; copy_elems], vec![0u16; copy_elems]);
         for (l, gl) in self.layers.iter().enumerate() {
-            let base = l * kv.max_seq_len * kv.kv_dim;
+            // The GPU keeps `[pos][kv_dim]` rows. Blocking writes: the staging rows are reused.
+            kv.read_rows_f16(l, 0, &mut k_rows, &mut v_rows);
             unsafe {
                 let _ = (self.api.clEnqueueWriteBuffer)(
                     self.queue,
                     gl.kv_k.mem,
-                    CL_FALSE,
+                    CL_TRUE,
                     0,
                     copy_bytes,
-                    kv.k[base..base + copy_elems].as_ptr() as *const c_void,
+                    k_rows.as_ptr() as *const c_void,
                     0,
                     ptr::null(),
                     ptr::null_mut(),
@@ -972,10 +970,10 @@ impl GpuEngine {
                 let _ = (self.api.clEnqueueWriteBuffer)(
                     self.queue,
                     gl.kv_v.mem,
-                    CL_FALSE,
+                    CL_TRUE,
                     0,
                     copy_bytes,
-                    kv.v[base..base + copy_elems].as_ptr() as *const c_void,
+                    v_rows.as_ptr() as *const c_void,
                     0,
                     ptr::null(),
                     ptr::null_mut(),
@@ -997,16 +995,16 @@ impl GpuEngine {
         let cnt_elems = (end_pos - start_pos) * self.cfg.kv_dim;
         let off_bytes = off_elems * 2;
         let cnt_bytes = cnt_elems * 2;
+        let (mut k_rows, mut v_rows) = (vec![0u16; cnt_elems], vec![0u16; cnt_elems]);
         for (l, gl) in self.layers.iter().enumerate() {
-            let base = l * kv.max_seq_len * kv.kv_dim + off_elems;
             unsafe {
                 let _ = (self.api.clEnqueueReadBuffer)(
                     self.queue,
                     gl.kv_k.mem,
-                    CL_FALSE,
+                    CL_TRUE,
                     off_bytes,
                     cnt_bytes,
-                    kv.k[base..base + cnt_elems].as_mut_ptr() as *mut c_void,
+                    k_rows.as_mut_ptr() as *mut c_void,
                     0,
                     ptr::null(),
                     ptr::null_mut(),
@@ -1014,15 +1012,16 @@ impl GpuEngine {
                 let _ = (self.api.clEnqueueReadBuffer)(
                     self.queue,
                     gl.kv_v.mem,
-                    CL_FALSE,
+                    CL_TRUE,
                     off_bytes,
                     cnt_bytes,
-                    kv.v[base..base + cnt_elems].as_mut_ptr() as *mut c_void,
+                    v_rows.as_mut_ptr() as *mut c_void,
                     0,
                     ptr::null(),
                     ptr::null_mut(),
                 );
             }
+            kv.write_rows_f16(l, start_pos, &k_rows, &v_rows);
         }
         unsafe {
             let _ = (self.api.clFinish)(self.queue);
@@ -2016,6 +2015,9 @@ fn upload_tiled_matrix(
         | TiledMatrix::IQ2XXS { .. }
         | TiledMatrix::IQ2XS { .. }
         | TiledMatrix::IQ2S { .. }
+        | TiledMatrix::IQ2U { .. }
+        | TiledMatrix::IQ3XXSU { .. }
+        | TiledMatrix::IQ3SU { .. }
         | TiledMatrix::IQ4NL { .. } => {
             Err("Q3_K/Q2_K/IQ4_XS/IQ3/IQ2 tiles are not supported on GPU yet".to_string())
         }

@@ -21,7 +21,7 @@ use crate::pull::{
 use crate::engine::{DecodeScratch, EngineMode, KvCache, ModelConfig, Engine};
 use crate::radix_kv::RadixKvCache;
 use crate::sampler::{Sampler, SamplingParams};
-use crate::speculative::{step_lossless_speculative, DraftModelRunner, SpeculativeStats};
+use crate::speculative::{can_speculate, step_speculative, DraftModelRunner, SpeculativeStats};
 use crate::threadpool::{SubCorePool, ThermalProfile};
 use crate::tokenizer::{BpeTokenizer, Utf8Stream};
 use std::collections::HashSet;
@@ -878,26 +878,26 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Mutex<ServerState>>)
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }
         ("GET", "/api/tags") => {
-            let st = shared.lock().unwrap_or_else(|e| e.into_inner());
-            let models = st.list_available_models();
+            let models = shared.lock().unwrap_or_else(|e| e.into_inner()).list_available_models();
             let items: Vec<String> = models
                 .iter()
-                .map(|(name, size, path, is_active)| {
-                    let family = if *is_active {
-                        st.engine.cfg.arch.as_str()
-                    } else {
-                        "gguf"
-                    };
+                .map(|(name, size, path, _)| {
                     // The file name says which quant it is (a catalog alias like `qwen3-0.6b`
-                    // does not); the GUI shows it.
+                    // does not); family and size come from the file's GGUF header.
                     let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                    let head = local_gguf_head(path);
+                    let family = head.as_ref().map_or("gguf", |h| h.arch.as_str());
+                    let params = head.as_ref().and_then(|h| h.size_label.clone()).unwrap_or_default();
+                    let quant = quant_of_filename(&file).map(|(q, _)| q).unwrap_or_default();
                     format!(
-                        "{{\"name\":\"{}\",\"model\":\"{}\",\"size\":{},\"beebit_file\":\"{}\",\"details\":{{\"format\":\"gguf\",\"family\":\"{}\"}}}}",
+                        "{{\"name\":\"{}\",\"model\":\"{}\",\"size\":{},\"beebit_file\":\"{}\",\"details\":{{\"format\":\"gguf\",\"family\":\"{}\",\"parameter_size\":\"{}\",\"quantization_level\":\"{}\"}}}}",
                         json_escape(name),
                         json_escape(name),
                         size,
                         json_escape(&file),
-                        json_escape(family)
+                        json_escape(family),
+                        json_escape(&params),
+                        json_escape(&quant)
                     )
                 })
                 .collect();
@@ -1355,8 +1355,10 @@ fn handle_beebit_hf_search(
     }
     // `{"search": "Qwen3"}`: GGUF repos on HuggingFace, most downloaded first.
     if let Some(q) = json_get_string(body, "search") {
-        // `"family": "<arch>"` keeps only repos named like that family's models.
-        let fam = json_get_string(body, "family").and_then(|a| SUPPORTED_FAMILIES.iter().find(|f| f.arch == a));
+        // `"family": "<label or arch>"` keeps only repos named like that family's models.
+        // By label (two families share the `llama` arch), or by arch.
+        let fam = json_get_string(body, "family")
+            .and_then(|a| SUPPORTED_FAMILIES.iter().find(|f| f.label == a).or(SUPPORTED_FAMILIES.iter().find(|f| f.arch == a)));
         return match search_hf_gguf_repos(fam.map_or(q.as_str(), |f| f.search)) {
             Ok(repos) => {
                 let items: Vec<String> = repos
@@ -1389,7 +1391,15 @@ fn handle_beebit_hf_search(
                 .and_then(|f| fetch_gguf_head(&f.url).ok());
             let family = head
                 .as_ref()
-                .and_then(|h| SUPPORTED_FAMILIES.iter().find(|fam| fam.arch == h.arch));
+                .and_then(|h| {
+                    // Same arch, several families (Llama 3 and older Mistral): the repo name decides.
+                    let name = repo_id.rsplit('/').next().unwrap_or(&repo_id);
+                    let same: Vec<_> = SUPPORTED_FAMILIES.iter().filter(|fam| fam.arch == h.arch).collect();
+                    same.iter()
+                        .find(|fam| fam.keep.iter().any(|p| name_matches_pattern(name, p)))
+                        .or(same.first())
+                        .copied()
+                });
             let billions = head.as_ref().and_then(|h| h.size_label.as_deref()).and_then(size_label_billions);
             let items: Vec<String> = files
                 .iter()
@@ -1757,9 +1767,14 @@ pub(crate) fn prepare_prompt_ids(
     Ok(prompt_ids)
 }
 
-/// Builds chat prompt ids that fit the context window: when the conversation is too long, the
-/// oldest non-system messages are dropped (system prompt and the latest message are kept),
-/// leaving room for up to `max_new` generated tokens (at most half the window).
+/// Architecture and size label of a local model, from the first 64 KiB of its file.
+fn local_gguf_head(path: &std::path::Path) -> Option<crate::pull::GgufHead> {
+    use std::io::Read;
+    let mut buf = Vec::with_capacity(64 * 1024);
+    std::fs::File::open(path).ok()?.take(64 * 1024).read_to_end(&mut buf).ok()?;
+    crate::pull::parse_gguf_head(&buf)
+}
+
 /// Reasoning models (DeepSeek-R1, Qwen3) skip their `<think>` phase when the reply must be JSON
 /// or a tool call, or when the client turned thinking off; otherwise the token budget is spent
 /// thinking first. The empty think block is what the models' own templates emit for
@@ -1796,8 +1811,20 @@ fn allow_reasoning(formatted: &mut String, arch: &str) {
     if arch.starts_with("qwen3") && formatted.ends_with(EMPTY) {
         formatted.truncate(formatted.len() - EMPTY.len() + "<|im_start|>assistant\n".len());
     }
+    // Gemma 4 thinks when its system turn starts with `<|think|>`.
+    if formatted.starts_with("<bos><|turn>") && !formatted.contains("<|think|>") {
+        const SYS: &str = "<bos><|turn>system\n";
+        if formatted.starts_with(SYS) {
+            formatted.insert_str(SYS.len(), "<|think|>\n");
+        } else {
+            formatted.insert_str("<bos>".len(), "<|turn>system\n<|think|>\n<turn|>\n");
+        }
+    }
 }
 
+/// Builds chat prompt ids that fit the context window: when the conversation is too long, the
+/// oldest non-system messages are dropped (system prompt and the latest message are kept),
+/// leaving room for up to `max_new` generated tokens (at most half the window).
 pub(crate) fn prepare_chat_prompt_ids(
     st: &ServerState,
     messages: &[(String, String)],
@@ -1808,45 +1835,58 @@ pub(crate) fn prepare_chat_prompt_ids(
     let ctx = st.engine.cfg.max_seq_len;
     let reserve = max_new.clamp(16, (ctx / 2).max(16));
     let budget = ctx.saturating_sub(reserve).max(1);
-    let mut msgs: Vec<(String, String)> = messages.to_vec();
-    let mut dropped = 0usize;
-    loop {
-        let mut formatted = st.tokenizer.format_chat_messages(&st.engine.cfg.arch, &msgs);
+    let render = |msgs: &[(String, String)]| {
+        let mut formatted = st.tokenizer.format_chat_messages(&st.engine.cfg.arch, msgs);
         if no_reasoning {
             skip_reasoning(&mut formatted, &st.engine.cfg.arch);
         } else if reasoning {
             allow_reasoning(&mut formatted, &st.engine.cfg.arch);
         }
-        let fits = st.tokenizer.encode(&formatted).len() <= budget;
+        formatted
+    };
+    let mut msgs: Vec<(String, String)> = messages.to_vec();
+    let dropped = drop_oldest_messages(&mut msgs, budget, |m| st.tokenizer.encode(&render(m)).len());
+    if dropped > 0 {
+        eprintln!("[BeeBit] Conversation longer than context ({ctx} tokens): dropped {dropped} oldest message(s)");
+    }
+    prepare_prompt_ids(st, &render(&msgs), true)
+}
+
+/// Drops the oldest non-system messages of a conversation longer than `budget` tokens (`len` counts
+/// them) and returns how many. The excess is rounded up to quarters of the budget: the cut then
+/// stays at the same message for many turns, so the prompt keeps its cached prefix. Dropping only
+/// what is needed would move the cut, and prefill the whole window again, on every turn.
+fn drop_oldest_messages(msgs: &mut Vec<(String, String)>, budget: usize, len: impl Fn(&[(String, String)]) -> usize) -> usize {
+    let full = len(msgs);
+    if full <= budget {
+        return 0;
+    }
+    let step = (budget / 4).max(1);
+    let target = full.saturating_sub((full - budget).div_ceil(step) * step);
+    let before = msgs.len();
+    while len(msgs) > target {
         // Oldest message that may be dropped: not a system prompt and not the latest turn.
-        let victim = msgs
-            .iter()
-            .enumerate()
-            .position(|(i, (role, _))| role != "system" && i + 1 < msgs.len());
-        match (fits, victim) {
-            (true, _) | (false, None) => {
-                if dropped > 0 {
-                    eprintln!(
-                        "[BeeBit] Conversation longer than context ({ctx} tokens): dropped {dropped} oldest message(s)"
-                    );
-                }
-                return prepare_prompt_ids(st, &formatted, true);
-            }
-            (false, Some(i)) => {
-                msgs.remove(i);
-                dropped += 1;
-                // Do not start the history with an orphan assistant reply.
-                while let Some(j) = msgs.iter().position(|(r, _)| r != "system") {
-                    if msgs[j].0 == "assistant" && j + 1 < msgs.len() {
-                        msgs.remove(j);
-                        dropped += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
+        let Some(i) = msgs.iter().enumerate().position(|(i, (role, _))| role != "system" && i + 1 < msgs.len()) else {
+            break;
+        };
+        msgs.remove(i);
+        // Do not start the history with an orphan assistant reply.
+        while i + 1 < msgs.len() && msgs[i].0 == "assistant" {
+            msgs.remove(i);
         }
     }
+    before - msgs.len()
+}
+
+/// Where to save the state of a recurrent model: before the last turn header (`<|im_start|>`),
+/// because the next prompt of the same chat repeats everything up to there but may render the
+/// reply differently; without one, before the last token.
+fn recurrent_save_point(tokenizer: &BpeTokenizer, prompt: &[u32]) -> usize {
+    let start = tokenizer.special_tokens.iter().find(|(t, _)| t == "<|im_start|>").map(|&(_, id)| id);
+    start
+        .and_then(|id| prompt.iter().rposition(|&t| t == id))
+        .filter(|&p| p > 0)
+        .unwrap_or(prompt.len().saturating_sub(1))
 }
 
 pub(crate) fn generate_streamed<F>(
@@ -1860,12 +1900,15 @@ where
     F: FnMut(&str) -> std::io::Result<()>,
 {
     let t_start = Instant::now();
-    let cache_stats = st.radix_kv.restore_prefix(prompt_ids, &mut st.kv);
-    let cached = cache_stats.matched_tokens;
+    let recurrent = st.engine.cfg.gdn.is_some();
+    let cached = if recurrent {
+        st.kv.resume_recurrent(prompt_ids)
+    } else {
+        st.radix_kv.restore_prefix(prompt_ids, &mut st.kv).matched_tokens
+    };
     if cached > 0 {
         st.engine.sync_kv_prefix_to_gpu(&st.kv, cached);
     }
-    let suffix = &prompt_ids[cached..];
 
     let is_greedy = sampling.is_greedy();
     let stop_seqs = sampling.stop.clone();
@@ -1877,10 +1920,22 @@ where
     let use_cpu_burst = !st.engine.is_full_gpu() || st.draft_runner.is_some() || !is_greedy;
     let _burst = st.pool.burst_guard(use_cpu_burst);
 
+    // Recurrent models: stop at the point the next prompt will share and save the state there.
+    let mut start = cached;
+    if recurrent {
+        let save = recurrent_save_point(&st.tokenizer, prompt_ids);
+        if save > cached {
+            let part = &prompt_ids[cached..save];
+            st.engine.prefill_hidden_only(part, cached, &mut st.kv, &mut st.scratch, &st.pool, st.mode);
+            st.kv.save_recurrent(&prompt_ids[..save]);
+            start = save;
+        }
+    }
+    let suffix = &prompt_ids[start..];
     let (mut next_tok, _) = if is_greedy {
         st.engine.prefill_tokens_greedy(
             suffix,
-            cached,
+            start,
             &mut st.kv,
             &mut st.scratch,
             &st.pool,
@@ -1890,7 +1945,7 @@ where
     } else {
         st.engine.prefill_tokens_sampled(
             suffix,
-            cached,
+            start,
             &mut st.kv,
             &mut st.scratch,
             &st.pool,
@@ -1908,8 +1963,7 @@ where
         .sync_kv_range_from_gpu(&mut st.kv, cached, prompt_ids.len());
     st.radix_kv.store_prefix(prompt_ids, cached, &st.kv);
 
-    // Speculative decode is greedy-exact (`temperature <= 0` and `repeat_penalty == 1.0`).
-    let can_spec = is_greedy && (st.use_speculative || st.draft_runner.is_some());
+    let can_spec = can_speculate(&st.engine, is_greedy, st.use_speculative || st.draft_runner.is_some());
     if can_spec {
         if let Some(ref mut dr) = st.draft_runner {
             dr.prefill_prompt(prompt_ids, &st.pool);
@@ -1979,7 +2033,7 @@ where
 
     while generated < max_tokens && pos + 1 < ctx_len {
         if can_spec && pos + 8 < ctx_len {
-            let emitted = step_lossless_speculative(
+            let emitted = step_speculative(
                 &st.engine,
                 &mut st.kv,
                 &mut st.scratch,
@@ -1990,6 +2044,7 @@ where
                 pos,
                 &st.pool,
                 &mut spec_stats,
+                (!is_greedy).then_some(&mut sampler),
             );
             let mut hit_stop = false;
             for tok in emitted {
@@ -2089,6 +2144,16 @@ where
     } else {
         0.0
     };
+    // Keep the reply too: the next turn repeats it in its prompt. Not when the template will render
+    // it differently (a thinking block is left out of the history), which makes the blocks useless.
+    let tail = &prompt_ids[prompt_ids.len().saturating_sub(8)..];
+    if !full_text.contains("</think>") && !st.tokenizer.decode(tail).contains("</think>") {
+        // `pos` tokens were fed to the model; the last sampled one was not.
+        let fed = pos.min(history.len());
+        st.engine.sync_kv_range_from_gpu(&mut st.kv, prompt_ids.len(), fed);
+        st.radix_kv.store_prefix(&history[..fed], prompt_ids.len(), &st.kv);
+    }
+
     let rss_end = process_rss_bytes();
     let rss_mb_end = if rss_end > 0 {
         rss_end as f64 / (1024.0 * 1024.0)
@@ -3397,6 +3462,18 @@ mod api_json_tests {
     }
 
     #[test]
+    fn gemma4_thinking_switch() {
+        let mut t = "<bos><|turn>user\nhi<turn|>\n<|turn>model\n".to_string();
+        allow_reasoning(&mut t, "gemma4");
+        assert_eq!(t, "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\n");
+        let mut t = "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\n".to_string();
+        allow_reasoning(&mut t, "gemma4");
+        assert!(t.starts_with("<bos><|turn>system\n<|think|>\nBe brief.<turn|>"));
+        allow_reasoning(&mut t, "gemma4");
+        assert_eq!(t.matches("<|think|>").count(), 1);
+    }
+
+    #[test]
     fn tool_call_and_json_extraction() {
         let names = vec!["get_weather".to_string()];
         let r = extract_tool_calls(
@@ -3430,5 +3507,58 @@ mod api_json_tests {
         skip_reasoning(&mut q, "qwen3");
         assert!(q.ends_with("assistant\n<think>\n\n</think>\n\n"));
         assert_eq!(json_output_mode(r#"{"format":"json"}"#), Some(None));
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    fn msg(role: &str, n: usize) -> (String, String) {
+        (role.to_string(), "x".repeat(n))
+    }
+
+    fn len(m: &[(String, String)]) -> usize {
+        m.iter().map(|(_, c)| c.len()).sum()
+    }
+
+    /// A growing chat keeps the system prompt and the newest message, always fits, and its cut
+    /// point moves only once in a while (each move costs a full prefill).
+    #[test]
+    fn long_chat_cut_is_stable() {
+        let budget = 1000;
+        let mut chat = vec![msg("system", 50)];
+        let (mut moves, mut last_first, mut trimmed_turns) = (0, usize::MAX, 0);
+        for turn in 0..60 {
+            chat.push(msg("user", 20 + turn % 7));
+            let mut m = chat.clone();
+            let dropped = drop_oldest_messages(&mut m, budget, len);
+            assert!(len(&m) <= budget, "turn {turn}: {} > {budget}", len(&m));
+            assert_eq!(m[0], chat[0], "system prompt lost");
+            assert_eq!(m.last(), chat.last(), "latest message lost");
+            assert_eq!(m[1].0, "user", "history starts with a reply");
+            assert_eq!(m[1..], chat[1 + dropped..], "only the oldest messages may go");
+            if dropped > 0 {
+                trimmed_turns += 1;
+                assert!(len(&m) > budget / 2, "turn {turn}: dropped too much");
+                if dropped != last_first {
+                    moves += 1;
+                    last_first = dropped;
+                }
+            }
+            chat.push(msg("assistant", 40 + turn % 11));
+        }
+        assert!(trimmed_turns > 40 && moves * 3 <= trimmed_turns, "{moves} cuts in {trimmed_turns} turns");
+    }
+
+    #[test]
+    fn chat_that_fits_is_untouched_and_a_huge_message_is_kept() {
+        let mut m = vec![msg("system", 10), msg("user", 20), msg("assistant", 20), msg("user", 30)];
+        assert_eq!(drop_oldest_messages(&mut m, 100, len), 0);
+        assert_eq!(m.len(), 4);
+        m.push(msg("assistant", 10));
+        m.push(msg("user", 500));
+        assert_eq!(drop_oldest_messages(&mut m, 100, len), 4);
+        assert_eq!(m, vec![msg("system", 10), msg("user", 500)]);
     }
 }

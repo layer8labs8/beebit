@@ -188,6 +188,30 @@ pub fn return_large_frees_to_os() {
     }
 }
 
+/// Transparent huge page size on x86-64 and most arm64 Linux systems.
+const HUGE_PAGE: usize = 2 << 20;
+
+/// Asks Linux to back a buffer with 2 MiB pages: weights are read front to back for every token,
+/// and with 4 KiB pages the hardware prefetcher stops and the TLB misses at each page end. No
+/// effect on contents or RAM use; ignored where the kernel has it switched off.
+/// `BEEBIT_HUGE_PAGES=0` turns it off.
+fn advise_huge_pages(_ptr: *mut u8, _len: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
+        const MADV_HUGEPAGE: i32 = 14;
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var("BEEBIT_HUGE_PAGES").map_or(true, |v| v != "0")) {
+            // SAFETY: advice on whole pages inside a live allocation; it cannot change contents.
+            unsafe {
+                madvise(_ptr as *mut core::ffi::c_void, _len & !(HUGE_PAGE - 1), MADV_HUGEPAGE);
+            }
+        }
+    }
+}
+
 /// Contiguous byte buffer guaranteed to be aligned to a 64-byte cache-line boundary.
 pub struct AlignedBytes {
     ptr: NonNull<u8>,
@@ -201,10 +225,29 @@ unsafe impl Sync for AlignedBytes {}
 impl AlignedBytes {
     pub fn zeroed(len: usize) -> Self {
         let cap = ((len.max(CACHE_LINE)) + CACHE_LINE - 1) & !(CACHE_LINE - 1);
-        let layout = Layout::from_size_align(cap, CACHE_LINE).expect("invalid aligned layout");
-        let raw = unsafe { alloc::alloc_zeroed(layout) };
+        let layout = Self::layout(cap);
+        // SAFETY: `layout` has a nonzero size; every byte is zeroed before use.
+        let raw = unsafe {
+            if layout.align() > CACHE_LINE {
+                let p = alloc::alloc(layout);
+                if !p.is_null() {
+                    // Before the first write: the pages are chosen when they are touched.
+                    advise_huge_pages(p, cap);
+                    std::ptr::write_bytes(p, 0, cap);
+                }
+                p
+            } else {
+                alloc::alloc_zeroed(layout)
+            }
+        };
         let ptr = NonNull::new(raw).unwrap_or_else(|| alloc::handle_alloc_error(layout));
         Self { ptr, len, cap }
+    }
+
+    /// Buffers of a huge page or more start on a huge-page boundary (Linux).
+    fn layout(cap: usize) -> Layout {
+        let align = if cfg!(target_os = "linux") && cap >= HUGE_PAGE { HUGE_PAGE } else { CACHE_LINE };
+        Layout::from_size_align(cap, align).expect("invalid aligned layout")
     }
 
     pub fn from_slice(src: &[u8]) -> Self {
@@ -268,8 +311,8 @@ impl Clone for AlignedBytes {
 impl Drop for AlignedBytes {
     fn drop(&mut self) {
         if self.cap > 0 {
-            let layout = Layout::from_size_align(self.cap, CACHE_LINE).unwrap();
-            unsafe { alloc::dealloc(self.ptr.as_ptr(), layout) };
+            // SAFETY: allocated in `zeroed` with this same layout.
+            unsafe { alloc::dealloc(self.ptr.as_ptr(), Self::layout(self.cap)) };
         }
     }
 }

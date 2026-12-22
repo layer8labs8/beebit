@@ -42,9 +42,13 @@ pub struct RadixKvCache {
     model_sig: u128,
     num_layers: usize,
     kv_dim: usize,
+    /// K (or V) values per block: every layer with its own cache, `KV_BLOCK_TOKENS` positions.
+    elems_per_block: usize,
     max_ram_blocks: usize,
     ram_blocks: HashMap<u128, Arc<CachedBlock>>,
     lru: VecDeque<u128>,
+    /// Models with a recurrent state (Qwen3.5) cannot resume from cached K/V blocks.
+    disabled: bool,
 }
 
 impl RadixKvCache {
@@ -57,7 +61,7 @@ impl RadixKvCache {
         max_ram_mb: usize,
     ) -> Self {
         let model_sig = compute_model_fingerprint(model_path, cfg);
-        let elems_per_block = cfg.num_layers * KV_BLOCK_TOKENS * cfg.kv_dim;
+        let elems_per_block = KV_BLOCK_TOKENS * cfg.kv_values_per_token();
         let payload_bytes = (elems_per_block * 2 * 2) as u64; // K + V in u16 (F16)
         let max_ram_blocks =
             ((max_ram_mb.max(8) * 1024 * 1024) / (payload_bytes as usize).max(1)).max(4);
@@ -65,8 +69,9 @@ impl RadixKvCache {
         let mut arena_file = None;
         let mut arena_end = ARENA_HEADER_BYTES;
         let mut disk_index = HashMap::new();
+        let disabled = cfg.gdn.is_some();
 
-        if let Some(ref dir) = cache_dir {
+        if let Some(ref dir) = cache_dir.filter(|_| !disabled) {
             if fs::create_dir_all(dir).is_ok() {
                 let arena_path = dir.join(format!("arena_{model_sig:032x}.beekv"));
                 if let Ok((f, end, idx)) = open_and_index_arena(
@@ -90,9 +95,11 @@ impl RadixKvCache {
             model_sig,
             num_layers: cfg.num_layers,
             kv_dim: cfg.kv_dim,
+            elems_per_block,
             max_ram_blocks,
             ram_blocks: HashMap::new(),
             lru: VecDeque::new(),
+            disabled,
         }
     }
 
@@ -120,10 +127,12 @@ impl RadixKvCache {
     /// Restores the longest matching cached prefix from RAM / SSD arena directly into `kv` starting at pos 0.
     /// Returns `RadixCacheStats` with `matched_tokens` (exact starting position for incremental prefill).
     pub fn restore_prefix(&mut self, tokens: &[u32], kv: &mut KvCache) -> RadixCacheStats {
+        if self.disabled {
+            return RadixCacheStats::default();
+        }
         let hashes = self.block_hashes(tokens);
         let mut stats = RadixCacheStats::default();
-        let elems_per_layer = KV_BLOCK_TOKENS * self.kv_dim;
-        let total_elems = self.num_layers * elems_per_layer;
+        let total_elems = self.elems_per_block;
         let expected_bytes = total_elems * 4; // K + V u16 bytes
         let mut file_cursor: Option<u64> = None;
 
@@ -157,14 +166,11 @@ impl RadixKvCache {
 
             let k_src = &blk.kv_f16[..total_elems];
             let v_src = &blk.kv_f16[total_elems..];
-            for l in 0..self.num_layers {
-                let src_off = l * elems_per_layer;
-                let dst_off = l * kv.max_seq_len * kv.kv_dim + pos_start * kv.kv_dim;
-                kv.write_f16(
-                    dst_off,
-                    &k_src[src_off..src_off + elems_per_layer],
-                    &v_src[src_off..src_off + elems_per_layer],
-                );
+            let mut src_off = 0usize;
+            for (l, kvd) in kv.own_layers().collect::<Vec<_>>() {
+                let n = KV_BLOCK_TOKENS * kvd;
+                kv.write_rows_f16(l, pos_start, &k_src[src_off..src_off + n], &v_src[src_off..src_off + n]);
+                src_off += n;
             }
             stats.matched_tokens = pos_start + KV_BLOCK_TOKENS;
         }
@@ -174,10 +180,12 @@ impl RadixKvCache {
     /// Persists all newly computed complete 16-token blocks in `tokens` (from `already_cached` onward)
     /// into both RAM LRU and the single append-only SSD `.beekv` arena file in one sequential burst.
     pub fn store_prefix(&mut self, tokens: &[u32], already_cached: usize, kv: &KvCache) -> usize {
+        if self.disabled {
+            return 0;
+        }
         let hashes = self.block_hashes(tokens);
         let start_blk = already_cached / KV_BLOCK_TOKENS;
-        let elems_per_layer = KV_BLOCK_TOKENS * self.kv_dim;
-        let total_elems = self.num_layers * elems_per_layer;
+        let total_elems = self.elems_per_block;
         let payload_bytes = (total_elems * 4) as u64;
         let mut stored = 0usize;
         let mut sought_to_end = false;
@@ -196,14 +204,11 @@ impl RadixKvCache {
             let mut kv_f16 = vec![0u16; total_elems * 2];
             {
                 let (k_dst, v_dst) = kv_f16.split_at_mut(total_elems);
-                for l in 0..self.num_layers {
-                    let src_off = l * kv.max_seq_len * kv.kv_dim + pos_start * kv.kv_dim;
-                    let dst_off = l * elems_per_layer;
-                    kv.read_f16(
-                        src_off,
-                        &mut k_dst[dst_off..dst_off + elems_per_layer],
-                        &mut v_dst[dst_off..dst_off + elems_per_layer],
-                    );
+                let mut dst_off = 0usize;
+                for (l, kvd) in kv.own_layers() {
+                    let n = KV_BLOCK_TOKENS * kvd;
+                    kv.read_rows_f16(l, pos_start, &mut k_dst[dst_off..dst_off + n], &mut v_dst[dst_off..dst_off + n]);
+                    dst_off += n;
                 }
             }
 

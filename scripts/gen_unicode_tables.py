@@ -1,4 +1,4 @@
-# Generates src/unicode_tables.rs (\p{L} / \p{N} ranges) for the BPE pre-tokenizer.
+# Generates src/unicode_tables.rs (\p{L} / \p{N} / \p{M} / case ranges) for the BPE pre-tokenizer.
 # Usage: python scripts/gen_unicode_tables.py src/unicode_tables.rs
 import unicodedata, sys
 def ranges(pred):
@@ -12,6 +12,8 @@ def ranges(pred):
 letter = ranges(lambda c: unicodedata.category(chr(c)).startswith("L"))
 number = ranges(lambda c: unicodedata.category(chr(c)).startswith("N"))
 mark = ranges(lambda c: unicodedata.category(chr(c)).startswith("M"))
+upper = ranges(lambda c: unicodedata.category(chr(c)) in ("Lu", "Lt"))
+lower = ranges(lambda c: unicodedata.category(chr(c)) == "Ll")
 def emit(name, rs, doc):
     lines = [f"/// {doc}", f"pub static {name}: &[(u32, u32)] = &["]
     row = []
@@ -33,6 +35,10 @@ src = [
     "",
     emit("MARK_RANGES", mark, r"Inclusive code point ranges of `\p{M}` (Mn, Mc, Me)."),
     "",
+    emit("UPPER_RANGES", upper, r"Inclusive code point ranges of `\p{Lu}` and `\p{Lt}`."),
+    "",
+    emit("LOWER_RANGES", lower, r"Inclusive code point ranges of `\p{Ll}`."),
+    "",
 ]
 open(sys.argv[1], "w", encoding="utf-8", newline="\n").write("\n".join(src))
-print("unicode", unicodedata.unidata_version, "letters", len(letter), "numbers", len(number), "marks", len(mark))
+print("unicode", unicodedata.unidata_version, "letters", len(letter), "numbers", len(number), "marks", len(mark), "upper", len(upper), "lower", len(lower))

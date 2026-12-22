@@ -144,6 +144,7 @@ pub enum MetadataValue {
     ArrayF32(Vec<f32>),
     ArrayI32(Vec<i32>),
     ArrayU32(Vec<u32>),
+    ArrayBool(Vec<bool>),
     ArrayOther(usize),
 }
 
@@ -183,6 +184,16 @@ impl MetadataValue {
         match self {
             Self::String(s) => Some(s.as_str()),
             _ => None,
+        }
+    }
+
+    /// Element `i` of an integer array, or the value itself when it is a scalar (GGUF keys such
+    /// as `head_count_kv` are per-layer arrays in some models).
+    pub fn usize_at(&self, i: usize) -> Option<usize> {
+        match self {
+            Self::ArrayI32(a) => a.get(i).and_then(|&v| usize::try_from(v).ok()),
+            Self::ArrayU32(a) => a.get(i).map(|&v| v as usize),
+            _ => self.as_usize(),
         }
     }
 
@@ -968,6 +979,13 @@ fn read_metadata_value<R: Read>(r: &mut R, vtype: u32, depth: usize) -> io::Resu
                     }
                     Ok(MetadataValue::ArrayU32(v))
                 }
+                7 => {
+                    let mut v = Vec::with_capacity(len.min(65_536));
+                    for _ in 0..len {
+                        v.push(matches!(read_metadata_value(r, 7, depth + 1)?, MetadataValue::Bool(true)));
+                    }
+                    Ok(MetadataValue::ArrayBool(v))
+                }
                 other => {
                     for _ in 0..len {
                         let _ = read_metadata_value(r, other, depth + 1)?;
@@ -1176,6 +1194,12 @@ fn write_metadata_value(out: &mut Vec<u8>, key: &str, v: &MetadataValue) -> io::
             for x in a {
                 out.extend_from_slice(&x.to_le_bytes());
             }
+        }
+        MetadataValue::ArrayBool(a) => {
+            tag(out, 9);
+            out.extend_from_slice(&7u32.to_le_bytes());
+            out.extend_from_slice(&(a.len() as u64).to_le_bytes());
+            out.extend(a.iter().map(|&x| x as u8));
         }
         MetadataValue::ArrayOther(_) => {
             return Err(io::Error::new(

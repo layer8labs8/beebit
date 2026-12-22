@@ -1,7 +1,7 @@
 //! Pure-Rust GPT-2 / Qwen3 Byte-Level BPE Tokenizer loaded directly from GGUF metadata.
 
 use crate::gguf::{GgufFile, MetadataValue};
-use crate::unicode_tables::{LETTER_RANGES, MARK_RANGES, NUMBER_RANGES};
+use crate::unicode_tables::{LETTER_RANGES, LOWER_RANGES, MARK_RANGES, NUMBER_RANGES, UPPER_RANGES};
 use std::collections::HashMap;
 use std::io;
 
@@ -14,17 +14,24 @@ use std::io;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreTokenizer {
     Qwen2,
+    /// Qwen3.5: Qwen2 with combining marks (`\p{M}`) counted as letters.
+    Qwen35,
     Llama3,
-    /// GPT-4o (Phi-4): letters and marks together, contractions after the word, `\p{N}{1,3}`.
+    /// GPT-4o (Phi-4): words split on case, contractions after the word, `\p{N}{1,3}`.
     Gpt4o,
+    /// Tekken (Mistral Nemo, Small 3, Ministral 3): GPT-4o words without contractions, one digit
+    /// per pre-token, whole pre-tokens looked up before merges.
+    Tekken,
 }
 
 impl PreTokenizer {
     fn from_gguf_name(name: Option<&str>, arch: Option<&str>) -> Self {
         match name {
             Some("qwen2") | Some("deepseek-r1-qwen") => Self::Qwen2,
+            Some("qwen35") => Self::Qwen35,
             Some("llama3") | Some("llama-v3") | Some("llama-bpe") | Some("falcon3") => Self::Llama3,
             Some("gpt-4o") => Self::Gpt4o,
+            Some("tekken") | Some("pixtral") => Self::Tekken,
             other => {
                 let guess = if arch.is_some_and(|a| a.starts_with("qwen")) { Self::Qwen2 } else { Self::Llama3 };
                 eprintln!(
@@ -38,13 +45,13 @@ impl PreTokenizer {
 
     fn max_digits(self) -> usize {
         match self {
-            Self::Qwen2 => 1,
+            Self::Qwen2 | Self::Qwen35 | Self::Tekken => 1,
             Self::Llama3 | Self::Gpt4o => 3,
         }
     }
 
     fn ignore_merges(self) -> bool {
-        matches!(self, Self::Llama3)
+        matches!(self, Self::Llama3 | Self::Tekken)
     }
 }
 
@@ -56,6 +63,8 @@ pub enum ChatTemplateFamily {
     ChatMl,
     Llama3,
     Gemma,
+    /// Gemma 4: `<|turn>role\ncontent<turn|>\n`, the system prompt in its own turn.
+    Gemma4,
     Phi3,
     /// Phi-4-mini: `<|role|>content<|end|>` with no newlines.
     Phi4,
@@ -91,6 +100,9 @@ pub struct SpmVocab {
     specials: HashMap<char, Vec<(String, u32)>>,
     byte_tokens: [Option<u32>; 256],
     add_space_prefix: bool,
+    /// Gemma 4: SentencePiece-style text (`▁` for spaces, `<0xXX>` byte fallback) but pieces
+    /// join by BPE merge rank instead of score (llama.cpp `LLAMA_VOCAB_PRE_TYPE_GEMMA4`).
+    bpe: bool,
 }
 
 const SPM_TYPE_CONTROL: i32 = 3;
@@ -100,13 +112,15 @@ const SPM_TYPE_BYTE: i32 = 6;
 
 impl SpmVocab {
     fn from_gguf(gguf: &GgufFile, id_to_token: &[String]) -> Option<Self> {
-        let is_spm = gguf.metadata.get("tokenizer.ggml.model").and_then(|v| v.as_str()) == Some("llama")
-            && !gguf.metadata.contains_key("tokenizer.ggml.merges");
-        if !is_spm {
+        let model = gguf.metadata.get("tokenizer.ggml.model").and_then(|v| v.as_str());
+        let bpe = model == Some("gemma4");
+        let is_spm = model == Some("llama") && !gguf.metadata.contains_key("tokenizer.ggml.merges");
+        if !is_spm && !bpe {
             return None;
         }
         let scores = match gguf.metadata.get("tokenizer.ggml.scores") {
             Some(MetadataValue::ArrayF32(v)) => v.clone(),
+            _ if bpe => Vec::new(),
             _ => return None,
         };
         let token_type = match gguf.metadata.get("tokenizer.ggml.token_type") {
@@ -139,8 +153,9 @@ impl SpmVocab {
             .metadata
             .get("tokenizer.ggml.add_space_prefix")
             .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        Some(Self { scores, token_type, specials, byte_tokens, add_space_prefix })
+            // llama.cpp: SentencePiece vocabularies add the prefix by default, BPE ones (Gemma 4) do not.
+            .unwrap_or(!bpe);
+        Some(Self { scores, token_type, specials, byte_tokens, add_space_prefix, bpe })
     }
 }
 
@@ -224,6 +239,7 @@ impl BpeTokenizer {
             .get("<|eot_id|>")
             .or_else(|| token_to_id.get("<|im_end|>"))
             .or_else(|| token_to_id.get("<end_of_turn>"))
+            .or_else(|| token_to_id.get("<turn|>"))
             .or_else(|| token_to_id.get("<｜end▁of▁sentence｜>"))
             .or_else(|| token_to_id.get("<|end|>"))
             .or_else(|| token_to_id.get("<|endoftext|>"))
@@ -238,6 +254,7 @@ impl BpeTokenizer {
             "<|eom_id|>",
             "<|end_of_text|>",
             "<end_of_turn>",
+            "<turn|>",
             "<｜end▁of▁sentence｜>",
             "<|end|>",
             "</s>",
@@ -309,6 +326,9 @@ impl BpeTokenizer {
             if tpl.contains("<start_of_turn>") {
                 return ChatTemplateFamily::Gemma;
             }
+            if tpl.contains("<|turn>") {
+                return ChatTemplateFamily::Gemma4;
+            }
             if tpl.contains("'<|' + message['role'] + '|>' + message['content']") {
                 return ChatTemplateFamily::Phi4;
             }
@@ -332,6 +352,8 @@ impl BpeTokenizer {
             ChatTemplateFamily::Qwen3
         } else if arch.starts_with("qwen") || self.token_to_id.contains_key("<|im_start|>") {
             ChatTemplateFamily::ChatMl
+        } else if arch == "gemma4" || self.token_to_id.contains_key("<|turn>") {
+            ChatTemplateFamily::Gemma4
         } else if arch.starts_with("gemma") || self.token_to_id.contains_key("<start_of_turn>") {
             ChatTemplateFamily::Gemma
         } else if self.token_to_id.contains_key("<|start_header_id|>") {
@@ -417,6 +439,30 @@ impl BpeTokenizer {
                 }
                 out.push_str("<start_of_turn>model\n");
             }
+            ChatTemplateFamily::Gemma4 => {
+                out.push_str("<bos>");
+                let mut rest = messages;
+                if let Some((role, content)) = messages.first() {
+                    if role.eq_ignore_ascii_case("system") {
+                        out.push_str(&format!("<|turn>system\n{}<turn|>\n", content.trim()));
+                        rest = &messages[1..];
+                    }
+                }
+                for (role, content) in rest {
+                    if role.eq_ignore_ascii_case("assistant") || role.eq_ignore_ascii_case("model") {
+                        // Earlier thinking is not shown back to the model.
+                        let answer = match content.find("</think>") {
+                            Some(e) if content.trim_start().starts_with("<think>") => &content[e + "</think>".len()..],
+                            _ => content.as_str(),
+                        };
+                        out.push_str(&format!("<|turn>model\n{}<turn|>\n", answer.trim()));
+                    } else {
+                        let r = if role.eq_ignore_ascii_case("system") { "system" } else { "user" };
+                        out.push_str(&format!("<|turn>{r}\n{}<turn|>\n", content.trim()));
+                    }
+                }
+                out.push_str("<|turn>model\n");
+            }
             ChatTemplateFamily::Phi3 => {
                 for (role, content) in messages {
                     let tag = if role.eq_ignore_ascii_case("system") {
@@ -444,16 +490,44 @@ impl BpeTokenizer {
                 out.push_str("<|assistant|>");
             }
             ChatTemplateFamily::MistralInst => {
+                // Mistral 7B v0.3: `[INST] user [/INST]`. Tekken models (Nemo, Small 3, Ministral 3)
+                // write the tags with no spaces; the newer ones have a `[SYSTEM_PROMPT]` block,
+                // the others put the system text before the last user message.
+                let tpl = self.chat_template.as_deref().unwrap_or("");
+                let spaced = if tpl.is_empty() { self.spm.is_some() } else { tpl.contains("[INST] ") };
+                let sys_block = tpl.contains("[SYSTEM_PROMPT]") || self.token_to_id.contains_key("[SYSTEM_PROMPT]");
+                let is_sys = |r: &str| r.eq_ignore_ascii_case("system");
+                // Reasoning models learn their `[THINK]` format from the template's default system
+                // message; it is used when the chat has none.
+                let default_sys = tpl.contains("[THINK]").then(|| jinja_default_system(tpl)).flatten();
+                let system = messages
+                    .iter()
+                    .find(|(r, _)| is_sys(r))
+                    .map(|(_, c)| c.as_str())
+                    .or(default_sys.as_deref());
+                let last_user = messages
+                    .iter()
+                    .rposition(|(r, _)| !is_sys(r) && !r.eq_ignore_ascii_case("assistant"));
                 out.push_str("<s>");
-                let mut sys_prefix = String::new();
-                for (role, content) in messages {
-                    if role.eq_ignore_ascii_case("system") {
-                        sys_prefix = format!("{content}\n\n");
+                if let (true, Some(sys)) = (sys_block, system) {
+                    out.push_str(&format!("[SYSTEM_PROMPT]{sys}[/SYSTEM_PROMPT]"));
+                }
+                for (i, (role, content)) in messages.iter().enumerate() {
+                    if is_sys(role) {
+                        continue;
                     } else if role.eq_ignore_ascii_case("assistant") {
-                        out.push_str(&format!(" {content}</s>"));
+                        let sep = if spaced { " " } else { "" };
+                        out.push_str(&format!("{sep}{content}</s>"));
                     } else {
-                        out.push_str(&format!("[INST] {sys_prefix}{content} [/INST]"));
-                        sys_prefix.clear();
+                        let sys = match system {
+                            Some(sys) if !sys_block && Some(i) == last_user => format!("{sys}\n\n"),
+                            _ => String::new(),
+                        };
+                        if spaced {
+                            out.push_str(&format!("[INST] {sys}{content} [/INST]"));
+                        } else {
+                            out.push_str(&format!("[INST]{sys}{content}[/INST]"));
+                        }
                     }
                 }
             }
@@ -499,10 +573,10 @@ impl BpeTokenizer {
             }
 
             let segment = &rest[..next_special_off];
-            let pieces = if self.pre == PreTokenizer::Gpt4o {
-                split_pretokens_gpt4o(segment)
+            let pieces = if matches!(self.pre, PreTokenizer::Gpt4o | PreTokenizer::Tekken) {
+                split_pretokens_o200k(segment, self.pre == PreTokenizer::Gpt4o, self.pre.max_digits())
             } else {
-                split_pretokens(segment, self.pre.max_digits())
+                split_pretokens(segment, self.pre.max_digits(), self.pre == PreTokenizer::Qwen35)
             };
             for piece in pieces {
                 self.encode_piece(piece, &mut out);
@@ -605,6 +679,26 @@ impl BpeTokenizer {
         for c in raw.chars() {
             text.push(if c == ' ' { '\u{2581}' } else { c });
         }
+        if spm.bpe {
+            // Words are runs of newlines and runs of other text; a newline run that is a token
+            // stays whole.
+            let mut start = 0usize;
+            let bytes = text.as_bytes();
+            while start < bytes.len() {
+                let nl = bytes[start] == b'\n';
+                let mut end = start;
+                while end < bytes.len() && (bytes[end] == b'\n') == nl {
+                    end += 1;
+                }
+                let word = &text[start..end];
+                match self.token_to_id.get(word) {
+                    Some(&id) if nl => out.push(id),
+                    _ => self.bpe_rank_word(spm, word, out),
+                }
+                start = end;
+            }
+            return;
+        }
         // Symbols: one UTF-8 char each, as a doubly linked list of byte ranges.
         struct Sym {
             start: usize,
@@ -685,11 +779,83 @@ impl BpeTokenizer {
         }
     }
 
+    /// llama.cpp BPE merging of one word by merge rank (lowest first, leftmost on a tie), then
+    /// `<0xXX>` byte fallback for pieces outside the vocabulary.
+    fn bpe_rank_word(&self, spm: &SpmVocab, word: &str, out: &mut Vec<u32>) {
+        struct Sym {
+            start: usize,
+            len: usize,
+            prev: isize,
+            next: isize,
+        }
+        let mut syms: Vec<Sym> = word
+            .char_indices()
+            .enumerate()
+            .map(|(k, (off, c))| Sym { start: off, len: c.len_utf8(), prev: k as isize - 1, next: k as isize + 1 })
+            .collect();
+        if syms.is_empty() {
+            return;
+        }
+        let n = syms.len();
+        syms[n - 1].next = -1;
+        // Min-heap on (rank, left); stale entries are skipped on pop.
+        let mut heap = std::collections::BinaryHeap::new();
+        let try_add = |l: isize, r: isize, syms: &Vec<Sym>, heap: &mut std::collections::BinaryHeap<std::cmp::Reverse<(usize, usize, usize, usize)>>| {
+            if l < 0 || r < 0 {
+                return;
+            }
+            let (l, r) = (l as usize, r as usize);
+            let a = &word[syms[l].start..syms[l].start + syms[l].len];
+            let b = &word[syms[r].start..syms[r].start + syms[r].len];
+            if let Some(&rank) = self.merge_ranks.get(&(a.to_string(), b.to_string())) {
+                heap.push(std::cmp::Reverse((rank, l, r, syms[l].len + syms[r].len)));
+            }
+        };
+        for k in 1..n {
+            try_add(k as isize - 1, k as isize, &syms, &mut heap);
+        }
+        while let Some(std::cmp::Reverse((_, l, r, size))) = heap.pop() {
+            if syms[l].len == 0 || syms[r].len == 0 || syms[l].len + syms[r].len != size || syms[l].next != r as isize {
+                continue;
+            }
+            syms[l].len += syms[r].len;
+            syms[r].len = 0;
+            syms[l].next = syms[r].next;
+            if syms[r].next >= 0 {
+                let nx = syms[r].next as usize;
+                syms[nx].prev = l as isize;
+            }
+            let (p, nx) = (syms[l].prev, syms[l].next);
+            try_add(p, l as isize, &syms, &mut heap);
+            try_add(l as isize, nx, &syms, &mut heap);
+        }
+        let mut k: isize = 0;
+        while k >= 0 {
+            let sy = &syms[k as usize];
+            let piece = &word[sy.start..sy.start + sy.len];
+            if let Some(&id) = self.token_to_id.get(piece) {
+                out.push(id);
+            } else {
+                for &byte in piece.as_bytes() {
+                    if let Some(id) = spm.byte_tokens[byte as usize] {
+                        out.push(id);
+                    }
+                }
+            }
+            k = sy.next;
+        }
+    }
+
     pub fn decode_bytes(&self, token_ids: &[u32]) -> Vec<u8> {
         if let Some(ref spm) = self.spm {
             let mut bytes = Vec::with_capacity(token_ids.len() * 4);
             for &id in token_ids {
                 let Some(tok) = self.id_to_token.get(id as usize) else { continue };
+                // Gemma 4 thinking channel reads as the `<think>` block of other reasoning models.
+                if tok == "<|channel>" || tok == "<channel|>" {
+                    bytes.extend_from_slice(if tok == "<|channel>" { b"<think>" } else { b"</think>" });
+                    continue;
+                }
                 match spm.token_type.get(id as usize).copied().unwrap_or(1) {
                     SPM_TYPE_CONTROL => {}
                     SPM_TYPE_BYTE => {
@@ -708,7 +874,10 @@ impl BpeTokenizer {
         let mut bytes = Vec::with_capacity(token_ids.len() * 4);
         for &id in token_ids {
             if let Some(tok) = self.id_to_token.get(id as usize) {
-                if tok.starts_with("<|") && tok.ends_with("|>") {
+                // Mistral reasoning tags read as the `<think>` block other reasoning models write.
+                if tok == "[THINK]" || tok == "[/THINK]" {
+                    bytes.extend_from_slice(if tok == "[THINK]" { b"<think>" } else { b"</think>" });
+                } else if tok.starts_with("<|") && tok.ends_with("|>") {
                     bytes.extend_from_slice(tok.as_bytes());
                 } else {
                     for ch in tok.chars() {
@@ -842,12 +1011,14 @@ fn is_number(c: char) -> bool {
 /// Splits text into pre-tokens with the Qwen2 / Llama 3 regex (see [`PreTokenizer`]),
 /// `max_digits` = the `K` of `\p{N}{1,K}`. Port of llama.cpp's
 /// `unicode_regex_split_custom_llama3`, which implements that regex without a regex engine.
-fn split_pretokens<'a>(s: &'a str, max_digits: usize) -> Vec<&'a str> {
+/// `marks`: Qwen3.5, where `[\p{L}\p{M}]+` makes words and marks are not punctuation.
+fn split_pretokens<'a>(s: &'a str, max_digits: usize, marks: bool) -> Vec<&'a str> {
     let cps: Vec<(usize, char)> = s.char_indices().collect();
     let n = cps.len();
     let byte = |i: usize| if i < n { cps[i].0 } else { s.len() };
     let at = |i: usize| if i < n { Some(cps[i].1) } else { None };
-    let letter = |i: usize| at(i).is_some_and(is_letter);
+    let is_word = |c: char| is_letter(c) || (marks && is_mark(c));
+    let letter = |i: usize| at(i).is_some_and(is_word);
     let number = |i: usize| at(i).is_some_and(is_number);
     let space = |i: usize| at(i).is_some_and(char::is_whitespace);
     let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
@@ -884,7 +1055,7 @@ fn split_pretokens<'a>(s: &'a str, max_digits: usize) -> Vec<&'a str> {
         }
 
         // [^\r\n\p{L}\p{N}]?\p{L}+
-        if !(c == '\r' || c == '\n' || is_number(c)) && (is_letter(c) || letter(pos + 1)) {
+        if !(c == '\r' || c == '\n' || is_number(c)) && (is_word(c) || letter(pos + 1)) {
             pos += 1;
             while letter(pos) {
                 pos += 1;
@@ -959,10 +1130,11 @@ fn is_mark(c: char) -> bool {
     cp >= 0x300 && in_ranges(MARK_RANGES, cp)
 }
 
-/// GPT-4o pre-tokenizer as llama.cpp runs it (`\p{Lu}`..`\p{Lo}` all count as letters):
-/// `[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?` (twice in the regex, same after
-/// that collapse) `|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`.
-fn split_pretokens_gpt4o<'a>(s: &'a str) -> Vec<&'a str> {
+/// GPT-4o and Tekken pre-tokenizers as llama.cpp runs them. Words:
+/// `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+`
+/// `|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*`, then (GPT-4o
+/// only) `(?i:'s|'t|'re|'ve|'m|'ll|'d)?`; then `\p{N}{1,K}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`.
+fn split_pretokens_o200k<'a>(s: &'a str, contractions: bool, max_digits: usize) -> Vec<&'a str> {
     let cps: Vec<(usize, char)> = s.char_indices().collect();
     let n = cps.len();
     let byte = |i: usize| if i < n { cps[i].0 } else { s.len() };
@@ -970,8 +1142,37 @@ fn split_pretokens_gpt4o<'a>(s: &'a str) -> Vec<&'a str> {
     let letter = |i: usize| at(i).is_some_and(is_letter);
     let number = |i: usize| at(i).is_some_and(is_number);
     let space = |i: usize| at(i).is_some_and(char::is_whitespace);
-    let word = |i: usize| at(i).is_some_and(|c| is_letter(c) || is_mark(c));
     let lower = |i: usize| at(i).map(|c| c.to_lowercase().next().unwrap_or(c));
+    // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] and [\p{Ll}\p{Lm}\p{Lo}\p{M}]
+    let up = |i: usize| at(i).is_some_and(|c| is_mark(c) || (is_letter(c) && !in_ranges(LOWER_RANGES, c as u32)));
+    let lo = |i: usize| at(i).is_some_and(|c| is_mark(c) || (is_letter(c) && !in_ranges(UPPER_RANGES, c as u32)));
+    // up* lo+ (backtracking the up run until a lo char follows)
+    let words_a = |p: usize| -> Option<usize> {
+        let mut u = p;
+        while up(u) {
+            u += 1;
+        }
+        (p..=u).rev().find(|&k| lo(k)).map(|mut e| {
+            while lo(e) {
+                e += 1;
+            }
+            e
+        })
+    };
+    // up+ lo*
+    let words_b = |p: usize| -> Option<usize> {
+        if !up(p) {
+            return None;
+        }
+        let mut e = p;
+        while up(e) {
+            e += 1;
+        }
+        while lo(e) {
+            e += 1;
+        }
+        Some(e)
+    };
 
     let mut out = Vec::new();
     let mut start = 0usize;
@@ -984,14 +1185,15 @@ fn split_pretokens_gpt4o<'a>(s: &'a str) -> Vec<&'a str> {
     };
     while pos < n {
         let c = cps[pos].1;
-        // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ then an optional contraction
+        // Words, in the regex's order: each alternative first with the optional prefix char.
         let prefix_ok = !(c == '\r' || c == '\n' || is_letter(c) || is_number(c));
-        if word(pos) || (prefix_ok && word(pos + 1)) {
-            pos += 1;
-            while word(pos) {
-                pos += 1;
-            }
-            if at(pos) == Some('\'') {
+        let word_end = (if prefix_ok { words_a(pos + 1) } else { None })
+            .or_else(|| words_a(pos))
+            .or_else(|| if prefix_ok { words_b(pos + 1) } else { None })
+            .or_else(|| words_b(pos));
+        if let Some(end) = word_end {
+            pos = end;
+            if contractions && at(pos) == Some('\'') {
                 let (c1, c2) = (lower(pos + 1), lower(pos + 2));
                 if matches!(c1, Some('s' | 't' | 'm' | 'd')) {
                     pos += 2;
@@ -1002,12 +1204,12 @@ fn split_pretokens_gpt4o<'a>(s: &'a str) -> Vec<&'a str> {
             add(pos, &mut start, &mut out);
             continue;
         }
-        // \p{N}{1,3}
+        // \p{N}{1,K}
         if is_number(c) {
             let mut ini = pos;
             while number(pos) {
                 pos += 1;
-                if pos - ini >= 3 {
+                if pos - ini >= max_digits {
                     add(pos, &mut start, &mut out);
                     ini = pos;
                 }
@@ -1061,6 +1263,25 @@ fn split_pretokens_gpt4o<'a>(s: &'a str) -> Vec<&'a str> {
     out
 }
 
+/// The `default_system_message = '...'` literal of a chat template, unescaped.
+fn jinja_default_system(tpl: &str) -> Option<String> {
+    let start = tpl.find("default_system_message = '")? + "default_system_message = '".len();
+    let mut out = String::new();
+    let mut chars = tpl[start..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
 fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
     let mut byte_to_char = ['\0'; 256];
     let mut char_to_byte = HashMap::with_capacity(256);
@@ -1085,12 +1306,12 @@ fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
 mod tests {
     use super::*;
 
-    /// GPT-4o pieces, llama.cpp style (upper/lower case letters are one class).
+    /// GPT-4o and Tekken splits, expected values from the tokenizer.json regexes (Python `regex`).
     #[test]
-    fn gpt4o_pretokens() {
-        let cases: &[(&str, &[&str])] = &[
+    fn o200k_pretokens() {
+        let gpt4o: &[(&str, &[&str])] = &[
             ("Hello world", &["Hello", " world"]),
-            ("HelloWorld don't I'LL", &["HelloWorld", " don't", " I'LL"]),
+            ("HelloWorld don't I'LL", &["Hello", "World", " don't", " I'LL"]),
             ("12345678", &["123", "456", "78"]),
             ("a/b//c", &["a", "/b", "//", "c"]),
             ("!!\n/x", &["!!\n/", "x"]),
@@ -1098,15 +1319,40 @@ mod tests {
             ("e\u{301}x y", &["e\u{301}x", " y"]),
             ("x\u{b2}", &["x", "\u{b2}"]),
             ("a\n\n b", &["a", "\n\n", " b"]),
+            ("iPhone McDonald's ABCdef \u{4e2d}\u{6587} \u{1c5}x", &["i", "Phone", " Mc", "Donald's", " ABCdef", " \u{4e2d}\u{6587}", " \u{1c5}x"]),
+            ("\u{dc}n\u{ef}code \u{c4}\u{d6}\u{dc}\u{e4}\u{f6}\u{fc} 2024-12-21", &["\u{dc}n\u{ef}code", " \u{c4}\u{d6}\u{dc}\u{e4}\u{f6}\u{fc}", " ", "202", "4", "-", "12", "-", "21"]),
+            ("XMLHttpRequest getHTTPResponse", &["XMLHttp", "Request", " get", "HTTPResponse"]),
+            (" \u{301}A\u{301}b", &[" \u{301}A\u{301}b"]),
         ];
-        for (text, want) in cases {
-            assert_eq!(split_pretokens_gpt4o(text), *want, "text {text:?}");
+        for (text, want) in gpt4o {
+            assert_eq!(split_pretokens_o200k(text, true, 3), *want, "gpt-4o {text:?}");
+        }
+        let tekken: &[(&str, &[&str])] = &[
+            ("Hello world", &["Hello", " world"]),
+            ("HelloWorld don't I'LL", &["Hello", "World", " don", "'t", " I", "'LL"]),
+            ("12345678", &["1", "2", "3", "4", "5", "6", "7", "8"]),
+            ("a/b//c", &["a", "/b", "//", "c"]),
+            ("!!\n/x", &["!!\n/", "x"]),
+            ("  hi", &[" ", " hi"]),
+            ("e\u{301}x y", &["e\u{301}x", " y"]),
+            ("x\u{b2}", &["x", "\u{b2}"]),
+            ("a\n\n b", &["a", "\n\n", " b"]),
+            ("iPhone McDonald's ABCdef \u{4e2d}\u{6587} \u{1c5}x", &["i", "Phone", " Mc", "Donald", "'s", " ABCdef", " \u{4e2d}\u{6587}", " \u{1c5}x"]),
+            ("\u{dc}n\u{ef}code \u{c4}\u{d6}\u{dc}\u{e4}\u{f6}\u{fc} 2024-12-21", &["\u{dc}n\u{ef}code", " \u{c4}\u{d6}\u{dc}\u{e4}\u{f6}\u{fc}", " ", "2", "0", "2", "4", "-", "1", "2", "-", "2", "1"]),
+            ("XMLHttpRequest getHTTPResponse", &["XMLHttp", "Request", " get", "HTTPResponse"]),
+            (" \u{301}A\u{301}b", &[" \u{301}A\u{301}b"]),
+        ];
+        for (text, want) in tekken {
+            assert_eq!(split_pretokens_o200k(text, false, 1), *want, "tekken {text:?}");
         }
     }
 
     /// The Llama 3 splitter keeps the contraction apart and does not join marks to the word.
     #[test]
     fn llama3_pretokens_unchanged() {
-        assert_eq!(split_pretokens("don't 12345", 3), vec!["don", "'t", " ", "123", "45"]);
+        assert_eq!(split_pretokens("don't 12345", 3, false), vec!["don", "'t", " ", "123", "45"]);
+        // Qwen3.5: combining marks stay in the word.
+        assert_eq!(split_pretokens("नमस्ते world", 1, true), vec!["नमस्ते", " world"]);
+        assert_ne!(split_pretokens("नमस्ते world", 1, false), vec!["नमस्ते", " world"]);
     }
 }

@@ -3686,7 +3686,7 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
     use beebit::radix_kv::RadixKvCache;
     use beebit::sampler::SamplingParams;
     use beebit::server::{
-        handle_connection, is_admin_access_allowed, is_host_allowed, is_origin_allowed,
+        handle_connection, is_admin_access_allowed, is_host_allowed, is_origin_allowed, is_own_origin,
         resolve_endpoint_sampling, ApiEndpoint, DynamicModelConfig, Server, ServerSecurity, ServerState,
     };
     use std::io::{Read, Write as IoWrite};
@@ -3794,6 +3794,7 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
         security: ServerSecurity {
             allowed_origins: Vec::new(),
             api_key: None,
+            phone: false,
         },
         dynamic_models: Some(DynamicModelConfig {
             active_path: model_a.clone(),
@@ -3965,6 +3966,47 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
             assert!(r.starts_with("HTTP/1.1 200"), "{path} during a reply: {r}");
         }
     }
+
+    // Phone access: its own listener, where everything but the page needs the code.
+    assert!(is_own_origin("http://192.168.1.5:11434", "192.168.1.5:11434"));
+    assert!(!is_own_origin("http://evil.example", "192.168.1.5:11434"));
+    assert!(!is_own_origin("https://192.168.1.5:11434", "192.168.1.5:11434"));
+    let phone = state.phone_on(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, "testcodeabcd".to_string()).expect("phone listener");
+    let from_phone = |method: &str, path: &str, headers: &str, body: &str| -> String {
+        let mut client = TcpStream::connect(phone).expect("connect");
+        client.set_read_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: {phone}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        client.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        resp
+    };
+    let code = "Authorization: Bearer testcodeabcd\r\n";
+    for (method, path, headers, body, want) in [
+        ("GET", "/", "", "", "200"),
+        ("GET", "/api/tags", "", "", "401"),
+        ("GET", "/api/tags", "Authorization: Bearer testcodeabce\r\n", "", "401"),
+        ("POST", "/api/beebit/thermal", "", r#"{"profile":"balanced"}"#, "401"),
+        ("GET", "/api/tags", code, "", "200"),
+        ("POST", "/api/beebit/thermal", code, r#"{"profile":"balanced"}"#, "200"),
+        // Only the computer itself sees the code, switches phone access or opens the file dialog.
+        ("GET", "/api/beebit/phone", code, "", "403"),
+        ("POST", "/api/beebit/phone", code, r#"{"action":"off"}"#, "403"),
+        ("POST", "/api/beebit/browse", code, "", "403"),
+    ] {
+        let r = from_phone(method, path, headers, body);
+        assert!(r.starts_with(&format!("HTTP/1.1 {want}")), "phone {method} {path}: want {want}, got {r}");
+    }
+    let r = from_phone("GET", "/api/tags", &format!("{code}Origin: https://evil.example\r\n"), "");
+    assert!(r.starts_with("HTTP/1.1 403"), "foreign page through the phone listener: {r}");
+    let r_local = send_http("GET /api/beebit/phone HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assert!(r_local.contains("\"code\":\"testcodeabcd\"") && r_local.contains("\"qr\":[\"1111111"), "{r_local}");
+    // The computer needs no code, and a new code locks out the old one.
+    state.phone_on(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, "newcodeabcde".to_string()).unwrap();
+    assert!(from_phone("GET", "/api/tags", code, "").starts_with("HTTP/1.1 401"));
+    state.phone_off();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(TcpStream::connect_timeout(&phone, std::time::Duration::from_secs(1)).is_err(), "phone access stays open after off");
 
     // (e) Optional Bearer API key authentication
     state.lock().unwrap().security.api_key = Some("beebit-secret-123".to_string());

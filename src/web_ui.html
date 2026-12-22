@@ -2,7 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#111112">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
 <title>BeeBit</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Crect x='2' y='2' width='60' height='60' rx='14' fill='%23141417' stroke='%232c2c33' stroke-width='2'/%3E%3Cg transform='translate(0,1)'%3E%3Cpath d='M25 25C24 14 33 9 43 11C42 20 35 26 25 25Z' fill='%23ececef'/%3E%3Cpath d='M12.5 42.5L21.5 29H31.5L22.5 42.5H12.5Z' fill='%23ececef'/%3E%3Cpath d='M26 42.5L35 29H43L34 42.5H26Z' fill='%23d49b2a'/%3E%3Cpath d='M37.5 42.5L46.5 29H51C53.7 29 55 32 53.3 34.2L47.3 42.5H37.5Z' fill='%23ececef'/%3E%3Cpolygon points='8.5,49.5 11.4,45.1 19.2,45.1' fill='%23ececef'/%3E%3C/g%3E%3C/svg%3E">
 <style>
@@ -554,8 +557,37 @@
 
   .mobile-only { display: none; }
 
+  .nav-shade { display: none; }
+  .phone-box { display: flex; gap: 18px; align-items: flex-start; flex-wrap: wrap; }
+  .phone-qr { width: 200px; height: 200px; border-radius: 8px; background: #fff; flex-shrink: 0; }
+  .phone-text { flex: 1; min-width: 200px; font-size: 13px; line-height: 1.55; color: var(--muted); display: flex; flex-direction: column; gap: 10px; }
+  .phone-text b { color: var(--text); font-family: var(--font-mono); font-weight: 500; user-select: all; }
+
   @media (max-width: 720px) {
-    aside { display: none; }
+    /* Phone: the chat list slides in over the page. */
+    html, body { height: 100dvh; }
+    aside {
+      position: fixed; inset: 0 auto 0 0; z-index: 40; width: min(300px, 84vw);
+      padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom);
+      transform: translateX(-100%); visibility: hidden; transition: transform 0.18s, visibility 0.18s;
+    }
+    body.nav-open aside { transform: none; visibility: visible; }
+    body.nav-open .nav-shade { display: block; position: fixed; inset: 0; z-index: 39; background: rgba(0, 0, 0, 0.6); }
+    .chat-item { min-height: 44px; }
+    .chat-del { opacity: 1; padding: 8px 10px; }
+    .new-chat { height: 42px; }
+    .icon-btn { min-height: 36px; align-items: center; }
+    .topbar-title { flex: 1; }
+    .composer-wrap { padding-bottom: calc(8px + env(safe-area-inset-bottom)); }
+    /* One row of controls that scrolls sideways; the model and thinking come first. */
+    .controls-left { flex-wrap: nowrap; overflow-x: auto; min-width: 0; scrollbar-width: none; }
+    .controls-left::-webkit-scrollbar { display: none; }
+    .ctrl-pill { flex-shrink: 0; height: 34px; }
+    #model-select { order: -2; }
+    #btn-think { order: -1; }
+    .send-btn { width: 38px; height: 38px; }
+    /* Below 16px iPhones zoom the page when a field gets the focus. */
+    .composer textarea, .modal-input, .setting-field input { font-size: 16px; }
     .mobile-only { display: inline-flex; }
     .scroll-area, .composer-wrap { padding-left: 14px; padding-right: 14px; }
     .topbar { padding: 0 12px; gap: 8px; }
@@ -589,12 +621,18 @@
   </div>
 </aside>
 
+<div class="nav-shade" id="nav-shade"></div>
+
 <div class="main-col">
   <div class="topbar">
+    <button class="icon-btn mobile-only" id="btn-nav" aria-label="Chats">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+    </button>
     <div class="topbar-title" id="chat-title">New chat</div>
     <div class="topbar-right">
       <span id="hw-whisper">offline</span>
       <button class="icon-btn mobile-only" id="btn-new-mobile">+ New</button>
+      <button class="icon-btn local-only" id="btn-phone" title="Use BeeBit from your phone on the same Wi-Fi">phone</button>
       <button class="icon-btn" id="btn-settings">params</button>
     </div>
   </div>
@@ -637,7 +675,7 @@
       <button class="modal-close" id="btn-modal-close" title="Close">×</button>
     </div>
     <div class="modal-body">
-      <div>
+      <div class="local-only">
         <div class="modal-sec-label">Local computer</div>
         <div class="modal-row">
           <button class="modal-btn" id="btn-browse-file" style="flex:1;text-align:left">Open .gguf file from folder...</button>
@@ -680,7 +718,83 @@
   </div>
 </div>
 
+<div class="modal-backdrop" id="phone-modal">
+  <div class="modal" role="dialog" aria-label="Phone">
+    <div class="modal-head">
+      <h2>Use BeeBit from your phone</h2>
+      <button class="modal-close" id="btn-phone-close" title="Close">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="phone-box" id="phone-on" style="display:none">
+        <svg class="phone-qr" id="phone-qr" viewBox="0 0 37 37" shape-rendering="crispEdges" role="img" aria-label="QR code with the address"></svg>
+        <div class="phone-text">
+          <span>Scan this with the phone's camera. The phone must be on the same Wi-Fi.</span>
+          <span>Or open <b id="phone-addr"></b><br>and type the code <b id="phone-code"></b></span>
+          <span>Page does not open? Windows may ask whether BeeBit may use the network: choose Allow.</span>
+        </div>
+      </div>
+      <div class="phone-text" id="phone-off">
+        <span>Models, files and the work stay on this computer; the phone only shows the page. Chats started on the phone are kept on the phone.</span>
+        <span>Anyone with the code can use BeeBit while this is on. The connection is not encrypted, so use it on your own Wi-Fi, not a public one.</span>
+      </div>
+      <div class="modal-msg" id="phone-msg"></div>
+      <div class="modal-row">
+        <button class="modal-btn primary" id="btn-phone-toggle">Turn on</button>
+        <button class="modal-btn" id="btn-phone-newcode" style="display:none" title="Phones that use the old code are locked out">New code</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="key-modal">
+  <form class="modal" id="key-form" role="dialog" aria-label="Connect">
+    <div class="modal-head"><h2>Connect to BeeBit</h2></div>
+    <div class="modal-body">
+      <div class="phone-text"><span>Type the code shown on the computer under "phone", or scan the QR code there again.</span></div>
+      <div class="modal-row">
+        <input class="modal-input" id="in-key" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Code" />
+        <button class="modal-btn primary" type="submit">Connect</button>
+      </div>
+      <div class="modal-msg" id="key-msg"></div>
+    </div>
+  </form>
+</div>
+
 <script>
+// On another device every request carries the code from the QR link (`#key=...`) or the form.
+const KEY_STORE = 'beebit_key';
+const isLocal = /^(localhost|127\.0\.0\.1|\[::1\]|.+\.localhost)$/i.test(location.hostname);
+const onTouch = matchMedia('(pointer: coarse)').matches;
+let accessKey = '';
+try { accessKey = localStorage.getItem(KEY_STORE) || ''; } catch (_) {}
+function setKey(k) {
+  accessKey = k;
+  try { localStorage.setItem(KEY_STORE, k); } catch (_) {}
+}
+function takeKeyFromLink() {
+  const m = /^#key=([^&]+)/.exec(location.hash);
+  if (!m) return false;
+  let k = m[1];
+  try { k = decodeURIComponent(k); } catch (_) {}
+  setKey(k);
+  history.replaceState(null, '', location.pathname);
+  return true;
+}
+takeKeyFromLink();
+async function api(path, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (accessKey) headers.Authorization = 'Bearer ' + accessKey;
+  const r = await fetch(path, { ...opts, headers });
+  if (r.status === 401) askForKey();
+  return r;
+}
+function askForKey() {
+  const modal = document.getElementById('key-modal');
+  if (modal.classList.contains('open')) return;
+  document.getElementById('key-msg').textContent = accessKey ? 'The code is no longer valid.' : '';
+  modal.classList.add('open');
+}
+
 const STORAGE_KEY = 'beebit_chats_v1';
 const state = {
   status: null,
@@ -989,11 +1103,27 @@ document.addEventListener('click', (e) => {
   if (!btn) return;
   const pre = document.getElementById(btn.dataset.copy);
   if (!pre) return;
-  navigator.clipboard.writeText(pre.textContent || '').then(() => {
+  copyText(pre).then(() => {
     btn.textContent = 'Copied';
     setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
   }).catch(() => {});
 });
+// Browsers give `navigator.clipboard` only to https and localhost pages, so not to a phone.
+async function copyText(node) {
+  if (navigator.clipboard) return navigator.clipboard.writeText(node.textContent || '');
+  const range = document.createRange();
+  range.selectNodeContents(node);
+  const sel = getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+  const ok = document.execCommand('copy');
+  sel.removeAllRanges();
+  if (!ok) throw new Error('copy');
+}
+
+function closeNav() { document.body.classList.remove('nav-open'); }
+// On a phone the focus would open the keyboard over the reply.
+function focusInput() { if (!onTouch) elInput.focus(); }
 
 function loadChats() {
   try {
@@ -1017,7 +1147,7 @@ function createChat(render = true) {
   state.chats.unshift(c);
   state.activeId = c.id;
   saveChats();
-  if (render) { renderSidebar(); renderThread(); elInput.focus(); }
+  if (render) { closeNav(); renderSidebar(); renderThread(); focusInput(); }
 }
 function deleteChat(id, ev) {
   ev.stopPropagation();
@@ -1038,6 +1168,7 @@ function renderSidebar() {
     div.onclick = () => {
       if (state.streaming && state.activeId !== c.id && state.abortCtrl) state.abortCtrl.abort();
       state.activeId = c.id;
+      closeNav();
       renderSidebar();
       renderThread();
     };
@@ -1199,10 +1330,10 @@ function fillModelSelect(models, current) {
 
 async function refreshServer() {
   try {
-    const [stR, tgR] = await Promise.all([fetch('/api/beebit/status'), fetch('/api/tags')]);
+    const [stR, tgR] = await Promise.all([api('/api/beebit/status'), api('/api/tags')]);
     if (stR.status === 401 || tgR.status === 401) {
-      elSideModel.textContent = 'Auth required (--api-key)';
-      elWhisper.textContent = '401 unauthorized';
+      elSideModel.textContent = 'Not connected';
+      elWhisper.textContent = 'code needed';
       return;
     }
     if (!stR.ok || !tgR.ok) {
@@ -1227,7 +1358,7 @@ elModelSel.addEventListener('change', async () => {
   elDot.classList.add('busy');
   elSideModel.textContent = `Loading ${shortModelName(chosen)}...`;
   try {
-    const r = await fetch('/api/beebit/select', {
+    const r = await api('/api/beebit/select', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: chosen }),
@@ -1285,7 +1416,7 @@ elCtx.addEventListener('change', async () => {
   elCtx.disabled = true;
   elSideModel.textContent = `Changing context to ${fmtCtx(n)}...`;
   try {
-    const r = await fetch('/api/beebit/context', {
+    const r = await api('/api/beebit/context', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ctx: n }),
@@ -1311,7 +1442,7 @@ elThermal.addEventListener('click', async () => {
   const cur = (state.status && state.status.thermal) || 'performance';
   const next = order[(order.indexOf(cur) + 1) % order.length];
   try {
-    const r = await fetch('/api/beebit/thermal', {
+    const r = await api('/api/beebit/thermal', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ profile: next }),
@@ -1327,7 +1458,7 @@ elGpuBtn.addEventListener('click', async () => {
   elGpuBtn.disabled = true;
   elSideModel.textContent = `Switching to ${nextMode.toUpperCase()}...`;
   try {
-    const r = await fetch('/api/beebit/gpu', {
+    const r = await api('/api/beebit/gpu', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ mode: nextMode }),
@@ -1358,7 +1489,7 @@ async function selectModelByName(name) {
   elDot.classList.add('busy');
   elSideModel.textContent = `Loading ${shortModelName(name)}...`;
   try {
-    const r = await fetch('/api/beebit/select', {
+    const r = await api('/api/beebit/select', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: name }),
@@ -1378,7 +1509,7 @@ async function selectModelByName(name) {
 
 async function loadCatalogUI() {
   try {
-    const r = await fetch('/api/beebit/catalog');
+    const r = await api('/api/beebit/catalog');
     if (!r.ok) return;
     const data = await r.json();
     elCatalogList.innerHTML = '';
@@ -1408,7 +1539,7 @@ async function loadCatalogUI() {
 
 async function pollPullStatus() {
   try {
-    const r = await fetch('/api/beebit/pull/status');
+    const r = await api('/api/beebit/pull/status');
     if (!r.ok) return;
     const p = await r.json();
     if (!p.active && !p.filename && !p.error) return;
@@ -1450,7 +1581,7 @@ function stopPullPoll() {
 async function startPull(spec) {
   setHfMsg('');
   try {
-    const r = await fetch('/api/beebit/pull', {
+    const r = await api('/api/beebit/pull', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ spec }),
@@ -1487,7 +1618,7 @@ async function handleHfOrUrl() {
   elHfGo.disabled = true;
   setHfMsg('Fetching GGUF files from HuggingFace...');
   try {
-    const r = await fetch('/api/beebit/hf', {
+    const r = await api('/api/beebit/hf', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ repo: raw }),
@@ -1548,7 +1679,7 @@ async function searchHf(body, what) {
   elHfGo.disabled = true;
   setHfMsg(`Searching HuggingFace for ${what}...`);
   try {
-    const r = await fetch('/api/beebit/hf', {
+    const r = await api('/api/beebit/hf', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -1594,7 +1725,7 @@ async function loadSupportUI() {
   const box = document.getElementById('fam-chips');
   if (box.childElementCount) return;
   try {
-    const r = await fetch('/api/beebit/support');
+    const r = await api('/api/beebit/support');
     if (!r.ok) return;
     const sup = await r.json();
     for (const f of sup.families || []) {
@@ -1633,7 +1764,7 @@ elBrowseBtn.addEventListener('click', async () => {
   elBrowseBtn.textContent = 'Waiting for file selection...';
   elDot.classList.add('busy');
   try {
-    const r = await fetch('/api/beebit/browse', { method: 'POST' });
+    const r = await api('/api/beebit/browse', { method: 'POST' });
     const data = await r.json().catch(() => ({}));
     if (r.ok && !data.cancelled && data.model) {
       state.lastStats = null;
@@ -1691,7 +1822,7 @@ elInput.addEventListener('input', () => {
   elInput.style.height = Math.min(elInput.scrollHeight, 180) + 'px';
 });
 elInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendOrStop(); }
+  if (e.key === 'Enter' && !e.shiftKey && !onTouch) { e.preventDefault(); sendOrStop(); }
 });
 elSend.addEventListener('click', sendOrStop);
 
@@ -1754,6 +1885,7 @@ async function sendOrStop() {
 
   state.abortCtrl = new AbortController();
   setStreamingUI(true);
+  metaWrap.textContent = 'working…';
   const tStart = performance.now();
   let streamedTokens = 0;
 
@@ -1774,7 +1906,7 @@ async function sendOrStop() {
   }
 
   try {
-    const resp = await fetch('/v1/chat/completions', {
+    const resp = await api('/v1/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: state.abortCtrl.signal,
@@ -1843,9 +1975,64 @@ async function sendOrStop() {
     setStreamingUI(false);
     state.abortCtrl = null;
     saveChats();
-    elInput.focus();
+    focusInput();
   }
 }
+
+document.getElementById('btn-nav').addEventListener('click', () => document.body.classList.toggle('nav-open'));
+document.getElementById('nav-shade').addEventListener('click', closeNav);
+if (!isLocal) document.querySelectorAll('.local-only').forEach(el => { el.style.display = 'none'; });
+
+const elPhone = document.getElementById('phone-modal');
+const elPhoneMsg = document.getElementById('phone-msg');
+const elPhoneToggle = document.getElementById('btn-phone-toggle');
+const elPhoneNew = document.getElementById('btn-phone-newcode');
+let phoneOn = false;
+function showPhone(p) {
+  phoneOn = !!p.on;
+  document.getElementById('phone-on').style.display = phoneOn ? '' : 'none';
+  elPhoneToggle.textContent = phoneOn ? 'Turn off' : 'Turn on';
+  elPhoneToggle.classList.toggle('primary', !phoneOn);
+  elPhoneNew.style.display = phoneOn ? '' : 'none';
+  if (!phoneOn) return;
+  document.getElementById('phone-addr').textContent = p.address;
+  document.getElementById('phone-code').textContent = p.code;
+  const dark = p.qr.flatMap((row, y) => [...row].map((c, x) => c === '1' ? `M${x + 4} ${y + 4}h1v1h-1z` : '')).join('');
+  document.getElementById('phone-qr').innerHTML = `<path fill="#fff" d="M0 0h37v37H0z"/><path fill="#000" d="${dark}"/>`;
+}
+async function phoneAction(action) {
+  elPhoneMsg.textContent = '';
+  elPhoneMsg.classList.remove('err');
+  try {
+    const r = await api('/api/beebit/phone', action
+      ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }) }
+      : {});
+    const data = await r.json();
+    if (!r.ok) throw new Error((data.error && data.error.message) || `Failed (${r.status})`);
+    showPhone(data);
+  } catch (e) {
+    elPhoneMsg.textContent = e.message;
+    elPhoneMsg.classList.add('err');
+  }
+}
+document.getElementById('btn-phone').addEventListener('click', () => { elPhone.classList.add('open'); phoneAction(); });
+document.getElementById('btn-phone-close').addEventListener('click', () => elPhone.classList.remove('open'));
+elPhone.addEventListener('click', (e) => { if (e.target === elPhone) elPhone.classList.remove('open'); });
+elPhoneToggle.addEventListener('click', () => phoneAction(phoneOn ? 'off' : 'on'));
+elPhoneNew.addEventListener('click', () => phoneAction('new_code'));
+
+async function connectWithKey() {
+  document.getElementById('key-modal').classList.remove('open');
+  await refreshServer();
+}
+document.getElementById('key-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const k = document.getElementById('in-key').value.trim();
+  if (k) { setKey(k); connectWithKey(); }
+});
+window.addEventListener('hashchange', () => { if (takeKeyFromLink()) connectWithKey(); });
+// The other device may have loaded another model meanwhile.
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !state.streaming) refreshServer(); });
 
 loadChats();
 renderSidebar();

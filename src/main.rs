@@ -410,6 +410,7 @@ struct CliOpts {
     port: u16,
     allowed_origins: Vec<String>,
     api_key: Option<String>,
+    phone: bool,
     gpu_mode: GpuLayersMode,
     gpu_device: Option<usize>,
     sampling: SamplingParams,
@@ -470,6 +471,7 @@ impl CliOpts {
             port: 11434,
             allowed_origins: std::mem::take(&mut env_origins),
             api_key: env_api_key,
+            phone: false,
             gpu_mode: GpuLayersMode::Auto,
             gpu_device: None,
             sampling: SamplingParams::greedy(),
@@ -519,6 +521,7 @@ impl CliOpts {
                         }
                     }
                 }
+                "--phone" => opts.phone = true,
                 "--api-key" => {
                     let k = next_arg(args, &mut i, "--api-key").trim().to_string();
                     opts.api_key = if k.is_empty() { None } else { Some(k) };
@@ -1680,6 +1683,7 @@ fn build_server_state(opts: CliOpts) -> (ServerState, String, u16) {
         security: ServerSecurity {
             allowed_origins: opts.allowed_origins,
             api_key: opts.api_key,
+            phone: opts.phone,
         },
         dynamic_models: Some(DynamicModelConfig {
             active_path: gguf.path.clone(),
@@ -2072,9 +2076,9 @@ fn print_usage() {
          Usage:\n\
            beebit pull        <name|url> [--list] [--dir <path>] [--skip-verify] [--insecure]\n\
            beebit run         <model> [-p \"prompt\" | -f <file>] [--mode turbo-dense|dense|turbo-q4|speculative] [--thermal performance|balanced|cool] [--cool-ms N] [--temp 0.0] [--top-k 40] [--top-p 0.95] [--min-p 0.05] [--repeat-penalty 1.0] [--seed N] [--kv-cache] [-n 128] [--chat]\n\
-           beebit app         [model] [--models-dir <dir>] [--thermal performance|balanced|cool]  (Desktop app window)\n\
+           beebit app         [model] [--models-dir <dir>] [--phone] [--thermal performance|balanced|cool]  (Desktop app window)\n\
            beebit tui         [model] [--models-dir <dir>] [--thermal performance|balanced|cool]  (OpenCode-style TUI)\n\
-           beebit serve       [model] [--models-dir <dir>] [--allow-origin <url>] [--api-key <key>] [--thermal performance|balanced|cool] [--gpu-layers auto|all|0|N] [--port 11434] [-t 6] [-c 2048] [--kv-type f16|q8]\n\
+           beebit serve       [model] [--models-dir <dir>] [--phone] [--allow-origin <url>] [--api-key <key>] [--thermal performance|balanced|cool] [--gpu-layers auto|all|0|N] [--port 11434] [-t 6] [-c 2048] [--kv-type f16|q8]\n\
            beebit mcp         [model] [--models-dir <dir>] [--preload] [-t 6]  (JSON-RPC 2.0 stdio)\n\
            beebit interactive <model> [--gpu-layers auto|all|0|N] [--temp 0.7] [-n 192]\n\
            beebit gui         <model> [--gpu-layers auto|all|0|N] [-n 96]\n\

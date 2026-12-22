@@ -12,6 +12,7 @@ Speeds are from one kind of machine: Kaggle, Intel Xeon @ 2.20 GHz, 4 vCPUs, AVX
 - **Low-bit GGUF formats on their original bits:** `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `Q5_1`, in dense and mixture-of-experts models. Files that mix them (Unsloth "UD") load.
 - **Several tokens per step when a reply copies text from the chat** (editing code, quoting). BeeBit measures what a larger step costs on this computer and guesses only where it pays. The text does not change. `BEEBIT_LOOKUP=0` turns it off.
 - **Models dialog in the web UI:** lists the supported families, searches HuggingFace per family, marks files that cannot run or have very few bits. Replies show speed, waiting time and RAM; thinking can be switched on and off.
+- **Use BeeBit from a phone on the same Wi-Fi:** the `phone` button (or `--phone`) shows a QR code with the address and an access code. Phone access has its own listener on the computer's private address, is off by default, and answers nothing but the page without the code. The page has a phone layout with the chat list. Chats started on the phone are kept there.
 - **Web UI formatting:** tables, nested and numbered lists, quotes and links in replies.
 
 ### Changed
@@ -26,6 +27,7 @@ Speeds are from one kind of machine: Kaggle, Intel Xeon @ 2.20 GHz, 4 vCPUs, AVX
 - `Q8_0` weights keep their exact blocks.
 - The fast next-token choice checks the whole vocabulary when in doubt (no wrong token in greedy checks on 7 models); it is off for Phi-4-mini.
 - The memory plan for mixture-of-experts models counts the KV cache of the whole context.
+- The web page can chat when BeeBit is opened over the network (`--host`); its requests were refused as coming from a foreign page.
 - Web UI: the GPU button and the context picker are locked while a reply is written, the send button keeps its size on a phone.
 - Two BeeBit programs can share one KV cache folder.
 

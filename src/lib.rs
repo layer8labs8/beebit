@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod memory;
 pub mod moe;
 pub mod gdn;
+pub mod phone;
 pub mod ple;
 pub mod pull;
 pub mod radix_kv;

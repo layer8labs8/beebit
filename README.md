@@ -46,6 +46,7 @@ These are on `main` and will be in the next release; until then, [build from sou
 - **2-bit and 3-bit files:** `Q2_K`, `Q3_K`, `IQ2_*`, `IQ3_*`, `IQ4_*` and `Q5_1` on their original bits, in dense and MoE models.
 - **Faster long chats:** after 4096 tokens Mistral-7B writes at 3.2 tokens/s instead of 2.0, Ministral-3-3B at 5.6 instead of 3.0.
 - **Copied text comes faster:** when a reply repeats text from the chat (editing code, quoting), BeeBit checks several tokens in one step, only where it measures that this pays on your computer. The text stays the same.
+- **From your phone:** scan a QR code and chat with the computer's models in the phone's browser.
 - **Web UI:** tables, nested lists, links and quotes in replies; a models dialog that lists the supported families and searches HuggingFace.
 
 Full list in [CHANGELOG.md](CHANGELOG.md).
@@ -173,6 +174,9 @@ beebit bench path/to/model.gguf -p 512 -n 128
   - **Live hardware telemetry:** real prefill (`pp`), decode (`tg/s`), `ttft`, token count, Radix KV cache hits, and real OS process RSS (`WorkingSetSize` on Windows, `VmRSS` on Linux, `task_info(MACH_TASK_BASIC_INFO)` on macOS).
   - **`+ Models` manager:** native OS `.gguf` file dialog (`comdlg32.dll` / `osascript` / `zenity`), HuggingFace repo ID search (`owner/repo`), direct `https://...gguf` URL download with live progress bar, and 1-click SHA-256 verified catalog.
   - **1-click `CPU / GPU` toggle** (offloads all layers to OpenCL VRAM or returns to CPU live).
+- **From your phone** — press `phone` in the app (or start with `--phone`), scan the QR code, and chat in the phone's browser. The phone must be on the same Wi-Fi.
+  - Models, files and the work stay on the computer. On the phone you pick a model, start chats and stop replies; those chats are kept on the phone, not synced.
+  - Off until you turn it on, and nothing opens without the code. The connection is not encrypted, so use it on your own Wi-Fi. If the page does not open, allow BeeBit in the firewall.
 - **`beebit tui [model]`** — Minimal monochrome Terminal UI with live header, syntax-framed code blocks, and `/model`, `/models`, `/pull`, `/thermal`, `/temp`, `/max`, `/status`, `/clear`, `/quit`.
 - **Laptop thermal control (`--thermal performance|balanced|cool`, `--cool-ms N`):**
   - `performance`: all threads, zero pacing.
@@ -217,7 +221,7 @@ Run `beebit pull --list` to view built-in SHA-256 verified short names:
 
 - **OpenAI API:** `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` (JSON + UTF-8-safe SSE streaming), `POST /v1/embeddings`
 - **`/api/*` API (switches models per request):** `HEAD /`, `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show`, `POST /api/chat`, `POST /api/generate`, `POST /api/embed`, `POST /api/embeddings`
-- **Desktop Controls & Telemetry:** `GET /api/beebit/status`, `POST /api/beebit/thermal`, `POST /api/beebit/select`, `POST /api/beebit/gpu`, `POST /api/beebit/browse` *(loopback-only)*, `GET /api/beebit/catalog`, `POST /api/beebit/hf`, `POST /api/beebit/pull`, `GET /api/beebit/pull/status`
+- **Desktop Controls & Telemetry:** `GET /api/beebit/status`, `POST /api/beebit/thermal`, `POST /api/beebit/select`, `POST /api/beebit/gpu`, `POST /api/beebit/browse` and `/api/beebit/phone` *(loopback-only)*, `GET /api/beebit/catalog`, `POST /api/beebit/hf`, `POST /api/beebit/pull`, `GET /api/beebit/pull/status`
 - **Security defaults ([SECURITY.md](SECURITY.md)):**
   - **DNS rebinding guard:** validates HTTP `Host` headers on every request (allows `localhost`, `*.localhost` e.g. `beebit.localhost`, `127.0.0.1`, `[::1]`, the socket's bound LAN IP, and `--allow-origin` hosts; rejects unknown hosts with `403`).
   - **CORS / `Origin` allowlist:** rejects non-loopback browser origins (`403`) unless explicitly allow-listed via `--allow-origin` / `BEEBIT_ORIGINS` (never sends `Access-Control-Allow-Origin: *`).

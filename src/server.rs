@@ -26,9 +26,9 @@ use crate::threadpool::{SubCorePool, ThermalProfile};
 use crate::tokenizer::{BpeTokenizer, Utf8Stream};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -44,6 +44,8 @@ pub struct ServerSecurity {
     pub allowed_origins: Vec<String>,
     /// Optional API key required via `Authorization: Bearer <key>` on API/MCP routes.
     pub api_key: Option<String>,
+    /// Open phone access at start (`--phone`); the web page can switch it on later.
+    pub phone: bool,
 }
 
 /// Configuration enabling Ollama-compatible dynamic model switching in `beebit serve`.
@@ -119,12 +121,80 @@ pub struct ServerInfo {
 pub struct Server {
     state: Mutex<ServerState>,
     seen: Mutex<ServerInfo>,
+    phone: Mutex<Option<PhoneAccess>>,
+}
+
+/// A second listener on the computer's Wi-Fi address. Everything that comes through it needs `code`.
+struct PhoneAccess {
+    addr: SocketAddr,
+    code: String,
+    stop: Arc<AtomicBool>,
+}
+
+impl PhoneAccess {
+    fn close(self) {
+        self.stop.store(true, Ordering::Release);
+        // Wakes the thread that waits for a connection, so it sees `stop` and frees the port.
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(500));
+    }
+}
+
+/// The link a phone opens. The code sits after `#`, which browsers never send over the network.
+fn phone_url(addr: SocketAddr, code: &str) -> String {
+    format!("http://{addr}/#key={code}")
 }
 
 impl Server {
     pub fn new(state: ServerState) -> Self {
         let seen = Mutex::new(state.info());
-        Self { state: Mutex::new(state), seen }
+        Self { state: Mutex::new(state), seen, phone: Mutex::new(None) }
+    }
+
+    /// Lets phones in at `ip`, at `port` or one of the next free ones. Returns the address.
+    pub fn phone_on(self: &Arc<Self>, ip: IpAddr, port: u16, code: String) -> Result<SocketAddr, String> {
+        let mut phone = self.phone.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = phone.as_mut().filter(|p| p.addr.ip() == ip) {
+            p.code = code;
+            return Ok(p.addr);
+        }
+        if let Some(old) = phone.take() {
+            old.close();
+        }
+        let listener = (0..10u16)
+            .find_map(|i| TcpListener::bind((ip, port.checked_add(i)?)).ok())
+            .ok_or_else(|| format!("Could not open {ip}:{port} for the phone"))?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (shared, stopped) = (Arc::clone(self), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(stream) = stream else {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
+                let sh = Arc::clone(&shared);
+                std::thread::spawn(move || {
+                    let Some(code) = sh.phone_link().map(|(_, code)| code) else { return };
+                    let _ = serve_connection(stream, sh, Some(&code));
+                });
+            }
+        });
+        *phone = Some(PhoneAccess { addr, code, stop });
+        Ok(addr)
+    }
+
+    pub fn phone_off(&self) {
+        if let Some(p) = self.phone.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            p.close();
+        }
+    }
+
+    /// Address and code of open phone access.
+    fn phone_link(&self) -> Option<(SocketAddr, String)> {
+        self.phone.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| (p.addr, p.code.clone()))
     }
 
     pub fn lock(&self) -> LockResult<MutexGuard<'_, ServerState>> {
@@ -566,6 +636,11 @@ pub fn is_admin_access_allowed(peer_is_loopback: bool, has_valid_api_key: bool) 
     peer_is_loopback || has_valid_api_key
 }
 
+/// `origin` is the page served under this very `Host`: same scheme, name and port.
+pub fn is_own_origin(origin: &str, host_header: &str) -> bool {
+    origin.trim().strip_prefix("http://").is_some_and(|o| !o.is_empty() && o.eq_ignore_ascii_case(host_header.trim()))
+}
+
 fn is_loopback_origin(origin: &str) -> bool {
     let Some(rest) = origin.strip_prefix("http://") else {
         return false;
@@ -642,6 +717,23 @@ pub fn run_server_with_listener(
         println!("==================================================================");
     }
 
+    if shared.info().security.phone {
+        let port = listener.local_addr().map_or(11434, |a| a.port());
+        let opened = crate::phone::lan_ip()
+            .ok_or_else(|| "this computer is not on a Wi-Fi or home network".to_string())
+            .and_then(|ip| shared.phone_on(ip.into(), port, crate::phone::saved_code()));
+        match opened {
+            Ok(addr) => {
+                let url = phone_url(addr, &shared.phone_link().map(|(_, c)| c).unwrap_or_default());
+                println!("  Phone:      {url}\n  Scan with a phone on the same Wi-Fi:");
+                if let Some(q) = crate::phone::qr_code(&url) {
+                    println!("{}", crate::phone::qr_text(&q));
+                }
+            }
+            Err(e) => eprintln!("[BeeBit] Phone access is off: {e}"),
+        }
+    }
+
     for stream in listener.incoming().flatten() {
         let sh = Arc::clone(&shared);
         std::thread::spawn(move || {
@@ -652,7 +744,13 @@ pub fn run_server_with_listener(
 }
 
 /// Handles a single HTTP/1.1 connection on `stream` without panicking on malformed requests.
-pub fn handle_connection(mut stream: TcpStream, shared: Arc<Server>) -> std::io::Result<()> {
+pub fn handle_connection(stream: TcpStream, shared: Arc<Server>) -> std::io::Result<()> {
+    serve_connection(stream, shared, None)
+}
+
+/// `phone_code` is set for connections that came in through [`PhoneAccess`]: they must bring that
+/// code (or the `--api-key`) and never count as this computer, whatever address they come from.
+fn serve_connection(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option<&str>) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut req_line = String::new();
@@ -722,7 +820,8 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Server>) -> std::io:
         (security.allowed_origins, security.api_key)
     };
     let local_ip = stream.local_addr().ok().map(|a| a.ip());
-    let peer_is_loopback = stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
+    let peer_is_loopback =
+        phone_code.is_none() && stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
     if let Some(ref host_val) = host_header {
         if !is_host_allowed(host_val, local_ip, &allowed_origins) {
             return write_json_error(
@@ -742,7 +841,9 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Server>) -> std::io:
     }
 
     let cors_origin: Option<String> = if let Some(ref orig) = origin_header {
-        if !is_origin_allowed(orig, &allowed_origins) {
+        // The page BeeBit itself served over the network. Its `Host` was checked above.
+        let own_page = host_header.as_deref().is_some_and(|h| is_own_origin(orig, h));
+        if !own_page && !is_origin_allowed(orig, &allowed_origins) {
             return write_json_error(
                 &mut stream,
                 "403 Forbidden",
@@ -763,13 +864,14 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Server>) -> std::io:
     // Optional Bearer API key check (Web UI `/` and `HEAD /` remain accessible).
     let is_public_ui = matches!((method, path), ("GET", "/") | ("HEAD", "/") | ("GET", "/index.html"));
     let mut has_valid_api_key = false;
-    if let Some(ref expected_key) = required_api_key {
+    let accepted_keys: Vec<&str> = required_api_key.as_deref().into_iter().chain(phone_code).collect();
+    if !accepted_keys.is_empty() {
         if !is_public_ui {
             let provided = auth_header
                 .as_deref()
                 .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
                 .unwrap_or("");
-            if !constant_time_eq(provided.as_bytes(), expected_key.as_bytes()) {
+            if !accepted_keys.iter().any(|k| constant_time_eq(provided.as_bytes(), k.as_bytes())) {
                 return write_json_error(
                     &mut stream,
                     "401 Unauthorized",
@@ -799,6 +901,11 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Server>) -> std::io:
             "Admin endpoint restricted to loopback unless --api-key is configured",
             cors_ref,
         );
+    }
+
+    // Only this computer may open the file dialog, or see and change phone access.
+    if !peer_is_loopback && matches!(path, "/api/beebit/browse" | "/api/beebit/phone") {
+        return write_json_error(&mut stream, "403 Forbidden", "Only allowed on the computer itself", cors_ref);
     }
 
     if content_length > MAX_HTTP_BODY_BYTES {
@@ -900,6 +1007,29 @@ pub fn handle_connection(mut stream: TcpStream, shared: Arc<Server>) -> std::io:
             }
             let json = format_status_json(&shared.note(&st));
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
+        }
+        ("GET", "/api/beebit/phone") => {
+            write_response(&mut stream, "200 OK", "application/json", &format_phone_json(&shared), cors_ref)
+        }
+        ("POST", "/api/beebit/phone") => {
+            let action = json_get_string(body_str, "action").unwrap_or_default();
+            let code = match action.as_str() {
+                "off" => {
+                    shared.phone_off();
+                    return write_response(&mut stream, "200 OK", "application/json", &format_phone_json(&shared), cors_ref);
+                }
+                "on" => crate::phone::saved_code(),
+                "new_code" => crate::phone::save_code(crate::phone::new_code()),
+                _ => return write_json_error(&mut stream, "400 Bad Request", "'action' must be on, off or new_code", cors_ref),
+            };
+            let port = stream.local_addr().map_or(11434, |a| a.port());
+            let opened = crate::phone::lan_ip()
+                .ok_or_else(|| "This computer is not on a Wi-Fi or home network".to_string())
+                .and_then(|ip| shared.phone_on(ip.into(), port, code));
+            match opened {
+                Ok(_) => write_response(&mut stream, "200 OK", "application/json", &format_phone_json(&shared), cors_ref),
+                Err(msg) => write_json_error(&mut stream, "409 Conflict", &msg, cors_ref),
+            }
         }
         ("POST", "/api/beebit/browse") => {
             handle_beebit_browse(&mut stream, shared, cors_ref)
@@ -1302,6 +1432,19 @@ fn pull_job_state() -> &'static Mutex<PullJobState> {
     })
 }
 
+fn format_phone_json(shared: &Server) -> String {
+    let Some((addr, code)) = shared.phone_link() else {
+        return "{\"on\":false}".to_string();
+    };
+    let link = phone_url(addr, &code);
+    let rows: Vec<String> = crate::phone::qr_code(&link)
+        .iter()
+        .flatten()
+        .map(|row| format!("\"{}\"", row.iter().map(|&d| if d { '1' } else { '0' }).collect::<String>()))
+        .collect();
+    format!("{{\"on\":true,\"address\":\"http://{addr}/\",\"code\":\"{code}\",\"qr\":[{}]}}", rows.join(","))
+}
+
 fn format_pull_status_json() -> String {
     let g = pull_job_state().lock().unwrap_or_else(|e| e.into_inner());
     let dl = g.progress.downloaded_bytes.load(Ordering::Relaxed);
@@ -1616,15 +1759,6 @@ fn handle_beebit_browse(
     shared: Arc<Server>,
     cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
-    let is_loopback = stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
-    if !is_loopback {
-        return write_json_error(
-            stream,
-            "403 Forbidden",
-            "Local file dialog is only allowed from loopback clients",
-            cors_origin,
-        );
-    }
     match pick_local_gguf_file() {
         Ok(None) => write_response(stream, "200 OK", "application/json", "{\"cancelled\":true}", cors_origin),
         Ok(Some(path)) => {

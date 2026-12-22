@@ -2,10 +2,13 @@
 
 All notable changes to BeeBit are documented in this file.
 
-## [Unreleased]
+## [0.9.5] - 2026-12-23
 
 ### Changed
 - **The number of threads is chosen while writing.** BeeBit starts with every thread of the CPU (before: at most 6), now and then compares it with a smaller number on a few words, and keeps the faster one, for example while another program is busy. The text does not change. `-t N` still fixes the number.
+
+### Fixed
+- Qwen3-Coder ended its reply at once without any text: it got the empty thinking block of the other Qwen3 models, and so did the Qwen3 2507 models (30B-A3B: stray words in front of the replies of Instruct-2507, thoughts shown as the reply in Thinking-2507). Now only models with a thinking switch in their own chat format get it.
 
 ## [0.9.4] - 2026-12-22
 

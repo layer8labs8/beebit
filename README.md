@@ -38,6 +38,11 @@ Run local LLMs on a plain CPU, from 0.6B up to 35B mixture-of-experts models, 1.
 | **Low-bit files** | 2-bit and 3-bit GGUF files (`Q2_K`, `Q3_K`, `IQ2`, `IQ3`) run on their original bits, not converted |
 | **Interfaces** | **Desktop App** (`beebit app` or double-click the `.exe`), **TUI** (`beebit tui`), **CLI**, **HTTP API**, **MCP**, **C DLL** |
 
+### New in v0.9.5
+
+- **Qwen3-Coder answers again.** In v0.9.4 it loaded but its reply was empty. The Qwen3 2507 models got the same wrong chat format, also fixed.
+- **The number of threads is chosen by itself,** also while another program is busy. `-t N` still fixes it.
+
 ### New in v0.9.4
 
 - **More model families:** Gemma 3, Gemma 4 (E2B to 12B and the 26B-A4B MoE), Qwen3.5 (0.8B to 27B and the 35B-A3B MoE), Ministral 3, Mistral, Phi-4-mini.

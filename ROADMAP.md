@@ -1,6 +1,6 @@
 # BeeBit Roadmap
 
-State: **v0.9.4**, verified on Windows x86-64 (i7-8565U, 8T) and Cloud Linux x86-64 (Xeon, 2C/4T; v0.9.2 regression check:
+State: **v0.9.5**, verified on Windows x86-64 (i7-8565U, 8T) and Cloud Linux x86-64 (Xeon, 2C/4T; v0.9.2 regression check:
 [bench_results/kaggle_v0.9.2_check.md](bench_results/kaggle_v0.9.2_check.md); v0.9.3 MoE:
 [bench_results/kaggle_moe_check.md](bench_results/kaggle_moe_check.md)). Current speeds are in the [README](README.md#speed).
 

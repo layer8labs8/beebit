@@ -823,6 +823,32 @@ struct InMemoryLayer {
     w_qgate: Option<TiledMatrix>,
 }
 
+/// Which quantized forms of one input the matrices that read it need. Files that mix formats inside
+/// a layer (Unsloth "UD") can need both: `Q8_0` blocks for one matrix, `Q8_K` for the next.
+#[derive(Clone, Copy)]
+struct ActKinds {
+    q8_0: bool,
+    q8k: bool,
+}
+
+impl ActKinds {
+    /// One form for all where it fits every matrix (`prefer_q8_0` picks `Q8_0` then, also when none
+    /// asks for it), otherwise each matrix gets its own.
+    fn of(mats: &[&TiledMatrix], prefer_q8_0: bool) -> Self {
+        let any = mats.iter().any(|m| m.uses_q8_0_act());
+        if (any || prefer_q8_0) && mats.iter().all(|m| m.supports_q8_0_act()) {
+            return Self { q8_0: true, q8k: false };
+        }
+        Self { q8_0: any, q8k: mats.iter().any(|m| !m.uses_q8_0_act()) }
+    }
+
+    /// Whether `m` reads the `Q8_0` form.
+    #[inline]
+    fn q8_0_for(self, m: &TiledMatrix) -> bool {
+        self.q8_0 && (!self.q8k || m.uses_q8_0_act())
+    }
+}
+
 impl InMemoryLayer {
     #[inline]
     fn has_any_q8_0_weights(&self) -> bool {
@@ -838,14 +864,10 @@ impl InMemoryLayer {
     }
 
     #[inline]
-    fn use_q8_0_qkv(&self) -> bool {
-        if let Some(ref m) = self.wqkv_merged {
-            m.uses_q8_0_act()
-        } else {
-            (self.wq.uses_q8_0_act() || self.wk.uses_q8_0_act() || self.wv.uses_q8_0_act())
-                && self.wq.supports_q8_0_act()
-                && self.wk.supports_q8_0_act()
-                && self.wv.supports_q8_0_act()
+    fn qkv_acts(&self) -> ActKinds {
+        match self.wqkv_merged {
+            Some(ref m) => ActKinds::of(&[m], false),
+            None => ActKinds::of(&[&self.wq, &self.wk, &self.wv], false),
         }
     }
 
@@ -856,16 +878,11 @@ impl InMemoryLayer {
     }
 
     #[inline]
-    fn use_q8_0_gu(&self) -> bool {
-        if let Some(ref gu) = self.w_gate_up_interleaved {
-            gu.uses_q8_0_act()
-                || (self.has_any_q8_0_weights() && gu.supports_q8_0_act())
-        } else {
-            self.w_gate.uses_q8_0_act()
-                || self.w_up.uses_q8_0_act()
-                || (self.has_any_q8_0_weights()
-                    && self.w_gate.supports_q8_0_act()
-                    && self.w_up.supports_q8_0_act())
+    fn gate_up_acts(&self) -> ActKinds {
+        let prefer = self.has_any_q8_0_weights();
+        match self.w_gate_up_interleaved {
+            Some(ref gu) => ActKinds::of(&[gu], prefer),
+            None => ActKinds::of(&[&self.w_gate, &self.w_up], prefer),
         }
     }
 
@@ -3078,13 +3095,16 @@ impl Engine {
                 &mut scratch.x_norm,
             );
             let use_w158a8 = cfg.is_relu2 && matches!(layer.wq, TiledMatrix::I2S { .. });
-            let use_q8_0_qkv = !use_w158a8 && layer.use_q8_0_qkv();
+            let qkv_acts = layer.qkv_acts();
             if use_w158a8 {
                 scratch.act_d_i8.quantize_from_f32(&scratch.x_norm);
-            } else if use_q8_0_qkv {
-                quantize_f32_to_q8_0(&scratch.x_norm, &mut scratch.act_d_q8_0);
             } else {
-                quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
+                if qkv_acts.q8_0 {
+                    quantize_f32_to_q8_0(&scratch.x_norm, &mut scratch.act_d_q8_0);
+                }
+                if qkv_acts.q8k {
+                    quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
+                }
             }
 
             // 2. SINGLE-BARRIER CONTIGUOUS QKV + QK-RMSNorm + RoPE + F16 KV-Cache Write!
@@ -3109,7 +3129,7 @@ impl Engine {
                 if let Some(ref wqkv) = layer.wqkv_merged {
                     let rg_base = h_task * groups_per_head;
                     for g in 0..groups_per_head {
-                        let v4 = if use_q8_0_qkv {
+                        let v4 = if qkv_acts.q8_0_for(wqkv) {
                             wqkv.gemv_row_group_q8_0(rg_base + g, act_d_q8_0)
                         } else {
                             wqkv.gemv_row_group(rg_base + g, act_d)
@@ -3121,7 +3141,7 @@ impl Engine {
                     for g in 0..groups_per_head {
                         let v4 = if use_w158a8 {
                             layer.wq.gemv_row_group_w158a8(rg_base + g, act_d_i8)
-                        } else if use_q8_0_qkv {
+                        } else if qkv_acts.q8_0_for(&layer.wq) {
                             layer.wq.gemv_row_group_q8_0(rg_base + g, act_d_q8_0)
                         } else {
                             layer.wq.gemv_row_group(rg_base + g, act_d)
@@ -3134,7 +3154,7 @@ impl Engine {
                     for g in 0..groups_per_head {
                         let v4 = if use_w158a8 {
                             layer.wk.gemv_row_group_w158a8(rg_base + g, act_d_i8)
-                        } else if use_q8_0_qkv {
+                        } else if qkv_acts.q8_0_for(&layer.wk) {
                             layer.wk.gemv_row_group_q8_0(rg_base + g, act_d_q8_0)
                         } else {
                             layer.wk.gemv_row_group(rg_base + g, act_d)
@@ -3147,7 +3167,7 @@ impl Engine {
                     for g in 0..groups_per_head {
                         let v4 = if use_w158a8 {
                             layer.wv.gemv_row_group_w158a8(rg_base + g, act_d_i8)
-                        } else if use_q8_0_qkv {
+                        } else if qkv_acts.q8_0_for(&layer.wv) {
                             layer.wv.gemv_row_group_q8_0(rg_base + g, act_d_q8_0)
                         } else {
                             layer.wv.gemv_row_group(rg_base + g, act_d)
@@ -3215,7 +3235,7 @@ impl Engine {
                 let groups = q_dim / 4;
                 pool.parallel_for(groups.div_ceil(16), |_tid, t| {
                     for g in t * 16..(t * 16 + 16).min(groups) {
-                        let v4 = if use_q8_0_qkv { wg.gemv_row_group_q8_0(g, act_d_q8_0) } else { wg.gemv_row_group(g, act_d) };
+                        let v4 = if qkv_acts.q8_0_for(wg) { wg.gemv_row_group_q8_0(g, act_d_q8_0) } else { wg.gemv_row_group(g, act_d) };
                         unsafe { std::ptr::copy_nonoverlapping(v4.as_ptr(), gp.get().add(g * 4), 4) };
                     }
                 });
@@ -3395,10 +3415,11 @@ impl Engine {
                 });
             }
         } else {
-            let use_q8_0_gu = layer.use_q8_0_gu();
-            if use_q8_0_gu {
+            let gu_acts = layer.gate_up_acts();
+            if gu_acts.q8_0 {
                 quantize_f32_to_q8_0(&scratch.x_norm, &mut scratch.act_d_q8_0);
-            } else {
+            }
+            if gu_acts.q8k {
                 quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
             }
             let act_d = &scratch.act_d;
@@ -3416,7 +3437,7 @@ impl Engine {
                     let cnt = ge - gs;
                     let base = t_idx * (2 * g_step);
                     for local_g in 0..cnt {
-                        let (vg, vu) = if use_q8_0_gu {
+                        let (vg, vu) = if gu_acts.q8_0 {
                             (
                                 gu_interleaved.gemv_row_group_q8_0(base + local_g, act_d_q8_0),
                                 gu_interleaved.gemv_row_group_q8_0(base + cnt + local_g, act_d_q8_0),
@@ -3434,18 +3455,11 @@ impl Engine {
                         }
                     }
                 } else {
+                    let mul = |m: &TiledMatrix, g: usize| {
+                        if gu_acts.q8_0_for(m) { m.gemv_row_group_q8_0(g, act_d_q8_0) } else { m.gemv_row_group(g, act_d) }
+                    };
                     for g in gs..ge {
-                        let (vg, vu) = if use_q8_0_gu {
-                            (
-                                layer.w_gate.gemv_row_group_q8_0(g, act_d_q8_0),
-                                layer.w_up.gemv_row_group_q8_0(g, act_d_q8_0),
-                            )
-                        } else {
-                            (
-                                layer.w_gate.gemv_row_group(g, act_d),
-                                layer.w_up.gemv_row_group(g, act_d),
-                            )
-                        };
+                        let (vg, vu) = (mul(&layer.w_gate, g), mul(&layer.w_up, g));
                         let out4 = gated4(cfg.is_relu2, cfg.gelu, vg, vu);
                         unsafe {
                             (&mut *ffn_sync.get())[g * 4..g * 4 + 4].copy_from_slice(&out4);
@@ -3895,9 +3909,9 @@ impl Engine {
             let layer_kv_base = kv.offset(l, 0, 0);
             let kv_head_stride = kv.max_seq_len * hd;
             let is_moe = layer.moe.is_some();
-            let use_q8_0_qkv = !use_w158a8 && layer.use_q8_0_qkv();
+            let qkv_acts = layer.qkv_acts();
             let use_q8_0_wo = !use_w158a8 && layer.use_q8_0_wo();
-            let use_q8_0_gu = !use_w158a8 && layer.use_q8_0_gu();
+            let gu_acts = layer.gate_up_acts();
             let use_q8_0_down = !use_w158a8 && layer.use_q8_0_down();
             let simd_avail = crate::simd::has_avx2_fma_f16c();
             let qkv_need_t = if let Some(ref m) = layer.wqkv_merged {
@@ -3968,25 +3982,28 @@ impl Engine {
                                 (&mut *batch.acts_d_i8.as_mut_ptr().add(bi))
                                     .quantize_from_f32(&x_norm[..d]);
                             }
-                        } else if use_q8_0_qkv {
-                            quantize_scatter_q8_0(
-                                &x_norm[..d],
-                                bi,
-                                b,
-                                bpr_d,
-                                unsafe { batch.acts_d_q8_0_flat.as_mut_ptr() },
-                            );
                         } else {
-                            quantize_scatter_q8k(
-                                &x_norm[..d],
-                                bi,
-                                b,
-                                bpr_d,
-                                unsafe { batch.acts_d_flat.as_mut_ptr() },
-                                unsafe { batch.acts_d_t_flat.as_mut_ptr() },
-                                qkv_need_plain,
-                                qkv_need_t,
-                            );
+                            if qkv_acts.q8_0 {
+                                quantize_scatter_q8_0(
+                                    &x_norm[..d],
+                                    bi,
+                                    b,
+                                    bpr_d,
+                                    unsafe { batch.acts_d_q8_0_flat.as_mut_ptr() },
+                                );
+                            }
+                            if qkv_acts.q8k {
+                                quantize_scatter_q8k(
+                                    &x_norm[..d],
+                                    bi,
+                                    b,
+                                    bpr_d,
+                                    unsafe { batch.acts_d_flat.as_mut_ptr() },
+                                    unsafe { batch.acts_d_t_flat.as_mut_ptr() },
+                                    qkv_need_plain,
+                                    qkv_need_t,
+                                );
+                            }
                         }
                     });
                 };
@@ -4031,7 +4048,7 @@ impl Engine {
                                     acts_i8,
                                     &mut out_tmp[..need_out],
                                 );
-                            } else if use_q8_0_qkv {
+                            } else if qkv_acts.q8_0_for(mat) {
                                 let acts_q8_0 = unsafe { &batch.acts_d_q8_0_flat.as_slice()[..bpr_d * b] };
                                 mat.gemm_row_groups_batch_flat_q8_0(
                                     rg0,
@@ -4134,7 +4151,7 @@ impl Engine {
                             if out_tmp.len() < n * b {
                                 out_tmp.resize(n * b, [0.0f32; 4]);
                             }
-                            if use_q8_0_qkv {
+                            if qkv_acts.q8_0_for(wg) {
                                 let acts_q8_0 = unsafe { &batch.acts_d_q8_0_flat.as_slice()[..bpr_d * b] };
                                 wg.gemm_row_groups_batch_flat_q8_0(g0, n, b, acts_q8_0, &mut out_tmp[..n * b]);
                             } else {
@@ -4348,25 +4365,28 @@ impl Engine {
                             (&mut *batch.acts_d_i8.as_mut_ptr().add(bi))
                                 .quantize_from_f32(&x_norm[..d]);
                         }
-                    } else if use_q8_0_gu {
-                        quantize_scatter_q8_0(
-                            &x_norm[..d],
-                            bi,
-                            b,
-                            bpr_d,
-                            unsafe { batch.acts_d_q8_0_flat.as_mut_ptr() },
-                        );
                     } else {
-                        quantize_scatter_q8k(
-                            &x_norm[..d],
-                            bi,
-                            b,
-                            bpr_d,
-                            unsafe { batch.acts_d_flat.as_mut_ptr() },
-                            unsafe { batch.acts_d_t_flat.as_mut_ptr() },
-                            gu_need_plain,
-                            gu_need_t,
-                        );
+                        if gu_acts.q8_0 {
+                            quantize_scatter_q8_0(
+                                &x_norm[..d],
+                                bi,
+                                b,
+                                bpr_d,
+                                unsafe { batch.acts_d_q8_0_flat.as_mut_ptr() },
+                            );
+                        }
+                        if gu_acts.q8k {
+                            quantize_scatter_q8k(
+                                &x_norm[..d],
+                                bi,
+                                b,
+                                bpr_d,
+                                unsafe { batch.acts_d_flat.as_mut_ptr() },
+                                unsafe { batch.acts_d_t_flat.as_mut_ptr() },
+                                gu_need_plain,
+                                gu_need_t,
+                            );
+                        }
                     }
                 });
             };
@@ -4486,7 +4506,7 @@ impl Engine {
                 // Standard Dense SwiGLU Gate + Up
                 let acts_df = unsafe { &batch.acts_d_flat.as_slice()[..bpr_d * b] };
                 let acts_dtf = unsafe { &batch.acts_d_t_flat.as_slice()[..bpr_d * b] };
-                let acts_dq8 = if use_q8_0_gu {
+                let acts_dq8 = if gu_acts.q8_0 {
                     unsafe { &batch.acts_d_q8_0_flat.as_slice()[..bpr_d * b] }
                 } else {
                     &[]
@@ -4515,7 +4535,7 @@ impl Engine {
                             if both.len() < need {
                                 both.resize(need, [0.0f32; 4]);
                             }
-                            if use_q8_0_gu {
+                            if gu_acts.q8_0 {
                                 gu_interleaved.gemm_row_groups_batch_flat_q8_0(
                                     base_rg,
                                     total_rg,
@@ -4588,20 +4608,12 @@ impl Engine {
                                 both.resize(need, [0.0f32; 4]);
                             }
                             let (vg, vu) = both[..need].split_at_mut(half);
-                            if use_q8_0_gu {
-                                layer.w_gate.gemm_row_groups_batch_flat_q8_0(
-                                    gs, cnt, b, acts_dq8, vg,
-                                );
-                                layer.w_up.gemm_row_groups_batch_flat_q8_0(
-                                    gs, cnt, b, acts_dq8, vu,
-                                );
-                            } else {
-                                layer.w_gate.gemm_row_groups_batch_flat(
-                                    gs, cnt, b, acts_df, acts_dtf, vg,
-                                );
-                                layer.w_up.gemm_row_groups_batch_flat(
-                                    gs, cnt, b, acts_df, acts_dtf, vu,
-                                );
+                            for (w, out) in [(&layer.w_gate, &mut *vg), (&layer.w_up, &mut *vu)] {
+                                if gu_acts.q8_0_for(w) {
+                                    w.gemm_row_groups_batch_flat_q8_0(gs, cnt, b, acts_dq8, out);
+                                } else {
+                                    w.gemm_row_groups_batch_flat(gs, cnt, b, acts_df, acts_dtf, out);
+                                }
                             }
                             unsafe {
                                 let n_floats = half * 4;

@@ -24,6 +24,7 @@ Speeds are from one kind of machine: Kaggle, Intel Xeon @ 2.20 GHz, 4 vCPUs, AVX
 
 ### Fixed
 - **The server answers while a reply is being written:** the status, the model lists and the web page no longer wait for the reply to end.
+- Files that mix formats inside one layer (such as `IQ4_NL` next to `IQ4_XS` in Unsloth "UD" files) no longer crash on the first token.
 - `Q8_0` weights keep their exact blocks.
 - The fast next-token choice checks the whole vocabulary when in doubt (no wrong token in greedy checks on 7 models); it is off for Phi-4-mini.
 - The memory plan for mixture-of-experts models counts the KV cache of the whole context.

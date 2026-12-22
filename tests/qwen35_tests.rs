@@ -5,7 +5,9 @@
 
 use beebit::engine::{Engine, EngineMode};
 use beebit::gguf::GgufFile;
+use beebit::simd::{axpy_f16_to_f32, f32_slice_to_f16};
 use beebit::threadpool::SubCorePool;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -57,6 +59,44 @@ fn recurrent(l: usize) -> bool {
 struct Model {
     t: Vec<(String, Vec<u64>, Vec<f32>)>,
     moe: bool,
+    /// Tensors stored in another type than F32: GGUF type and bytes. `t` keeps their exact values.
+    packed: HashMap<String, (u32, Vec<u8>)>,
+}
+
+const Q8_0: u32 = 8;
+const IQ4_NL: u32 = 20;
+const IQ4_XS: u32 = 23;
+
+/// Simple encoders (no search for the best scale): the bytes and the values they stand for.
+fn pack(kind: u32, x: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    const NL: [f32; 16] = [-127., -104., -83., -65., -49., -35., -22., -10., 1., 13., 25., 38., 53., 69., 89., 113.];
+    let (mut bytes, mut vals) = (Vec::new(), Vec::new());
+    let block = if kind == IQ4_XS { 256 } else { 32 };
+    for c in x.chunks_exact(block) {
+        let top = c.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let mut h = [0u16; 1];
+        f32_slice_to_f16(&[top / if kind == Q8_0 { 127.0 } else { 113.0 }], &mut h);
+        let mut d = [0.0f32; 1];
+        axpy_f16_to_f32(1.0, &h, &mut d);
+        bytes.extend(h[0].to_le_bytes());
+        if kind == Q8_0 {
+            let q: Vec<i8> = c.iter().map(|v| (v / d[0]).round().clamp(-127.0, 127.0) as i8).collect();
+            bytes.extend(q.iter().map(|&q| q as u8));
+            vals.extend(q.iter().map(|&q| q as f32 * d[0]));
+            continue;
+        }
+        if kind == IQ4_XS {
+            // Every 6-bit scale is 33, which stands for 33 - 32 = 1.
+            bytes.extend([0xAA, 0xAA, 0x11, 0x11, 0x11, 0x11]);
+        }
+        for s in c.chunks_exact(32) {
+            let near = |v: f32| (0..16).min_by(|&a, &b| (NL[a] * d[0] - v).abs().total_cmp(&(NL[b] * d[0] - v).abs())).unwrap();
+            let q: Vec<usize> = s.iter().map(|&v| near(v)).collect();
+            bytes.extend((0..16).map(|j| (q[j] | q[j + 16] << 4) as u8));
+            vals.extend(q.iter().map(|&q| NL[q] * d[0]));
+        }
+    }
+    (bytes, vals)
 }
 
 impl Model {
@@ -109,7 +149,15 @@ impl Model {
             t.push((b("ffn_up.weight"), vec![D as u64, FFN as u64], rnd(FFN * D, 0.1)));
             t.push((b("ffn_down.weight"), vec![FFN as u64, D as u64], rnd(D * FFN, 0.1)));
         }
-        Self { t, moe }
+        Self { t, moe, packed: HashMap::new() }
+    }
+
+    /// Stores tensor `name` as `kind`.
+    fn pack(&mut self, name: &str, kind: u32) {
+        let v = &mut self.t.iter_mut().find(|(n, _, _)| n == name).unwrap_or_else(|| panic!("no {name}")).2;
+        let (bytes, vals) = pack(kind, v);
+        *v = vals;
+        self.packed.insert(name.to_string(), (kind, bytes));
     }
 
     fn get(&self, name: &str) -> &[f32] {
@@ -222,14 +270,16 @@ impl Model {
             for &d in dims {
                 u64_(&mut buf, d);
             }
-            u32_(&mut buf, 0); // F32
+            let (kind, len) = self.packed.get(name).map_or((0, v.len() * 4), |(k, b)| (*k, b.len()));
+            u32_(&mut buf, kind);
             u64_(&mut buf, off);
-            off += ((v.len() * 4) as u64 + 31) & !31;
+            off += (len as u64 + 31) & !31;
         }
         buf.resize(buf.len() + (32 - buf.len() % 32) % 32, 0);
-        for (_, _, v) in &self.t {
-            for x in v {
-                buf.extend_from_slice(&x.to_le_bytes());
+        for (name, _, v) in &self.t {
+            match self.packed.get(name) {
+                Some((_, bytes)) => buf.extend_from_slice(bytes),
+                None => v.iter().for_each(|x| buf.extend_from_slice(&x.to_le_bytes())),
             }
             buf.resize(buf.len() + (32 - buf.len() % 32) % 32, 0);
         }
@@ -416,6 +466,28 @@ fn qwen35_synthetic_matches_reference() {
 #[test]
 fn qwen35_moe_synthetic_matches_reference() {
     check_synthetic(Model::new(true), "beebit_test_qwen35moe_synth.gguf");
+}
+
+/// "UD" files mix formats inside one layer, also ones that need their input prepared differently
+/// (IQ4_NL and Q8_0 against IQ4_XS). Qwen3.8-27B-UD-Q4_K_M crashed on this.
+#[test]
+fn qwen35_mixed_formats_in_one_layer() {
+    let mut m = Model::new(false);
+    for (l, gate, up, down) in [(0, IQ4_NL, IQ4_XS, IQ4_NL), (1, IQ4_XS, IQ4_NL, IQ4_XS), (2, Q8_0, IQ4_XS, Q8_0), (3, IQ4_NL, IQ4_NL, IQ4_XS)] {
+        m.pack(&format!("blk.{l}.ffn_gate.weight"), gate);
+        m.pack(&format!("blk.{l}.ffn_up.weight"), up);
+        m.pack(&format!("blk.{l}.ffn_down.weight"), down);
+        let mix: &[(&str, u32)] = match l {
+            0 => &[("attn_qkv", IQ4_NL), ("attn_gate", IQ4_XS)],
+            1 => &[("attn_q", IQ4_XS), ("attn_k", Q8_0), ("attn_v", Q8_0), ("attn_output", IQ4_NL)],
+            2 => &[("attn_qkv", IQ4_XS), ("attn_gate", Q8_0)],
+            _ => &[("attn_q", IQ4_NL), ("attn_k", IQ4_XS), ("attn_v", Q8_0), ("attn_output", IQ4_XS)],
+        };
+        for (n, kind) in mix {
+            m.pack(&format!("blk.{l}.{n}.weight"), *kind);
+        }
+    }
+    check_synthetic(m, "beebit_test_qwen35_mixed.gguf");
 }
 
 fn check_synthetic(m: Model, file: &str) {

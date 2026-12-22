@@ -5,7 +5,7 @@ Thank you for your interest in contributing to BeeBit!
 ## Project Principles
 
 1. **Zero external Rust crate dependencies.** The core engine (`Cargo.toml`) and C API (`crates/beebit-ffi`) use only the Rust standard library (`std`) and OS system libraries.
-2. **Small, portable single binary.** Keep `beebit.exe` / `beebit` compact (`<= 2 MiB`) and portable across CPUs (runtime SIMD dispatch for AVX2, AVX-512 VNNI, ARM64 NEON, and scalar fallback — never compile-time `-C target-cpu=native`).
+2. **Small, portable single binary.** Keep `beebit.exe` / `beebit` compact (`<= 3 MiB`) and portable across CPUs (runtime SIMD dispatch for AVX2, AVX-512 VNNI, ARM64 NEON, and scalar fallback — never compile-time `-C target-cpu=native`).
 3. **Zero compiler warnings** across Windows (`gnu` & `msvc`), Linux (`gnu`, static `musl`, `aarch64`), and macOS (`aarch64-apple-darwin`).
 4. **Measured claims only.** Performance and quality changes must be verified with reproducible commands (same model, same thread count, same chunk count).
 

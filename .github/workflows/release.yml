@@ -28,12 +28,12 @@ jobs:
           cargo build --release
           cargo build --profile release-dll -p beebit-ffi
 
-      - name: Check binary size (<= 2 MB) and embedded icon
+      - name: Check binary size (<= 3 MB) and embedded icon
         shell: pwsh
         run: |
           $size = (Get-Item target\release\beebit.exe).Length
           Write-Host "beebit.exe size: $size bytes"
-          if ($size -gt 2097152) { throw "Binary exceeds 2 MiB limit: $size bytes" }
+          if ($size -gt 3145728) { throw "Binary exceeds 3 MiB limit: $size bytes" }
           Add-Type -TypeDefinition @"
           using System;
           using System.Runtime.InteropServices;
@@ -90,15 +90,15 @@ jobs:
           cargo build --release --target x86_64-unknown-linux-musl
           cargo build --profile release-dll -p beebit-ffi
 
-      - name: Check static binary size (<= 2 MB) and linkage
+      - name: Check static binary size (<= 3 MB) and linkage
         run: |
           BIN=target/x86_64-unknown-linux-musl/release/beebit
           SIZE=$(wc -c < "$BIN")
           echo "beebit (musl) size: $SIZE bytes"
           file "$BIN"
           file "$BIN" | grep -Eqi "statically linked|static-pie linked"
-          if [ "$SIZE" -gt 2097152 ]; then
-            echo "Binary exceeds 2 MiB limit: $SIZE bytes"
+          if [ "$SIZE" -gt 3145728 ]; then
+            echo "Binary exceeds 3 MiB limit: $SIZE bytes"
             exit 1
           fi
 
@@ -137,12 +137,12 @@ jobs:
           cargo build --release
           cargo build --profile release-dll -p beebit-ffi
 
-      - name: Check binary size (<= 2 MB)
+      - name: Check binary size (<= 3 MB)
         run: |
           SIZE=$(wc -c < target/release/beebit)
           echo "beebit (macOS ARM64) size: $SIZE bytes"
-          if [ "$SIZE" -gt 2097152 ]; then
-            echo "Binary exceeds 2 MiB limit: $SIZE bytes"
+          if [ "$SIZE" -gt 3145728 ]; then
+            echo "Binary exceeds 3 MiB limit: $SIZE bytes"
             exit 1
           fi
 

@@ -38,15 +38,13 @@ Run local LLMs on a plain CPU, from 0.6B up to 35B mixture-of-experts models, 1.
 | **Low-bit files** | 2-bit and 3-bit GGUF files (`Q2_K`, `Q3_K`, `IQ2`, `IQ3`) run on their original bits, not converted |
 | **Interfaces** | **Desktop App** (`beebit app` or double-click the `.exe`), **TUI** (`beebit tui`), **CLI**, **HTTP API**, **MCP**, **C DLL** |
 
-### New since v0.9.3
-
-These are on `main` and will be in the next release; until then, [build from source](#option-2--build-from-source-only-rustc--cargo-needed) to get them.
+### New in v0.9.4
 
 - **More model families:** Gemma 3, Gemma 4 (E2B to 12B and the 26B-A4B MoE), Qwen3.5 (0.8B to 27B and the 35B-A3B MoE), Ministral 3, Mistral, Phi-4-mini.
 - **2-bit and 3-bit files:** `Q2_K`, `Q3_K`, `IQ2_*`, `IQ3_*`, `IQ4_*` and `Q5_1` on their original bits, in dense and MoE models.
 - **Faster long chats:** after 4096 tokens Mistral-7B writes at 3.2 tokens/s instead of 2.0, Ministral-3-3B at 5.6 instead of 3.0.
 - **Copied text comes faster:** when a reply repeats text from the chat (editing code, quoting), BeeBit checks several tokens in one step, only where it measures that this pays on your computer. The text stays the same.
-- **From your phone:** scan a QR code and chat with the computer's models in the phone's browser.
+- **From your phone:** scan a QR code and chat in the phone's browser with the model that runs on the computer.
 - **Web UI:** chat tabs, regenerate a reply, edit a sent question, attach text and code files; tables, nested lists, links and quotes in replies; a models dialog that lists the supported families and searches HuggingFace.
 
 Full list in [CHANGELOG.md](CHANGELOG.md).
@@ -91,7 +89,7 @@ beebit pull qwen3-0.6b
 # 2. Launch the minimalist Desktop App (with native file picker, HuggingFace pull & CPU/GPU toggle)
 beebit app
 
-# 3. Or launch the OpenCode-style Terminal UI
+# 3. Or launch the Terminal UI
 beebit tui
 
 # 4. Run a single prompt in CLI
@@ -116,7 +114,7 @@ beebit app path/to/any-local-model.gguf    # open any .gguf directly
 
 ## Speed
 
-Measured on a small cloud machine: Intel Xeon @ 2.20 GHz, **4 vCPUs, AVX2, no GPU**, model in RAM, builds of the coming release. "Writing" is the speed of the reply, "reading" the speed at which a prompt is taken in, both in tokens per second. On big models the writing speed is limited mostly by how fast the RAM is, so expect other numbers on other computers.
+Measured on a small cloud machine: Intel Xeon @ 2.20 GHz, **4 vCPUs, AVX2, no GPU**, model in RAM, builds made on the way to v0.9.4. "Writing" is the speed of the reply, "reading" the speed at which a prompt is taken in, both in tokens per second. On big models the writing speed is limited mostly by how fast the RAM is, so expect other numbers on other computers.
 
 ### Mixture-of-experts models
 
@@ -178,7 +176,7 @@ beebit bench path/to/model.gguf -p 512 -n 128
   - **Live hardware telemetry:** real prefill (`pp`), decode (`tg/s`), `ttft`, token count, Radix KV cache hits, and real OS process RSS (`WorkingSetSize` on Windows, `VmRSS` on Linux, `task_info(MACH_TASK_BASIC_INFO)` on macOS).
   - **Models dialog** ("Get more models" in the model list): native OS `.gguf` file dialog (`comdlg32.dll` / `osascript` / `zenity`), HuggingFace repo ID search (`owner/repo`), direct `https://...gguf` URL download with live progress bar, and 1-click SHA-256 verified catalog.
   - **1-click `CPU / GPU` toggle** (offloads all layers to OpenCL VRAM or returns to CPU live).
-- **From your phone** — press `phone` in the app (or start with `--phone`), scan the QR code, and chat in the phone's browser. The phone must be on the same Wi-Fi.
+- **From your phone** — press **Phone** in the app (or start with `--phone`), scan the QR code, and chat in the phone's browser. The phone must be on the same Wi-Fi.
   - Models, files and the work stay on the computer. The phone always uses the model that runs on the computer: model, context, CPU/GPU and power are set on the computer only. If both ask at once, the answers are written one after the other. Chats started on the phone are kept there, not synced.
   - Off until you turn it on, and nothing opens without the code. The connection is not encrypted, so use it on your own Wi-Fi. If the page does not open, allow BeeBit in the firewall. Some routers keep devices apart: then connect the phone to the computer's hotspot. No internet is needed; without any Wi-Fi, connect the computer to the phone's hotspot.
 - **`beebit tui [model]`** — Minimal monochrome Terminal UI with live header, syntax-framed code blocks, and `/model`, `/models`, `/pull`, `/thermal`, `/temp`, `/max`, `/status`, `/clear`, `/quit`.

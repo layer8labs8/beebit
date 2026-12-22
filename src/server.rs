@@ -26,7 +26,7 @@ use crate::threadpool::{SubCorePool, ThermalProfile};
 use crate::tokenizer::{BpeTokenizer, Utf8Stream};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, OnceLock, TryLockError};
@@ -748,9 +748,19 @@ pub fn handle_connection(stream: TcpStream, shared: Arc<Server>) -> std::io::Res
     serve_connection(stream, shared, None)
 }
 
+/// Answers one request, then ends the connection in so many words. Closing the socket is not enough
+/// on Windows: a program started meanwhile (`curl` for a download) inherits it, so the client would
+/// wait for that program to end and then see the connection reset.
+fn serve_connection(stream: TcpStream, shared: Arc<Server>, phone_code: Option<&str>) -> std::io::Result<()> {
+    let end = stream.try_clone()?;
+    let res = answer_request(stream, shared, phone_code);
+    let _ = end.shutdown(Shutdown::Write);
+    res
+}
+
 /// `phone_code` is set for connections that came in through [`PhoneAccess`]: they must bring that
 /// code (or the `--api-key`) and never count as this computer, whatever address they come from.
-fn serve_connection(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option<&str>) -> std::io::Result<()> {
+fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option<&str>) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut req_line = String::new();

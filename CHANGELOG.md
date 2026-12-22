@@ -35,6 +35,7 @@ Speeds are from one kind of machine: Kaggle, Intel Xeon @ 2.20 GHz, 4 vCPUs, AVX
 - The web page can chat when BeeBit is opened over the network (`--host`); its requests were refused as coming from a foreign page.
 - Web UI: the GPU button and the context picker are locked while a reply is written, the send button keeps its size on a phone.
 - Model search no longer refuses HuggingFace repos that also hold add-on files (Gemma 4).
+- Windows: a reply could end with "connection reset", or not end at once, when BeeBit started another program (a model download) at the same moment.
 - Two BeeBit programs can share one KV cache folder.
 
 ## [0.9.3] - 2026-12-19

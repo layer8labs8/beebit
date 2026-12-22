@@ -4378,6 +4378,13 @@ fn test_hf_model_support_marks() {
     let kept = |n: &str| q35.keep.iter().any(|p| nm(n, p));
     assert!(["Qwen3.5-0.8B-GGUF", "Qwen3.5-9B-GGUF", "Qwen3.5-27B-GGUF"].iter().all(|n| kept(n)));
     assert!(!["Qwen3.5-35B-A3B-GGUF", "Qwen3.5-122B-A10B-GGUF", "Qwen3-8B-GGUF"].iter().any(|n| kept(n)));
+    // Every family's own search text finds its own repos, and labels are what the page asks by.
+    let fams = beebit::pull::SUPPORTED_FAMILIES;
+    assert!(fams.iter().enumerate().all(|(i, f)| fams[..i].iter().all(|g| g.label != f.label)));
+    for (label, repo) in [("Qwen3.6", "Qwen3.6-35B-A3B-GGUF"), ("Ornith 1.5 MoE", "Ornith-1.5-35B-A3B-GGUF")] {
+        let f = fams.iter().find(|f| f.keep.iter().any(|p| nm(repo, p))).unwrap();
+        assert!(f.label.starts_with(label) && nm(repo, &f.search.to_ascii_lowercase()), "{repo}: {}", f.label);
+    }
     assert!(!nm("Qwen3.5-9B-GGUF", "qwen3-#b") && !nm("Qwen3-VL-8B-GGUF", "qwen3-#b"));
     assert!(nm("gemma-3-4b-it-GGUF", "gemma-3-#") && !nm("gemma-3n-E4B-it-GGUF", "gemma-3-#"));
     let js = r#"[{"_id":"a","id":"unsloth/Qwen3-8B-GGUF","downloads":1200,"tags":["gguf","x{y}"]},{"id":"bartowski/Llama-3.2-1B-Instruct-GGUF","downloads":30}]"#;

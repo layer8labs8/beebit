@@ -2157,12 +2157,19 @@ async function runReply(chat, old) {
   // most 25 times a second, less often when it is slow to draw, and not at all behind another tab.
   let drawTimer = 0;
   let drawCost = 0;
+  // The view stays at the end of the reply, also when the speed line and the button come under it,
+  // until the reader scrolls up.
+  let follow = true;
+  const toEnd = () => { if (follow && activeNode.isConnected) elScroll.scrollTop = elScroll.scrollHeight; };
+  const onScroll = () => { follow = elScroll.scrollHeight - elScroll.scrollTop - elScroll.clientHeight < 80; };
+  const grown = new ResizeObserver(toEnd);
+  grown.observe(activeNode);
+  elScroll.addEventListener('scroll', onScroll);
   const paint = () => {
     drawTimer = 0;
     const t0 = performance.now();
-    const follow = elScroll.scrollHeight - elScroll.scrollTop - elScroll.clientHeight < 80;
     bodyWrap.innerHTML = renderMarkdown(assistantMsg.content);
-    if (follow && activeNode.isConnected) elScroll.scrollTop = elScroll.scrollHeight;
+    toEnd();
     drawCost = performance.now() - t0;
   };
   const paintSoon = () => {
@@ -2279,6 +2286,9 @@ async function runReply(chat, old) {
     setStreamingUI(false);
     state.abortCtrl = null;
     if (activeNode.isConnected) activeNode.appendChild(regenerateButton(chat, assistantMsg));
+    toEnd();
+    grown.disconnect();
+    elScroll.removeEventListener('scroll', onScroll);
     saveChats();
     if (activeNode.isConnected) focusInput();
   }

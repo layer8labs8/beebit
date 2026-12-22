@@ -13,6 +13,7 @@ Speeds are from one kind of machine: Kaggle, Intel Xeon @ 2.20 GHz, 4 vCPUs, AVX
 - **Several tokens per step when a reply copies text from the chat** (editing code, quoting). BeeBit measures what a larger step costs on this computer and guesses only where it pays. The text does not change. `BEEBIT_LOOKUP=0` turns it off.
 - **Models dialog in the web UI:** lists the supported families, searches HuggingFace per family, marks files that cannot run or have very few bits. Replies show speed, waiting time and RAM; thinking can be switched on and off.
 - **Use BeeBit from a phone on the same Wi-Fi:** the `phone` button (or `--phone`) shows a QR code with the address and an access code. Phone access has its own listener on the computer's private address, is off by default, and answers nothing but the page without the code. The page has a phone layout with the chat list. Chats started on the phone are kept there.
+- **Chat tabs in the web UI:** several chats open side by side like browser tabs. A reply goes on while you look at another tab, and each tab keeps its unsent text. Closing a tab keeps the chat in the list. Keys: Alt+N, Alt+W, Alt+1 to 9.
 - **Web UI chat:** write a reply again, edit a sent question, attach text and code files (button or drag and drop, up to 256 KB each). Files are read in the browser; PDF, Word and pictures are not supported.
 - **Web UI formatting:** tables, nested and numbered lists, quotes and links in replies.
 
@@ -22,6 +23,7 @@ Speeds are from one kind of machine: Kaggle, Intel Xeon @ 2.20 GHz, 4 vCPUs, AVX
 - **Less waiting in long chats:** the reply stays in the prefix cache and old messages are dropped at a stable point. Qwen3.5-0.8B, fifth turn: 36 s -> 8 s until the reply starts.
 - Batched and token-by-token runs give the same bits for every format.
 - The kernels are split into one source file per format; code that nothing used is removed.
+- Web UI: only file, thinking, model and send stay at the text field; temperature, answer length, instructions, chat memory, CPU/GPU and power moved to one Settings panel. Long replies are redrawn much less often, and scrolling up during a reply no longer jumps back down.
 
 ### Fixed
 - **The server answers while a reply is being written:** the status, the model lists and the web page no longer wait for the reply to end.

@@ -35,6 +35,7 @@
   ::-webkit-scrollbar-thumb:hover { background: #3e3e46; }
   html, body { height: 100%; background: var(--bg); color: var(--text); font-family: var(--font-sans); -webkit-font-smoothing: antialiased; }
   body { display: flex; overflow: hidden; font-size: 14px; }
+  body.nav-closed aside { display: none; }
 
   /* Sidebar */
   aside {
@@ -56,24 +57,6 @@
   }
   .brand-left { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 14px; letter-spacing: -0.01em; }
   .brand-ver { font-family: var(--font-mono); font-size: 11px; color: var(--dim); }
-  .new-chat-wrap { padding: 12px 12px 8px; }
-  .new-chat {
-    width: 100%;
-    height: 34px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 7px;
-    color: var(--text);
-    font-size: 13px;
-    font-family: inherit;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    transition: background 0.12s, border-color 0.12s;
-  }
-  .new-chat:hover { background: var(--surface-2); border-color: var(--border-focus); }
   .chat-list {
     flex: 1;
     overflow-y: auto;
@@ -111,16 +94,6 @@
   .chat-item:hover .chat-del { opacity: 1; }
   .chat-del:hover { color: var(--text); background: var(--border); }
 
-  .sidebar-foot {
-    padding: 12px 14px;
-    border-top: 1px solid var(--border);
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--muted);
-  }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--amber); flex-shrink: 0; }
   .dot.busy { opacity: 0.45; }
   .foot-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -129,25 +102,35 @@
   .main-col { flex: 1; display: flex; flex-direction: column; min-width: 0; background: var(--bg); }
   .topbar {
     height: 48px;
-    padding: 0 20px;
+    padding: 0 12px;
     border-bottom: 1px solid var(--border);
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
   }
-  .topbar-title {
-    font-size: 13.5px;
-    font-weight: 500;
-    color: var(--text);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  /* Open chats, like browser tabs */
+  .tabs { flex: 0 1 auto; min-width: 0; align-self: stretch; display: flex; align-items: flex-end; gap: 2px; overflow-x: auto; scrollbar-width: none; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab {
+    flex: 0 1 190px; min-width: 92px; height: 36px; padding: 0 6px 0 12px;
+    display: flex; align-items: center; gap: 6px;
+    border: 1px solid transparent; border-bottom: none; border-radius: 8px 8px 0 0;
+    color: var(--muted); font-size: 12.5px; cursor: pointer; user-select: none;
   }
+  .tab:hover { background: var(--surface); color: var(--text); }
+  .tab.active { background: var(--surface-2); border-color: var(--border); color: var(--text); }
+  .tab-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tab-close { background: none; border: none; color: var(--dim); font-size: 14px; line-height: 1; padding: 4px 5px; border-radius: 4px; cursor: pointer; visibility: hidden; }
+  .tab:hover .tab-close, .tab.active .tab-close { visibility: visible; }
+  .tab-close:hover { color: var(--text); background: var(--border); }
+  .tab.writing .tab-title::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 7px; border-radius: 50%; background: var(--amber); vertical-align: 1px; }
+  .tab-new { align-self: center; flex-shrink: 0; font-size: 17px; line-height: 1; padding: 5px 9px; }
   .topbar-right {
+    margin-left: auto;
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 4px;
     font-family: var(--font-mono);
     font-size: 11.5px;
     color: var(--muted);
@@ -165,20 +148,19 @@
   }
   .icon-btn:hover, .icon-btn.open { color: var(--text); border-color: var(--border); background: var(--surface); }
 
-  /* Collapsible Settings Strip */
-  .settings-bar {
-    display: none;
-    padding: 10px 20px;
-    border-bottom: 1px solid var(--border);
-    background: var(--sidebar);
-    gap: 16px;
-    flex-wrap: wrap;
-    align-items: center;
-    font-size: 12px;
-    color: var(--muted);
+  /* Settings panel under its button */
+  .settings-pop {
+    display: none; position: absolute; top: 44px; right: 10px; z-index: 30;
+    width: min(360px, calc(100vw - 20px)); max-height: calc(100vh - 70px); overflow-y: auto;
+    padding: 6px 16px 14px; background: var(--sidebar); border: 1px solid var(--border); border-radius: 11px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); font-size: 13px;
   }
-  .settings-bar.open { display: flex; }
-  .setting-field { display: flex; align-items: center; gap: 6px; }
+  .settings-pop.open { display: block; }
+  .settings-pop h3 { margin: 12px 0 2px; font-size: 11px; font-weight: 500; color: var(--dim); }
+  .setting-field { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 7px 0; }
+  .setting-field.tall { flex-direction: column; align-items: stretch; gap: 6px; }
+  .setting-field small { display: block; margin-top: 1px; font-size: 11.5px; color: var(--dim); }
+  .setting-field .ctrl-pill { min-width: 92px; height: 28px; flex-shrink: 0; }
   .setting-field input[type="number"], .setting-field input[type="text"] {
     background: var(--bg);
     border: 1px solid var(--border);
@@ -397,7 +379,8 @@
     justify-content: space-between;
     gap: 8px;
   }
-  .controls-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .controls { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .controls:first-of-type { flex-shrink: 0; }
   .ctrl-pill {
     height: 26px;
     background: var(--bg);
@@ -414,12 +397,13 @@
   .ctrl-pill:disabled { opacity: 0.4; cursor: not-allowed; }
   .ctrl-pill.active-cool { color: var(--text); border-color: var(--border-focus); }
   .ctrl-pill.active-gpu { color: var(--amber); border-color: #6b5220; }
-  select.ctrl-pill { padding-right: 6px; max-width: 240px; }
+  button.ctrl-pill { flex-shrink: 0; white-space: nowrap; }
+  select.ctrl-pill { padding-right: 6px; max-width: 260px; min-width: 0; }
   .ctrl-pill.active-think { color: var(--text); border-color: var(--border-focus); }
   details.think { margin: 0 0 10px; color: var(--muted); font-size: 13px; }
   details.think summary { cursor: pointer; font-family: var(--font-mono); font-size: 11.5px; user-select: none; }
   details.think .think-body { margin-top: 6px; padding-left: 10px; border-left: 2px solid var(--border); white-space: pre-wrap; }
-  #ctx-select { max-width: 132px; }
+  #ctx-select { max-width: 150px; }
 
   /* Models Modal (Minimal Matte Monochrome) */
   .modal-backdrop {
@@ -570,10 +554,8 @@
     font-family: var(--font-mono);
     font-size: 11px;
     color: var(--dim);
-    text-align: center;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 3px 8px;
   }
-
-  .mobile-only { display: none; }
 
   .nav-shade { display: none; }
   .phone-box { display: flex; gap: 18px; align-items: flex-start; flex-wrap: wrap; }
@@ -593,29 +575,21 @@
     body.nav-open .nav-shade { display: block; position: fixed; inset: 0; z-index: 39; background: rgba(0, 0, 0, 0.6); }
     .chat-item { min-height: 44px; }
     .chat-del { opacity: 1; padding: 8px 10px; }
-    .new-chat { height: 42px; }
     .icon-btn { min-height: 36px; align-items: center; }
-    .topbar-title { flex: 1; }
     .composer-wrap { padding-bottom: calc(8px + env(safe-area-inset-bottom)); }
-    /* One row of controls that scrolls sideways; the model and thinking come first. */
-    .controls-left { flex-wrap: nowrap; overflow-x: auto; min-width: 0; scrollbar-width: none; }
-    .controls-left::-webkit-scrollbar { display: none; }
-    .ctrl-pill { flex-shrink: 0; height: 34px; }
-    #model-select { order: -2; }
-    #btn-think { order: -1; }
+    .ctrl-pill { height: 34px; }
+    .settings-pop .ctrl-pill { height: 34px; }
+    .tab { flex-basis: 130px; height: 40px; }
     .send-btn { width: 38px; height: 38px; }
-    #btn-attach { order: -3; }
     .msg-acts { gap: 6px; }
     .msg-acts button { font-size: 12px; padding: 8px 10px 8px 0; }
     .file-chip button { padding: 6px 8px; }
     .msg-user textarea { font-size: 16px; }
     /* Below 16px iPhones zoom the page when a field gets the focus. */
     .composer textarea, .modal-input, .setting-field input { font-size: 16px; }
-    .mobile-only { display: inline-flex; }
     .scroll-area, .composer-wrap { padding-left: 14px; padding-right: 14px; }
-    .topbar { padding: 0 12px; gap: 8px; }
-    #hw-whisper { display: none; }
-    select.ctrl-pill { max-width: 170px; }
+    .topbar { padding: 0 6px; gap: 4px; }
+    body.nav-closed aside { display: flex; }
   }
 </style>
 </head>
@@ -634,35 +608,38 @@
     </div>
     <span class="brand-ver" id="brand-ver">0.9</span>
   </div>
-  <div class="new-chat-wrap">
-    <button class="new-chat" id="btn-new">+ New chat</button>
-  </div>
   <div class="chat-list" id="chat-list"></div>
-  <div class="sidebar-foot">
-    <span class="dot" id="status-dot"></span>
-    <span class="foot-text" id="sidebar-model">Loading model...</span>
-  </div>
 </aside>
 
 <div class="nav-shade" id="nav-shade"></div>
 
 <div class="main-col">
-  <div class="topbar">
-    <button class="icon-btn mobile-only" id="btn-nav" aria-label="Chats">
+  <div class="topbar" style="position:relative">
+    <button class="icon-btn" id="btn-nav" title="Show or hide the list of chats" aria-label="Chats">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
     </button>
-    <div class="topbar-title" id="chat-title">New chat</div>
+    <div class="tabs" id="tabs" role="tablist"></div>
+    <button class="icon-btn tab-new" id="btn-new" title="New chat (Alt+N)" aria-label="New chat">+</button>
     <div class="topbar-right">
-      <span id="hw-whisper">offline</span>
-      <button class="icon-btn mobile-only" id="btn-new-mobile">+ New</button>
-      <button class="icon-btn local-only" id="btn-phone" title="Use BeeBit from your phone on the same Wi-Fi">phone</button>
-      <button class="icon-btn" id="btn-settings">params</button>
+      <button class="icon-btn local-only" id="btn-phone" title="Use BeeBit from your phone on the same Wi-Fi">Phone</button>
+      <button class="icon-btn" id="btn-settings">Settings</button>
     </div>
-  </div>
-  <div class="settings-bar" id="settings-bar">
-    <label class="setting-field">temp <input type="number" id="in-temp" min="0" max="2" step="0.1" value="0.7" style="width:62px"></label>
-    <label class="setting-field">max tokens <input type="number" id="in-max" min="16" max="4096" step="32" value="512" style="width:74px"></label>
-    <label class="setting-field" style="flex:1;min-width:200px">system <input type="text" id="in-sys" placeholder="Optional system prompt..." style="width:100%"></label>
+    <div class="settings-pop" id="settings-pop">
+      <h3>Answer</h3>
+      <label class="setting-field"><span>Temperature<small>0 gives the same answer every time</small></span>
+        <input type="number" id="in-temp" min="0" max="2" step="0.1" value="0.7" style="width:74px"></label>
+      <label class="setting-field"><span>Longest answer<small>in tokens, about 3/4 of a word each</small></span>
+        <input type="number" id="in-max" min="16" max="4096" step="32" value="512" style="width:74px"></label>
+      <label class="setting-field tall"><span>Instructions<small>sent before every chat</small></span>
+        <input type="text" id="in-sys" placeholder="For example: answer in short sentences"></label>
+      <h3>Computer</h3>
+      <label class="setting-field"><span>Memory of the chat<small>longer uses more RAM</small></span>
+        <select class="ctrl-pill" id="ctx-select"></select></label>
+      <div class="setting-field"><span>Runs on</span>
+        <button class="ctrl-pill" id="btn-gpu">CPU</button></div>
+      <div class="setting-field"><span>Power<small>less heat, slower answers</small></span>
+        <button class="ctrl-pill" id="btn-thermal">Full</button></div>
+    </div>
   </div>
   <div class="scroll-area" id="scroll">
     <div class="thread" id="thread"></div>
@@ -674,24 +651,21 @@
       <textarea id="input" rows="1" placeholder="Ask anything..."></textarea>
       <div class="composer-bar">
         <input type="file" id="in-file" multiple hidden>
-        <div class="controls-left">
+        <div class="controls">
           <button class="ctrl-pill" id="btn-attach" title="Attach text or code files to the question">+ File</button>
-          <select class="ctrl-pill" id="model-select" title="Switch local GGUF model"></select>
-          <button class="ctrl-pill" id="btn-models" title="Open local .gguf file or download from HuggingFace / URL">+ Models</button>
-          <button class="ctrl-pill" id="btn-gpu" title="Toggle CPU vs OpenCL GPU backend">CPU</button>
-          <button class="ctrl-pill" id="btn-thermal" title="Cycle CPU thermal profile (Performance / Balanced / Cool)">Perf</button>
-          <select class="ctrl-pill" id="ctx-select" title="Context length: how much of the chat the model remembers. Longer uses more RAM."></select>
-          <button class="ctrl-pill" id="btn-temp-quick" title="Toggle sampled (0.7) vs greedy (0.0)">t=0.7</button>
-          <button class="ctrl-pill" id="btn-think" title="Thinking models (Qwen3, DeepSeek-R1): think before answering (slower, better at hard questions) or answer at once">think: off</button>
+          <button class="ctrl-pill" id="btn-think" title="Thinking models (Qwen3, DeepSeek-R1): think before answering (slower, better at hard questions) or answer at once">Think: off</button>
         </div>
+        <div class="controls">
+        <select class="ctrl-pill" id="model-select" title="Model"></select>
         <button class="send-btn" id="btn-send" title="Send (Enter)">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
             <line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>
           </svg>
         </button>
+        </div>
       </div>
     </div>
-    <div class="telemetry-foot" id="telemetry-foot">Ready · offline</div>
+    <div class="telemetry-foot"><span class="dot" id="status-dot"></span><span id="model-line">Loading model...</span><span id="telemetry-foot"></span></div>
   </div>
 </div>
 
@@ -823,6 +797,8 @@ function askForKey() {
 }
 
 const STORAGE_KEY = 'beebit_chats_v1';
+const TABS_KEY = 'beebit_tabs_v1';
+const MORE_MODELS = '__more__';
 const state = {
   status: null,
   chats: [],
@@ -831,16 +807,18 @@ const state = {
   abortCtrl: null,
   lastStats: null,
   files: [], // attached to the question being written: { name, text }
+  tabs: [],  // ids of the open chats, in order
+  parked: new Map(), // chat id -> { text, files, scroll } of a tab that is not in front
+  live: null, // the reply being written: { chat, msg, node, paint }
 };
 
 const elList = document.getElementById('chat-list');
 const elThread = document.getElementById('thread');
 const elScroll = document.getElementById('scroll');
-const elTitle = document.getElementById('chat-title');
+const elTabs = document.getElementById('tabs');
 const elInput = document.getElementById('input');
 const elSend = document.getElementById('btn-send');
 const elModelSel = document.getElementById('model-select');
-const elModelsBtn = document.getElementById('btn-models');
 const elGpuBtn = document.getElementById('btn-gpu');
 const elThermal = document.getElementById('btn-thermal');
 const elCtx = document.getElementById('ctx-select');
@@ -858,14 +836,12 @@ const elPullFill = document.getElementById('pull-fill');
 const elPullSub = document.getElementById('pull-sub');
 const elPullLoad = document.getElementById('btn-pull-load');
 const elCatalogList = document.getElementById('catalog-list');
-const elTempQuick = document.getElementById('btn-temp-quick');
 const elThink = document.getElementById('btn-think');
 const elInTemp = document.getElementById('in-temp');
 const elInMax = document.getElementById('in-max');
 const elInSys = document.getElementById('in-sys');
 const elFoot = document.getElementById('telemetry-foot');
-const elWhisper = document.getElementById('hw-whisper');
-const elSideModel = document.getElementById('sidebar-model');
+const elSideModel = document.getElementById('model-line');
 const elDot = document.getElementById('status-dot');
 
 function fmtMem(mb) {
@@ -1154,15 +1130,24 @@ function closeNav() { document.body.classList.remove('nav-open'); }
 function focusInput() { if (!onTouch) elInput.focus(); }
 
 function loadChats() {
+  let saved = null;
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) state.chats = JSON.parse(raw);
+    saved = JSON.parse(localStorage.getItem(TABS_KEY));
   } catch (_) {}
   if (!Array.isArray(state.chats) || state.chats.length === 0) {
-    createChat(false);
-  } else {
-    state.activeId = state.chats[0].id;
+    state.chats = [];
+    newChat();
+    return;
   }
+  const known = id => state.chats.some(c => c.id === id);
+  if (saved && Array.isArray(saved.open)) state.tabs = saved.open.filter(known);
+  if (!state.tabs.length) state.tabs = [state.chats[0].id];
+  state.activeId = saved && state.tabs.includes(saved.active) ? saved.active : state.tabs[0];
+}
+function saveTabs() {
+  try { localStorage.setItem(TABS_KEY, JSON.stringify({ open: state.tabs, active: state.activeId })); } catch (_) {}
 }
 function saveChats() {
   try {
@@ -1174,36 +1159,79 @@ function saveChats() {
 function activeChat() {
   return state.chats.find(c => c.id === state.activeId) || state.chats[0];
 }
-function createChat(render = true) {
+function newChat() {
   const c = { id: 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6), title: 'New chat', messages: [] };
   state.chats.unshift(c);
+  state.tabs.push(c.id);
   state.activeId = c.id;
   saveChats();
-  if (render) { closeNav(); renderSidebar(); renderThread(); focusInput(); }
+  saveTabs();
+}
+// An unused chat is taken before another one is made.
+function openNewChat() {
+  const empty = state.chats.find(c => !c.messages.length);
+  if (empty) return openChat(empty.id);
+  parkTab();
+  newChat();
+  showTab();
+}
+function openChat(id) {
+  if (id === state.activeId) { closeNav(); focusInput(); return; }
+  parkTab();
+  if (!state.tabs.includes(id)) state.tabs.push(id);
+  state.activeId = id;
+  showTab();
+}
+// A tab keeps its unsent question, files and scroll position while another one is in front.
+function parkTab() {
+  state.parked.set(state.activeId, { text: elInput.value, files: state.files, scroll: elScroll.scrollTop });
+}
+function showTab() {
+  const p = state.parked.get(state.activeId);
+  state.parked.delete(state.activeId);
+  elInput.value = p ? p.text : '';
+  state.files = p ? p.files : [];
+  fitInput();
+  syncFiles();
+  saveTabs();
+  closeNav();
+  renderSidebar();
+  renderThread();
+  if (p) elScroll.scrollTop = p.scroll;
+  syncSend();
+  focusInput();
+}
+// Closing a tab keeps the chat in the list; an unused chat is dropped.
+function closeTab(id) {
+  const chat = state.chats.find(c => c.id === id);
+  if (chat && !chat.messages.length) state.chats = state.chats.filter(c => c !== chat);
+  leaveTab(id);
+}
+function leaveTab(id) {
+  if (state.live && state.live.chat.id === id && state.abortCtrl) state.abortCtrl.abort();
+  const at = state.tabs.indexOf(id);
+  if (at >= 0) state.tabs.splice(at, 1);
+  state.parked.delete(id);
+  const wasActive = state.activeId === id;
+  if (!state.tabs.length) newChat();
+  else if (wasActive) state.activeId = state.tabs[Math.min(Math.max(at, 0), state.tabs.length - 1)];
+  saveChats();
+  if (wasActive) showTab();
+  else { saveTabs(); renderSidebar(); }
 }
 function deleteChat(id, ev) {
   ev.stopPropagation();
-  if (state.streaming && state.activeId === id && state.abortCtrl) state.abortCtrl.abort();
   state.chats = state.chats.filter(c => c.id !== id);
-  if (state.chats.length === 0) createChat(false);
-  if (state.activeId === id) state.activeId = state.chats[0].id;
-  saveChats();
-  renderSidebar();
-  renderThread();
+  leaveTab(id);
 }
 
 function renderSidebar() {
+  renderTabs();
   elList.innerHTML = '';
   for (const c of state.chats) {
     const div = document.createElement('div');
     div.className = 'chat-item' + (c.id === state.activeId ? ' active' : '');
-    div.onclick = () => {
-      if (state.streaming && state.activeId !== c.id && state.abortCtrl) state.abortCtrl.abort();
-      state.activeId = c.id;
-      closeNav();
-      renderSidebar();
-      renderThread();
-    };
+    div.onclick = () => openChat(c.id);
     const t = document.createElement('span');
     t.className = 'chat-item-title';
     t.textContent = c.title || 'New chat';
@@ -1216,6 +1244,30 @@ function renderSidebar() {
     div.appendChild(d);
     elList.appendChild(div);
   }
+}
+function renderTabs() {
+  elTabs.replaceChildren(...state.tabs.map(id => {
+    const c = state.chats.find(x => x.id === id);
+    const tab = document.createElement('div');
+    tab.className = 'tab' + (id === state.activeId ? ' active' : '') + (state.live && state.live.chat.id === id ? ' writing' : '');
+    tab.setAttribute('role', 'tab');
+    tab.title = c.title;
+    const name = document.createElement('span');
+    name.className = 'tab-title';
+    name.textContent = c.title || 'New chat';
+    const x = document.createElement('button');
+    x.className = 'tab-close';
+    x.textContent = '×';
+    x.title = 'Close tab (Alt+W). The chat stays in the list.';
+    x.onclick = (e) => { e.stopPropagation(); closeTab(id); };
+    tab.append(name, x);
+    tab.onclick = () => { if (id !== state.activeId) openChat(id); };
+    tab.onmousedown = (e) => { if (e.button === 1) e.preventDefault(); };
+    tab.onauxclick = (e) => { if (e.button === 1) closeTab(id); };
+    return tab;
+  }));
+  const front = elTabs.querySelector('.active');
+  if (front) front.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 
 // Under a reply: writing speed, wait for the first word, RAM. The technical numbers are in the
@@ -1238,7 +1290,6 @@ function formatStatsLine(s) {
 
 function renderThread() {
   const c = activeChat();
-  elTitle.textContent = c.title || 'New chat';
   elThread.innerHTML = '';
   if (!c.messages.length) {
     const m = state.status ? `${shortModelName(state.status.model)} · ${fmtMem(state.status.rss_mb)} RAM · ${state.status.backend}` : 'local offline inference';
@@ -1262,6 +1313,9 @@ function renderThread() {
       if (last) acts.push(['Get a reply', () => runReply(c)]);
       box.appendChild(messageButtons(acts));
       elThread.appendChild(box);
+    } else if (state.live && state.live.msg === m) {
+      elThread.appendChild(state.live.node);
+      state.live.paint();
     } else {
       const a = document.createElement('div');
       a.className = 'msg-assistant';
@@ -1348,9 +1402,8 @@ function updateStatusUI(st) {
   document.getElementById('brand-ver').textContent = st.version || '0.9';
   const short = shortModelName(st.model);
   elSideModel.textContent = `${short} · ${fmtMem(st.model_file_mb)}`;
-  elWhisper.textContent = `${st.backend} · ${fmtMem(st.rss_mb)} RAM · ctx ${st.ctx_len}`;
   renderCtxOptions(st);
-  const tMap = { performance: 'Perf', balanced: 'Balanced', cool: 'Cool' };
+  const tMap = { performance: 'Full', balanced: 'Balanced', cool: 'Cool' };
   elThermal.textContent = tMap[st.thermal] || st.thermal;
   elThermal.classList.toggle('active-cool', st.thermal === 'cool');
   if (elGpuBtn) {
@@ -1376,7 +1429,7 @@ function updateFooter() {
   if (s && s.tok_s > 0) parts.push(`${s.tok_s.toFixed(1)} tok/s`);
   if (st) {
     parts.push(`${fmtMem((s && s.rss_mb) || st.rss_mb)} RAM`);
-    parts.push(`${fmtMem(st.model_file_mb)} disk`);
+    parts.push(st.backend, `ctx ${fmtCtx(st.ctx_len)}`);
   }
   parts.push('offline');
   elFoot.textContent = parts.join(' · ');
@@ -1432,6 +1485,7 @@ function fillModelSelect(models, current) {
     }
     elModelSel.appendChild(og);
   }
+  elModelSel.appendChild(new Option('+ Get more models...', MORE_MODELS));
 }
 
 async function refreshServer() {
@@ -1439,7 +1493,6 @@ async function refreshServer() {
     const [stR, tgR] = await Promise.all([api('/api/beebit/status'), api('/api/tags')]);
     if (stR.status === 401 || tgR.status === 401) {
       elSideModel.textContent = 'Not connected';
-      elWhisper.textContent = 'code needed';
       return;
     }
     if (!stR.ok || !tgR.ok) {
@@ -1460,6 +1513,11 @@ async function refreshServer() {
 
 elModelSel.addEventListener('change', async () => {
   const chosen = elModelSel.value;
+  if (chosen === MORE_MODELS) {
+    elModelSel.value = (state.status && state.status.model) || '';
+    openModelsModal();
+    return;
+  }
   if (!chosen || state.streaming) return;
   elDot.classList.add('busy');
   elSideModel.textContent = `Loading ${shortModelName(chosen)}...`;
@@ -1505,7 +1563,7 @@ function renderCtxOptions(st) {
     const mb = perK * n / 1024;
     const opt = document.createElement('option');
     opt.value = n;
-    opt.textContent = `ctx ${fmtCtx(n)} · ${fmtMem(mb)}`;
+    opt.textContent = `${fmtCtx(n)} · ${fmtMem(mb)}`;
     if (st.ram_free_mb && mb > room && n !== st.ctx_len) {
       opt.disabled = true;
       opt.textContent += ' · no RAM';
@@ -1857,7 +1915,6 @@ function closeModelsModal() {
   elModal.classList.remove('open');
 }
 
-elModelsBtn.addEventListener('click', openModelsModal);
 elModalClose.addEventListener('click', closeModelsModal);
 elModal.addEventListener('click', (e) => { if (e.target === elModal) closeModelsModal(); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && elModal.classList.contains('open')) closeModelsModal(); });
@@ -1889,18 +1946,11 @@ elBrowseBtn.addEventListener('click', async () => {
   }
 });
 
-function syncTempBtn() {
-  let v = parseFloat(elInTemp.value || '0');
-  if (!Number.isFinite(v)) v = 0;
-  v = Math.min(2, Math.max(0, v));
-  elTempQuick.textContent = 't=' + v.toFixed(1);
-}
-elInTemp.addEventListener('input', syncTempBtn);
 function thinkOn() {
   try { return localStorage.getItem('beebit_think') === 'on'; } catch (_) { return false; }
 }
 function syncThinkBtn() {
-  elThink.textContent = 'think: ' + (thinkOn() ? 'on' : 'off');
+  elThink.textContent = 'Think: ' + (thinkOn() ? 'on' : 'off');
   elThink.classList.toggle('active-think', thinkOn());
 }
 elThink.addEventListener('click', () => {
@@ -1908,25 +1958,34 @@ elThink.addEventListener('click', () => {
   syncThinkBtn();
 });
 syncThinkBtn();
-elTempQuick.addEventListener('click', () => {
-  const cur = parseFloat(elInTemp.value || '0') || 0;
-  elInTemp.value = cur > 0 ? '0.0' : '0.7';
-  syncTempBtn();
+const elSetBtn = document.getElementById('btn-settings');
+const elSetPop = document.getElementById('settings-pop');
+function toggleSettings(on) {
+  elSetPop.classList.toggle('open', on);
+  elSetBtn.classList.toggle('open', on);
+}
+elSetBtn.addEventListener('click', () => toggleSettings(!elSetPop.classList.contains('open')));
+document.addEventListener('pointerdown', (e) => {
+  if (!elSetPop.contains(e.target) && !elSetBtn.contains(e.target)) toggleSettings(false);
+});
+document.getElementById('btn-new').addEventListener('click', openNewChat);
+// Alt, because browsers keep Ctrl+T, Ctrl+W and Ctrl+Tab for their own tabs.
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') toggleSettings(false);
+  if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  const digit = /^Digit([1-9])$/.exec(e.code);
+  if (e.code === 'KeyN') openNewChat();
+  else if (e.code === 'KeyW') closeTab(state.activeId);
+  else if (digit) { const id = state.tabs[digit[1] - 1]; if (id && id !== state.activeId) openChat(id); }
+  else return;
+  e.preventDefault();
 });
 
-document.getElementById('btn-settings').addEventListener('click', (e) => {
-  const bar = document.getElementById('settings-bar');
-  bar.classList.toggle('open');
-  e.currentTarget.classList.toggle('open');
-});
-document.getElementById('btn-new').addEventListener('click', () => { if (!state.streaming) createChat(true); });
-const elNewMobile = document.getElementById('btn-new-mobile');
-if (elNewMobile) elNewMobile.addEventListener('click', () => { if (!state.streaming) createChat(true); });
-
-elInput.addEventListener('input', () => {
+function fitInput() {
   elInput.style.height = 'auto';
   elInput.style.height = Math.min(elInput.scrollHeight, 180) + 'px';
-});
+}
+elInput.addEventListener('input', fitInput);
 elInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !onTouch) { e.preventDefault(); sendOrStop(); }
 });
@@ -1937,10 +1996,15 @@ function setStreamingUI(on) {
   document.body.classList.toggle('streaming', on);
   elDot.classList.toggle('busy', on);
   elModelSel.disabled = on;
-  elModelsBtn.disabled = on;
   elThermal.disabled = on;
   elCtx.disabled = on;
   if (elGpuBtn) elGpuBtn.disabled = on || !(state.status && state.status.gpu_available);
+  syncSend();
+  renderTabs();
+}
+// The send button stops the reply only in the chat that is being written.
+function syncSend() {
+  const on = !!state.live && state.live.chat.id === state.activeId;
   elSend.classList.toggle('stop', on);
   elSend.title = on ? 'Stop generation' : 'Send (Enter)';
   elSend.innerHTML = on
@@ -2044,7 +2108,8 @@ function setTitle(chat, text, files) {
 
 async function sendOrStop() {
   if (state.streaming) {
-    if (state.abortCtrl) state.abortCtrl.abort();
+    if (state.live.chat.id !== state.activeId) showNote(`A reply is being written in "${state.live.chat.title}". Send this when it ends, or stop it there.`);
+    else if (state.abortCtrl) state.abortCtrl.abort();
     return;
   }
   const text = elInput.value.trim();
@@ -2084,6 +2149,22 @@ async function runReply(chat, old) {
   activeNode.innerHTML = '';
   activeNode.appendChild(bodyWrap);
   activeNode.appendChild(metaWrap);
+  // Formatting a long reply again for every token would take time from the model, so it is drawn at
+  // most 25 times a second, less often when it is slow to draw, and not at all behind another tab.
+  let drawTimer = 0;
+  let drawCost = 0;
+  const paint = () => {
+    drawTimer = 0;
+    const t0 = performance.now();
+    const follow = elScroll.scrollHeight - elScroll.scrollTop - elScroll.clientHeight < 80;
+    bodyWrap.innerHTML = renderMarkdown(assistantMsg.content);
+    if (follow && activeNode.isConnected) elScroll.scrollTop = elScroll.scrollHeight;
+    drawCost = performance.now() - t0;
+  };
+  const paintSoon = () => {
+    if (!drawTimer && activeNode.isConnected) drawTimer = setTimeout(paint, Math.max(40, drawCost * 10));
+  };
+  state.live = { chat, msg: assistantMsg, node: activeNode, paint };
 
   const payloadMsgs = [];
   const sysPrompt = elInSys.value.trim();
@@ -2152,30 +2233,30 @@ async function runReply(chat, old) {
             if (delta) {
               assistantMsg.content += delta;
               streamedTokens += 1;
-              bodyWrap.innerHTML = renderMarkdown(assistantMsg.content);
+              paintSoon();
               const liveRate = streamedTokens / Math.max((performance.now() - tStart) / 1000, 0.05);
               metaWrap.textContent = `${streamedTokens} tok · ~${liveRate.toFixed(1)} tok/s`;
-              elScroll.scrollTop = elScroll.scrollHeight;
             }
             if (obj.beebit_stats) {
               assistantMsg.stats = obj.beebit_stats;
               state.lastStats = obj.beebit_stats;
               metaWrap.innerHTML = formatStatsLine(obj.beebit_stats);
-              if (state.status && obj.beebit_stats.rss_mb > 0) {
-                state.status.rss_mb = obj.beebit_stats.rss_mb;
-                elWhisper.textContent = `${state.status.backend} · ${fmtMem(state.status.rss_mb)} RAM · ctx ${state.status.ctx_len}`;
-              }
               updateFooter();
             }
           } catch (_) {}
         }
       }
     }
+    clearTimeout(drawTimer);
+    paint();
     if (resp.ok && !stripThink(assistantMsg.content).trim()) {
       bodyWrap.innerHTML = renderMarkdown(assistantMsg.content) + emptyReplyNote(assistantMsg.content);
     }
   } catch (err) {
+    clearTimeout(drawTimer);
+    state.live = null;
     if (err.name === 'AbortError') {
+      if (assistantMsg.content) paint();
       if (!assistantMsg.content) {
         putBack();
       } else {
@@ -2190,15 +2271,22 @@ async function runReply(chat, old) {
     }
   } finally {
     if (metaWrap.textContent === 'working…') metaWrap.textContent = '';
+    state.live = null;
     setStreamingUI(false);
     state.abortCtrl = null;
     if (activeNode.isConnected) activeNode.appendChild(regenerateButton(chat, assistantMsg));
     saveChats();
-    focusInput();
+    if (activeNode.isConnected) focusInput();
   }
 }
 
-document.getElementById('btn-nav').addEventListener('click', () => document.body.classList.toggle('nav-open'));
+// On a phone the list slides in; on a wide screen it is shown or hidden for good.
+document.getElementById('btn-nav').addEventListener('click', () => {
+  if (matchMedia('(max-width: 720px)').matches) { document.body.classList.toggle('nav-open'); return; }
+  const closed = document.body.classList.toggle('nav-closed');
+  try { localStorage.setItem('beebit_nav', closed ? 'closed' : 'open'); } catch (_) {}
+});
+try { document.body.classList.toggle('nav-closed', localStorage.getItem('beebit_nav') === 'closed'); } catch (_) {}
 document.getElementById('nav-shade').addEventListener('click', closeNav);
 if (!isLocal) document.querySelectorAll('.local-only').forEach(el => { el.style.display = 'none'; });
 

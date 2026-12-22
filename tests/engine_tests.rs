@@ -4187,6 +4187,7 @@ fn test_v090_models_dir_resolution_icon_and_web_ui_sanitizer() {
     assert!(!html.contains("[^&quot;"), "Broken char-class regex must not exist in web_ui.html");
     assert!(html.contains("link rel=\"icon\" type=\"image/svg+xml\""));
     assert!(html.contains("btn-attach") && html.contains("function regenerateButton") && html.contains("function editQuestion"));
+    assert!(html.contains("function closeTab") && html.contains("settings-pop"));
     assert!(html.contains("btn-browse-file") && html.contains("btn-gpu") && html.contains("/api/beebit/hf"));
 
     // 4. HuggingFace repo ID normalizer & tree JSON parser (offline deterministic)

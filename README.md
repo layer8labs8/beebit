@@ -47,7 +47,7 @@ These are on `main` and will be in the next release; until then, [build from sou
 - **Faster long chats:** after 4096 tokens Mistral-7B writes at 3.2 tokens/s instead of 2.0, Ministral-3-3B at 5.6 instead of 3.0.
 - **Copied text comes faster:** when a reply repeats text from the chat (editing code, quoting), BeeBit checks several tokens in one step, only where it measures that this pays on your computer. The text stays the same.
 - **From your phone:** scan a QR code and chat with the computer's models in the phone's browser.
-- **Web UI:** regenerate a reply, edit a sent question, attach text and code files; tables, nested lists, links and quotes in replies; a models dialog that lists the supported families and searches HuggingFace.
+- **Web UI:** chat tabs, regenerate a reply, edit a sent question, attach text and code files; tables, nested lists, links and quotes in replies; a models dialog that lists the supported families and searches HuggingFace.
 
 Full list in [CHANGELOG.md](CHANGELOG.md).
 
@@ -176,7 +176,7 @@ beebit bench path/to/model.gguf -p 512 -n 128
 
 - **`beebit app [model]`** — Frameless native desktop window with:
   - **Live hardware telemetry:** real prefill (`pp`), decode (`tg/s`), `ttft`, token count, Radix KV cache hits, and real OS process RSS (`WorkingSetSize` on Windows, `VmRSS` on Linux, `task_info(MACH_TASK_BASIC_INFO)` on macOS).
-  - **`+ Models` manager:** native OS `.gguf` file dialog (`comdlg32.dll` / `osascript` / `zenity`), HuggingFace repo ID search (`owner/repo`), direct `https://...gguf` URL download with live progress bar, and 1-click SHA-256 verified catalog.
+  - **Models dialog** ("Get more models" in the model list): native OS `.gguf` file dialog (`comdlg32.dll` / `osascript` / `zenity`), HuggingFace repo ID search (`owner/repo`), direct `https://...gguf` URL download with live progress bar, and 1-click SHA-256 verified catalog.
   - **1-click `CPU / GPU` toggle** (offloads all layers to OpenCL VRAM or returns to CPU live).
 - **From your phone** — press `phone` in the app (or start with `--phone`), scan the QR code, and chat in the phone's browser. The phone must be on the same Wi-Fi.
   - Models, files and the work stay on the computer. On the phone you pick a model, start chats and stop replies; those chats are kept on the phone, not synced.
@@ -213,7 +213,7 @@ Run `beebit pull --list` to view built-in SHA-256 verified short names:
 - **Mixture-of-experts:** Qwen3-30B-A3B, Qwen3.5-35B-A3B, Qwen3.6-35B-A3B, Ornith 1.5 35B-A3B, Gemma 4 26B-A4B, Qwen1.5-MoE-A2.7B.
 - **Formats, on their original bits:** `Q2_K`, `Q3_K`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q5_1`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ2_XXS` to `IQ4_XS`, `IQ4_NL`, `I2_S`, and files that mix them (Unsloth "UD"). `F16`, `BF16` and `F32` are packed to 8 bits when loaded.
 - **Not supported yet:** Gemma 2, Phi-3, DeepSeek V2/V3, gpt-oss, Mamba, RWKV, vision files, GGUF files split into parts, `IQ1`, `TQ1_0`, `TQ2_0`.
-- **Context length:** default `2048` tokens; change it with `-c 8192` (`run`, `serve`, `app`, `tui`), from the `ctx` picker in the web UI (shows the RAM each size needs), or per request with `options.num_ctx` on `/api/*`. BeeBit caps it at the model's trained length and at what fits in free RAM, and says so. `--kv-type q8` (or `BEEBIT_KV_TYPE=q8`) stores the context memory as int8 instead of f16: about 44% less RAM for the same context (Qwen3-0.6B at 4096 tokens: 448 → 252 MiB). CPU only; with GPU layers it stays f16.
+- **Context length:** default `2048` tokens; change it with `-c 8192` (`run`, `serve`, `app`, `tui`), from Settings in the web UI (shows the RAM each size needs), or per request with `options.num_ctx` on `/api/*`. BeeBit caps it at the model's trained length and at what fits in free RAM, and says so. `--kv-type q8` (or `BEEBIT_KV_TYPE=q8`) stores the context memory as int8 instead of f16: about 44% less RAM for the same context (Qwen3-0.6B at 4096 tokens: 448 → 252 MiB). CPU only; with GPU layers it stays f16.
 - **Where models live:** downloads go to `C:\Users\<you>\.beebit\models` (`~/.beebit/models` on Linux/macOS), the same folder whichever way BeeBit is started. Portable mode: put a `models` folder next to `beebit.exe` (e.g. on a USB stick) and BeeBit uses it. Models can be named with or without `.gguf`.
 - **Model search order:** explicit path → `--models-dir` → `BEEBIT_MODELS_DIR` → `models` next to the exe → `~/.beebit/models` → `D:\models` (Windows) → `.\models`. Files that are not GGUF models are skipped.
 

@@ -935,6 +935,17 @@ fn serve_connection(mut stream: TcpStream, shared: Arc<Server>, phone_code: Opti
         }
     };
 
+    // A phone chats with the model that runs on the computer. Everything that would change the
+    // model, its context, the downloads or the power stays with the computer.
+    let from_phone = phone_code.is_some();
+    let phone_may = matches!(
+        (method, path),
+        ("GET", "/api/version" | "/api/beebit/status" | "/api/tags" | "/v1/models") | ("POST", "/v1/chat/completions")
+    );
+    if from_phone && !is_public_ui && !phone_may {
+        return write_json_error(&mut stream, "403 Forbidden", "Only allowed on the computer itself", cors_ref);
+    }
+
     match (method, path) {
         ("HEAD", "/") => write_response(&mut stream, "200 OK", "text/plain", "", cors_ref),
         ("GET", "/") | ("GET", "/index.html") => {
@@ -945,7 +956,10 @@ fn serve_connection(mut stream: TcpStream, shared: Arc<Server>, phone_code: Opti
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }
         ("GET", "/api/beebit/status") => {
-            let json = format_status_json(&shared.info());
+            let mut json = format_status_json(&shared.info());
+            if from_phone {
+                json.insert_str(1, "\"phone\":true,");
+            }
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }
         ("POST", "/api/beebit/thermal") => {
@@ -1132,7 +1146,7 @@ fn serve_connection(mut stream: TcpStream, shared: Arc<Server>, phone_code: Opti
             handle_embeddings(&mut stream, body_str, shared, cors_ref, EmbedApi::OllamaLegacy)
         }
         ("POST", "/v1/chat/completions") => {
-            handle_openai_chat(&mut stream, body_str, shared, cors_ref)
+            handle_openai_chat(&mut stream, body_str, shared, cors_ref, from_phone)
         }
         ("POST", "/v1/completions") => {
             handle_openai_completion(&mut stream, body_str, shared, cors_ref)
@@ -2457,11 +2471,13 @@ fn parse_sampling_from_json(body: &str, defaults: &SamplingParams) -> SamplingPa
     p
 }
 
+/// With `keep_model` (a phone asks) the loaded model answers, whatever model the request names.
 fn handle_openai_chat(
     stream: &mut TcpStream,
     body: &str,
     shared: Arc<Server>,
     cors_origin: Option<&str>,
+    keep_model: bool,
 ) -> std::io::Result<()> {
     if !validate_json_object(body) {
         return write_json_error(stream, "400 Bad Request", "Invalid JSON request body", cors_origin);
@@ -2469,7 +2485,7 @@ fn handle_openai_chat(
     let want_stream = json_get_bool(body, "stream").unwrap_or(false);
     let max_tokens = json_get_usize(body, "max_tokens")
         .or_else(|| json_get_usize(body, "max_completion_tokens"));
-    let req_model = json_get_string(body, "model");
+    let req_model = json_get_string(body, "model").filter(|_| !keep_model);
     let messages = parse_openai_messages(body);
     let messages = if messages.is_empty() {
         match json_get_string(body, "prompt") {

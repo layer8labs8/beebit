@@ -3988,7 +3988,16 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
         ("GET", "/api/tags", "Authorization: Bearer testcodeabce\r\n", "", "401"),
         ("POST", "/api/beebit/thermal", "", r#"{"profile":"balanced"}"#, "401"),
         ("GET", "/api/tags", code, "", "200"),
-        ("POST", "/api/beebit/thermal", code, r#"{"profile":"balanced"}"#, "200"),
+        ("GET", "/api/beebit/status", code, "", "200"),
+        // A phone chats with the running model. It does not change the model, context or power.
+        ("POST", "/api/beebit/thermal", code, r#"{"profile":"balanced"}"#, "403"),
+        ("POST", "/api/beebit/select", code, r#"{"model":"other"}"#, "403"),
+        ("POST", "/api/beebit/context", code, r#"{"ctx":8192}"#, "403"),
+        ("POST", "/api/beebit/gpu", code, r#"{"on":true}"#, "403"),
+        ("POST", "/api/beebit/pull", code, r#"{"spec":"qwen3-0.6b"}"#, "403"),
+        ("GET", "/api/beebit/catalog", code, "", "403"),
+        ("POST", "/api/chat", code, r#"{"model":"other","options":{"num_ctx":8192},"messages":[]}"#, "403"),
+        ("POST", "/mcp", code, "{}", "403"),
         // Only the computer itself sees the code, switches phone access or opens the file dialog.
         ("GET", "/api/beebit/phone", code, "", "403"),
         ("POST", "/api/beebit/phone", code, r#"{"action":"off"}"#, "403"),
@@ -3997,6 +4006,8 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
         let r = from_phone(method, path, headers, body);
         assert!(r.starts_with(&format!("HTTP/1.1 {want}")), "phone {method} {path}: want {want}, got {r}");
     }
+    assert!(from_phone("GET", "/api/beebit/status", code, "").contains("{\"phone\":true,"));
+    assert!(!send_http("GET /api/beebit/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").contains("\"phone\""));
     let r = from_phone("GET", "/api/tags", &format!("{code}Origin: https://evil.example\r\n"), "");
     assert!(r.starts_with("HTTP/1.1 403"), "foreign page through the phone listener: {r}");
     let r_local = send_http("GET /api/beebit/phone HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");

@@ -158,6 +158,8 @@
   .settings-pop.open { display: block; }
   .settings-pop h3 { margin: 12px 0 2px; font-size: 11px; font-weight: 500; color: var(--dim); }
   .setting-field { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 7px 0; }
+  .phone-only, .on-phone .pc-only { display: none; }
+  .on-phone .phone-only { display: block; margin-top: 12px; font-size: 12px; color: var(--dim); }
   .setting-field.tall { flex-direction: column; align-items: stretch; gap: 6px; }
   .setting-field small { display: block; margin-top: 1px; font-size: 11.5px; color: var(--dim); }
   .setting-field .ctrl-pill { min-width: 92px; height: 28px; flex-shrink: 0; }
@@ -632,6 +634,8 @@
         <input type="number" id="in-max" min="16" max="4096" step="32" value="512" style="width:74px"></label>
       <label class="setting-field tall"><span>Instructions<small>sent before every chat</small></span>
         <input type="text" id="in-sys" placeholder="For example: answer in short sentences"></label>
+      <div class="phone-only">The model, its memory and the power are set on the computer.</div>
+      <div class="pc-only">
       <h3>Computer</h3>
       <label class="setting-field"><span>Memory of the chat<small>longer uses more RAM</small></span>
         <select class="ctrl-pill" id="ctx-select"></select></label>
@@ -639,6 +643,7 @@
         <button class="ctrl-pill" id="btn-gpu">CPU</button></div>
       <div class="setting-field"><span>Power<small>less heat, slower answers</small></span>
         <button class="ctrl-pill" id="btn-thermal">Full</button></div>
+      </div>
     </div>
   </div>
   <div class="scroll-area" id="scroll">
@@ -656,7 +661,7 @@
           <button class="ctrl-pill" id="btn-think" title="Thinking models (Qwen3, DeepSeek-R1): think before answering (slower, better at hard questions) or answer at once">Think: off</button>
         </div>
         <div class="controls">
-        <select class="ctrl-pill" id="model-select" title="Model"></select>
+        <select class="ctrl-pill pc-only" id="model-select" title="Model"></select>
         <button class="send-btn" id="btn-send" title="Send (Enter)">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
             <line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>
@@ -1399,6 +1404,7 @@ function editQuestion(chat, m, box) {
 
 function updateStatusUI(st) {
   state.status = st;
+  document.body.classList.toggle('on-phone', !!st.phone);
   document.getElementById('brand-ver').textContent = st.version || '0.9';
   const short = shortModelName(st.model);
   elSideModel.textContent = `${short} · ${fmtMem(st.model_file_mb)}`;
@@ -2220,7 +2226,7 @@ async function runReply(chat, old) {
     if (!resp.ok) {
       let errTxt = await resp.text();
       try { errTxt = JSON.parse(errTxt).error.message || errTxt; } catch (_) {}
-      if (/exceeds context window/.test(errTxt)) errTxt += '. Pick a longer ctx, or edit the question and make it shorter.';
+      if (/exceeds context window/.test(errTxt)) errTxt += state.status && state.status.phone ? '. Edit the question and make it shorter.' : '. Pick a longer ctx, or edit the question and make it shorter.';
       if (old) throw new Error(errTxt);
       assistantMsg.content = 'Error: ' + errTxt;
       bodyWrap.innerHTML = renderMarkdown(assistantMsg.content);
@@ -2354,6 +2360,14 @@ document.getElementById('key-form').addEventListener('submit', (e) => {
 window.addEventListener('hashchange', () => { if (takeKeyFromLink()) connectWithKey(); });
 // The other device may have loaded another model meanwhile.
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !state.streaming) refreshServer(); });
+// A phone uses the model that runs on the computer, so it shows a change made there.
+setInterval(async () => {
+  if (!state.status || !state.status.phone || document.hidden || state.streaming) return;
+  try {
+    const r = await api('/api/beebit/status');
+    if (r.ok && !state.streaming) updateStatusUI(await r.json());
+  } catch (_) {}
+}, 5000);
 
 loadChats();
 renderSidebar();

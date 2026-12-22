@@ -179,7 +179,7 @@ beebit bench path/to/model.gguf -p 512 -n 128
   - **Models dialog** ("Get more models" in the model list): native OS `.gguf` file dialog (`comdlg32.dll` / `osascript` / `zenity`), HuggingFace repo ID search (`owner/repo`), direct `https://...gguf` URL download with live progress bar, and 1-click SHA-256 verified catalog.
   - **1-click `CPU / GPU` toggle** (offloads all layers to OpenCL VRAM or returns to CPU live).
 - **From your phone** — press `phone` in the app (or start with `--phone`), scan the QR code, and chat in the phone's browser. The phone must be on the same Wi-Fi.
-  - Models, files and the work stay on the computer. On the phone you pick a model, start chats and stop replies; those chats are kept on the phone, not synced.
+  - Models, files and the work stay on the computer. The phone always uses the model that runs on the computer: model, context, CPU/GPU and power are set on the computer only. If both ask at once, the answers are written one after the other. Chats started on the phone are kept there, not synced.
   - Off until you turn it on, and nothing opens without the code. The connection is not encrypted, so use it on your own Wi-Fi. If the page does not open, allow BeeBit in the firewall.
 - **`beebit tui [model]`** — Minimal monochrome Terminal UI with live header, syntax-framed code blocks, and `/model`, `/models`, `/pull`, `/thermal`, `/temp`, `/max`, `/status`, `/clear`, `/quit`.
 - **Laptop thermal control (`--thermal performance|balanced|cool`, `--cool-ms N`):**

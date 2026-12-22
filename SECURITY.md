@@ -31,7 +31,7 @@ BeeBit's HTTP server is designed for **local loopback use by default** (`127.0.0
 3. **LAN Admin Route Isolation:**
    - When exposing the server on a LAN (`--host 0.0.0.0`), mutating/admin `/api/beebit/*` routes (`pull`, `pull/status`, `hf`, `select`, `gpu`, `thermal`) are rejected with `403 Forbidden` for non-loopback peers unless `--api-key` (`BEEBIT_API_KEY`) is configured and verified via `Authorization: Bearer <key>`.
    - `/api/beebit/browse` (OS file picker dialog) is strictly restricted to loopback peers even when `--api-key` is set.
-   - Phone access (`phone` button or `--phone`) is off by default. It listens separately on the computer's private address and needs a random 60-bit code on every request except the page itself. Only the computer can show or change the code. Traffic is plain HTTP, so use it on a trusted Wi-Fi.
+   - Phone access (`phone` button or `--phone`) is off by default. It listens separately on the computer's private address and needs a random 60-bit code on every request except the page itself. Only the computer can show or change the code. A phone can chat with the running model and nothing more: it cannot change the model, context, power or downloads. Traffic is plain HTTP, so use it on a trusted Wi-Fi.
 4. **Download & Model Safety:**
    - `beebit pull` enforces HTTPS by default, rejects path-traversal filenames, and verifies SHA-256 digests for all built-in catalog models.
 5. **Release Provenance & Verification:**

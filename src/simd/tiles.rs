@@ -1,0 +1,1010 @@
+//! Tile layouts: four rows of 256 weights side by side, one type per GGUF format, and [`TileFormat`],
+//! which maps each layout to its kernels.
+
+use super::*;
+
+/// Native exact-repack 4-row x 256-col `Q4_0` super-tile (576 bytes = 4.50 bits/weight).
+/// Stores original GGUF FP16 weight scales per 32-element sub-block and 4-bit nibbles:
+///   `w = f16_to_f32(d_f16[s][r]) * (q - 8)`
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct Tile4x256Q4_0 {
+    /// Original GGUF `Q4_0` FP16 scales `[sub-block s in 0..8][row r in 0..4]` (64 bytes).
+    pub d_f16: [[u16; 4]; 8],
+    /// `[pair in 0..4][row in 0..4][byte in 0..32]` (512 bytes).
+    /// Low nibble = sub-block `2*pair`, high nibble = sub-block `2*pair + 1`.
+    pub qs: [[[u8; 32]; 4]; 4],
+}
+
+/// Native exact-repack 4-row x 256-col `Q4_1` super-tile (640 bytes = 5.00 bits/weight).
+/// Stores original GGUF FP16 weight scales and mins per 32-element sub-block and 4-bit nibbles:
+///   `w = f16_to_f32(d_f16[s][r]) * q + f16_to_f32(m_f16[s][r])`
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct Tile4x256Q4_1 {
+    /// Original GGUF `Q4_1` FP16 scales `[sub-block s in 0..8][row r in 0..4]` (64 bytes).
+    pub d_f16: [[u16; 4]; 8],
+    /// Original GGUF `Q4_1` FP16 mins `[sub-block s in 0..8][row r in 0..4]` (64 bytes).
+    pub m_f16: [[u16; 4]; 8],
+    /// `[pair in 0..4][row in 0..4][byte in 0..32]` (512 bytes).
+    /// Low nibble = sub-block `2*pair`, high nibble = sub-block `2*pair + 1`.
+    pub qs: [[[u8; 32]; 4]; 4],
+}
+
+/// Native exact-repack 4-row x 256-col `Q5_0` super-tile (704 bytes = 5.50 bits/weight).
+/// Stores original GGUF FP16 weight scales per 32-element sub-block and 5-bit unsigned weights:
+///   `w = f16_to_f32(d_f16[s][r]) * (q - 16)` where `q in 0..=31`.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct Tile4x256Q5_0 {
+    /// Original GGUF `Q5_0` FP16 scales `[sub-block s in 0..8][row r in 0..4]` (64 bytes).
+    pub d_f16: [[u16; 4]; 8],
+    /// Low 4 bits `[pair in 0..4][row in 0..4][byte in 0..32]` (512 bytes).
+    /// Low nibble = sub-block `2*pair`, high nibble = sub-block `2*pair + 1`.
+    pub qs: [[[u8; 32]; 4]; 4],
+    /// High bit (bit 4 of weight) packed per element `[row in 0..4][byte in 0..32]` (128 bytes).
+    /// Bit `s` (`0..8`) belongs to sub-block `s`.
+    pub qh: [[u8; 32]; 4],
+}
+
+/// Native exact-repack 4-row x 256-col GGUF `Q3_K` super-tile (448 bytes): the original 2-bit
+/// low parts, high-bit masks, sub-block scales (as `scale - 32`) and FP16 `d` of 4 rows.
+/// `w = d * sc[e / 16] * q`, `q = low2 - (high bit ? 0 : 4)`, element order as llama.cpp.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct Tile4x256Q3K {
+    pub qs: [[u8; 64]; 4],
+    pub hm: [[u8; 32]; 4],
+    pub sc: [[i8; 16]; 4],
+    pub d_f16: [u16; 4],
+    _pad: [u8; 24],
+}
+
+/// Native exact-repack 4-row x 256-col GGUF `IQ2_XXS` (`F = 0`, `N = 64`), `IQ2_XS` (`F = 1`,
+/// `N = 72`) or `IQ2_S` (`F = 2`, `N = 80`) super-tile: per row the block bytes after `d`,
+/// unchanged. `w = d * (2s + 1) / 8 * grid * sign`, one scale per 16 values.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct Tile4x256IQ2<const F: u8, const N: usize> {
+    pub body: [[u8; N]; 4],
+    pub d_f16: [u16; 4],
+}
+
+/// Puts the 32 indices of one `IQ4` sub-block (low nibbles = values 0..16, high = 16..32) into
+/// nibble `half` of the 32 bytes of `out`.
+pub(super) fn iq4_pack_sub_block(src: &[u8], out: &mut [u8], half: usize) {
+    for j in 0..16 {
+        out[j] |= (src[j] & 0x0F) << (4 * half);
+        out[16 + j] |= (src[j] >> 4) << (4 * half);
+    }
+}
+
+pub(super) fn is_iq23(t: GgmlType) -> bool {
+    matches!(t, GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S)
+}
+
+/// Bytes of an unpacked 4 x 256 tile of an `IQ2`/`IQ3` type, 0 for other types.
+pub fn iq_unpacked_tile_bytes(t: GgmlType) -> usize {
+    match t {
+        GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S => std::mem::size_of::<Tile4x256IQ2U>(),
+        GgmlType::IQ3XXS | GgmlType::IQ3S => std::mem::size_of::<Tile4x256IQ3U<true>>(),
+        _ => 0,
+    }
+}
+
+pub(super) static IQ_UNPACK: AtomicU8 = AtomicU8::new(1);
+
+/// Chooses the layout of `IQ2`/`IQ3` matrices built from now on: unpacked (default, about twice
+/// the decode speed, 13-56% more RAM) or packed as in the file. Both give the same output bits.
+pub fn set_iq_unpack(on: bool) {
+    IQ_UNPACK.store(on as u8, Ordering::Relaxed);
+}
+
+/// See [`set_iq_unpack`].
+pub fn iq_unpack() -> bool {
+    IQ_UNPACK.load(Ordering::Relaxed) != 0
+}
+
+/// `IQ2_XXS` tile.
+pub type Tile4x256IQ2XXS = Tile4x256IQ2<0, 64>;
+
+/// `IQ2_XS` tile.
+pub type Tile4x256IQ2XS = Tile4x256IQ2<1, 72>;
+
+/// `IQ2_S` tile.
+pub type Tile4x256IQ2S = Tile4x256IQ2<2, 80>;
+
+/// Native exact-repack 4-row x 256-col GGUF `IQ3_XXS` (`S = false`) or `IQ3_S` (`S = true`)
+/// super-tile (480 bytes). Per row and 32-value sub-block `ib`: 8 grid indices (`IQ3_S` adds bit
+/// `k` of `qh[ib]` as bit 8 of index `k`), a 32-bit sign mask and the odd scale `2s + 1`.
+/// `IQ3_XXS`: `w = d * sc / 4 * grid * sign`; `IQ3_S`: `w = d * sc * grid * sign`.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct Tile4x256IQ3<const S: bool> {
+    pub qs: [[u8; 64]; 4],
+    pub signs: [[u32; 8]; 4],
+    pub qh: [[u8; 8]; 4],
+    pub sc: [[u8; 8]; 4],
+    pub d_f16: [u16; 4],
+    _pad: [u8; 24],
+}
+
+/// `IQ3_XXS` tile.
+pub type Tile4x256IQ3XXS = Tile4x256IQ3<false>;
+
+/// `IQ3_S` tile.
+pub type Tile4x256IQ3S = Tile4x256IQ3<true>;
+
+/// Native exact-repack 4-row x 256-col GGUF `IQ4_XS` super-tile (576 bytes): the original 4-bit
+/// grid indices, sub-block scales (as `scale - 32`) and FP16 `d` of 4 rows.
+/// `w = d * sc[c] * KVALUES_IQ4NL[idx]`; value `e` of 32-value sub-block `c` is nibble `c % 2` of
+/// `qs[c / 2 * 32 + e]`, so one 32-byte load covers two sub-blocks.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct Tile4x256IQ4XS {
+    pub qs: [[u8; 128]; 4],
+    pub sc: [[i8; 8]; 4],
+    pub d_f16: [u16; 4],
+    _pad: [u8; 24],
+}
+
+/// Native exact-repack 4-row x 256-col GGUF `Q2_K` super-tile (352 bytes).
+/// `w = d * (sc[e / 16] & 15) * q - dmin * (sc[e / 16] >> 4)`, `q` 2-bit, element order as llama.cpp.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct Tile4x256Q2K {
+    pub qs: [[u8; 64]; 4],
+    pub sc: [[u8; 16]; 4],
+    pub d_f16: [u16; 4],
+    pub dmin_f16: [u16; 4],
+    _pad: [u8; 16],
+}
+
+/// Native exact-repack 4-row x 256-col GGUF `IQ4_NL` super-tile (576 bytes): per 32-value block
+/// the FP16 scale and 32 grid indices. `w = d * KVALUES_IQ4NL[idx]`; value `e` of sub-block `s` is
+/// nibble `s % 2` of `qs[s / 2][row][e]`.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct Tile4x256IQ4NL {
+    pub d_f16: [[u16; 4]; 8],
+    pub qs: [[[u8; 32]; 4]; 4],
+}
+
+/// Native exact-repack 4-row x 256-col `Q8_0` super-tile (1088 bytes = 8.5 bits/weight).
+/// Keeps every original GGUF FP16 scale and int8 weight: `w = f16_to_f32(d_f16[s][r]) * q`.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct Tile4x256Q8_0 {
+    /// Original GGUF `Q8_0` FP16 scales `[sub-block s in 0..8][row r in 0..4]` (64 bytes).
+    pub d_f16: [[u16; 4]; 8],
+    /// Weights `[sub-block s in 0..8][row in 0..4][32]` (1024 bytes).
+    pub qs: [[[i8; 32]; 4]; 8],
+}
+
+/// Native exact-repack 4-row x 256-col `Q5_K` super-tile (720 bytes = 5.625 bits/weight).
+/// Affine weight law for row `r in 0..4`, sub-block `s in 0..8`, elem `j in 0..32`:
+///   `w = d[r] * sc[s][r] * q - dmin[r] * mn[r][s]` where `q in 0..=31`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct Tile4x256Q5K {
+    pub d_f16: [u16; 4],
+    pub dmin_f16: [u16; 4],
+    pub sc: [[u8; 4]; 8],
+    pub mn: [[u8; 8]; 4],
+    /// Low 4 bits `[pair in 0..4][row in 0..4][byte in 0..32]` (512 bytes).
+    pub qs: [[[u8; 32]; 4]; 4],
+    /// High bit `[row in 0..4][byte in 0..32]` (128 bytes); bit `s` belongs to sub-block `s`.
+    pub qh: [[u8; 32]; 4],
+}
+
+/// 4-Row x 256-Column interleaved 4-bit SIMD super-tile (592 bytes = 4.625 bits/weight).
+/// Exact repack for `Q4_K`; opt-in 4-bit tile for `turbo-q4` or legacy sub-4-bit fallbacks.
+///
+/// Affine weight law for row `r in 0..4`, sub-block `s in 0..8`, elem `j in 0..32`:
+///   `w = d[r] * sc[s][r] * q - dmin[r] * mn[r][s]`
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct Tile4x256Q4 {
+    pub d_f16: [u16; 4],
+    pub dmin_f16: [u16; 4],
+    pub sc: [[u8; 4]; 8],
+    pub mn: [[u8; 8]; 4],
+    /// `[pair in 0..4][row in 0..4][byte in 0..32]`
+    /// Low nibble = sub-block `2*pair`, high nibble = sub-block `2*pair + 1`.
+    pub qs: [[[u8; 32]; 4]; 4],
+}
+
+/// 4-Row x 256-Column Interleaved 8-Bit SIMD Super-Tile (1096 bytes = 8.56 bits/weight).
+/// Exact/near-lossless 8-bit representation for `Q8_0`, `F16`, `BF16`, `F32`, and unaligned `Q6_K`
+/// (16 sub-blocks of 16 weights).
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct Tile4x256Q8 {
+    pub d_f16: [u16; 4],
+    pub sc: [[i8; 4]; 16],
+    /// `[chunk in 0..8][row in 0..4][elem in 0..32]`
+    /// Low 16 bytes = sub-block `2*chunk`, high 16 bytes = sub-block `2*chunk + 1`.
+    pub qs: [[[i8; 32]; 4]; 8],
+}
+
+/// 4-Row x 256-Column interleaved 6-bit tile (840 bytes = 6.5625 bits/weight, same as GGUF
+/// `Q6_K`, exact repack). Weight law for row `r`, element `e`:
+///   `w = d[r] * sc[e / 16][r] * (q - 32)`, `q in 0..64`.
+/// Chunk `c` = elements `32c .. 32c + 32` (sub-blocks `2c`, `2c + 1`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct Tile4x256Q6 {
+    pub d_f16: [u16; 4],
+    /// `[sub-block in 0..16][row in 0..4]`
+    pub sc: [[i8; 4]; 16],
+    /// Low 4 bits: `[pair in 0..4][row][j]`, low nibble = chunk `2*pair`, high = chunk `2*pair + 1`.
+    pub ql: [[[u8; 32]; 4]; 4],
+    /// High 2 bits: `[group in 0..2][row][j]`, bits `2k .. 2k+2` = chunk `4*group + k`.
+    pub qh: [[[u8; 32]; 4]; 2],
+}
+
+impl Tile4x256Q6 {
+    /// 6-bit value `q` (0..64) of chunk `c`, row `r`, element `j` (scalar reference).
+    #[inline]
+    pub fn q(&self, c: usize, r: usize, j: usize) -> u8 {
+        let lo = (self.ql[c / 2][r][j] >> (4 * (c % 2))) & 0x0F;
+        let hi = (self.qh[c / 4][r][j] >> (2 * (c % 4))) & 0x03;
+        lo | (hi << 4)
+    }
+}
+
+/// Generic super-tile adapter trait: one compute dispatch core shared across all 4x256 formats.
+/// Adding a quantization format requires implementing this trait cleanly on its tile struct.
+pub trait TileFormat: Copy + 'static {
+    const USES_Q8_0_ACT: bool = false;
+    const NEEDS_TRANSPOSED_Q8K: bool = false;
+
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4];
+
+    #[inline]
+    fn gemm_batch_flat_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8KBlock],
+        _acts_t_flat: &[Q8KBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        let n_rg = tiles.len() / bpr;
+        assert!(n_rg * bpr == tiles.len() && out_batch.len() >= n_rg * b_cnt);
+        let mut row_act = vec![Q8KBlock::default(); bpr];
+        for j in 0..n_rg {
+            let rt = &tiles[j * bpr..(j + 1) * bpr];
+            for bi in 0..b_cnt {
+                for b in 0..bpr {
+                    row_act[b] = acts_flat[b * b_cnt + bi];
+                }
+                out_batch[j * b_cnt + bi] = Self::gemv_q8k(rt, &row_act);
+            }
+        }
+    }
+
+    #[inline]
+    fn gemm_batch_multi_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        batch_acts: &[&[Q8KBlock]],
+        _batch_acts_t: &[&[Q8KBlock]],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        let n_rg = tiles.len() / bpr;
+        let b_cnt = batch_acts.len();
+        assert!(n_rg * bpr == tiles.len() && out_batch.len() >= n_rg * b_cnt);
+        for j in 0..n_rg {
+            let rt = &tiles[j * bpr..(j + 1) * bpr];
+            for (bi, act) in batch_acts.iter().enumerate() {
+                out_batch[j * b_cnt + bi] = Self::gemv_q8k(rt, &act[..bpr]);
+            }
+        }
+    }
+
+    fn gemv_q8_0(_tiles: &[Self], _act: &[Q8_0SuperBlock]) -> [f32; 4] {
+        panic!("Q8_0 activation dot product not supported for this tile format")
+    }
+
+    fn gemm_batch_flat_q8_0(
+        _tiles: &[Self],
+        _bpr: usize,
+        _b_cnt: usize,
+        _acts_flat: &[Q8_0SuperBlock],
+        _out_batch: &mut [[f32; 4]],
+    ) {
+        panic!("Q8_0 batched GEMM not supported for this tile format")
+    }
+}
+
+#[inline]
+pub fn tiles_from_bytes<F: TileFormat>(data: &AlignedBytes) -> &[F] {
+    unsafe {
+        std::slice::from_raw_parts(
+            data.as_ptr() as *const F,
+            data.len() / std::mem::size_of::<F>(),
+        )
+    }
+}
+
+#[inline]
+pub fn slab_gemv_q8k<F: TileFormat>(data: &AlignedBytes, bpr: usize, rg: usize, act: &[Q8KBlock]) -> [f32; 4] {
+    let tiles = tiles_from_bytes::<F>(data);
+    F::gemv_q8k(&tiles[rg * bpr..(rg + 1) * bpr], &act[..bpr])
+}
+
+#[inline]
+pub fn slab_gemm_batch_flat_q8k<F: TileFormat>(
+    data: &AlignedBytes,
+    bpr: usize,
+    rg0: usize,
+    n_rg: usize,
+    b_cnt: usize,
+    acts_flat: &[Q8KBlock],
+    acts_t_flat: &[Q8KBlock],
+    out_batch: &mut [[f32; 4]],
+) {
+    let tiles = tiles_from_bytes::<F>(data);
+    F::gemm_batch_flat_q8k(
+        &tiles[rg0 * bpr..(rg0 + n_rg) * bpr],
+        bpr,
+        b_cnt,
+        acts_flat,
+        acts_t_flat,
+        out_batch,
+    );
+}
+
+#[inline]
+pub fn slab_gemm_batch_multi_q8k<F: TileFormat>(
+    data: &AlignedBytes,
+    bpr: usize,
+    rg0: usize,
+    n_rg: usize,
+    batch_acts: &[&[Q8KBlock]],
+    batch_acts_t: &[&[Q8KBlock]],
+    out_batch: &mut [[f32; 4]],
+) {
+    let tiles = tiles_from_bytes::<F>(data);
+    F::gemm_batch_multi_q8k(
+        &tiles[rg0 * bpr..(rg0 + n_rg) * bpr],
+        bpr,
+        batch_acts,
+        batch_acts_t,
+        out_batch,
+    );
+}
+
+#[inline]
+pub fn slab_gemv_q8_0<F: TileFormat>(
+    data: &AlignedBytes,
+    bpr: usize,
+    rg: usize,
+    act: &[Q8_0SuperBlock],
+) -> [f32; 4] {
+    let tiles = tiles_from_bytes::<F>(data);
+    F::gemv_q8_0(&tiles[rg * bpr..(rg + 1) * bpr], &act[..bpr])
+}
+
+#[inline]
+pub fn slab_gemm_batch_flat_q8_0<F: TileFormat>(
+    data: &AlignedBytes,
+    bpr: usize,
+    rg0: usize,
+    n_rg: usize,
+    b_cnt: usize,
+    acts_flat: &[Q8_0SuperBlock],
+    out_batch: &mut [[f32; 4]],
+) {
+    let tiles = tiles_from_bytes::<F>(data);
+    F::gemm_batch_flat_q8_0(
+        &tiles[rg0 * bpr..(rg0 + n_rg) * bpr],
+        bpr,
+        b_cnt,
+        acts_flat,
+        out_batch,
+    );
+}
+
+pub fn concat_tile_slabs<F: TileFormat>(parts: &[(&AlignedBytes, usize)], bpr: usize) -> AlignedBytes {
+    let tile_sz = std::mem::size_of::<F>();
+    let total_groups: usize = parts.iter().map(|(_, ng)| *ng).sum();
+    let mut data = AlignedBytes::zeroed(total_groups * bpr * tile_sz);
+    let mut dst_off = 0usize;
+    for (src, _) in parts {
+        data.as_mut_slice()[dst_off..dst_off + src.len()].copy_from_slice(src.as_slice());
+        dst_off += src.len();
+    }
+    data
+}
+
+pub fn interleave_tile_slabs<F: TileFormat>(
+    da: &AlignedBytes,
+    db: &AlignedBytes,
+    n_groups: usize,
+    bpr: usize,
+    strip_groups: usize,
+) -> AlignedBytes {
+    let group_bytes = bpr * std::mem::size_of::<F>();
+    let mut data = AlignedBytes::zeroed(n_groups * 2 * group_bytes);
+    let dst = data.as_mut_slice();
+    let sa = da.as_slice();
+    let sb = db.as_slice();
+    let mut dst_off = 0usize;
+    let mut g = 0usize;
+    while g < n_groups {
+        let cnt = (n_groups - g).min(strip_groups);
+        let bytes = cnt * group_bytes;
+        let src_off = g * group_bytes;
+        dst[dst_off..dst_off + bytes].copy_from_slice(&sa[src_off..src_off + bytes]);
+        dst_off += bytes;
+        dst[dst_off..dst_off + bytes].copy_from_slice(&sb[src_off..src_off + bytes]);
+        dst_off += bytes;
+        g += cnt;
+    }
+    data
+}
+
+impl TileFormat for Tile4x256Q3 {
+    #[inline]
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
+        gemv_tile4_q3(tiles, act)
+    }
+}
+
+impl TileFormat for Tile4x256Q4_0 {
+    const USES_Q8_0_ACT: bool = true;
+
+    #[inline]
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
+        let bpr = tiles.len();
+        let mut q8_0 = [Q8_0SuperBlock::default(); 64];
+        if bpr <= q8_0.len() {
+            for i in 0..bpr {
+                q8_0[i] = q8k_to_q8_0(&act[i]);
+            }
+            gemv_tile4_q4_0(tiles, &q8_0[..bpr])
+        } else {
+            let v: Vec<Q8_0SuperBlock> = act[..bpr].iter().map(q8k_to_q8_0).collect();
+            gemv_tile4_q4_0(tiles, &v)
+        }
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8KBlock],
+        _acts_t_flat: &[Q8KBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        let flat: Vec<Q8_0SuperBlock> = acts_flat[..bpr * b_cnt].iter().map(q8k_to_q8_0).collect();
+        gemm_tile4_q4_0_batch_flat(tiles, bpr, b_cnt, &flat, out_batch);
+    }
+
+    #[inline]
+    fn gemm_batch_multi_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        batch_acts: &[&[Q8KBlock]],
+        _batch_acts_t: &[&[Q8KBlock]],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        let b_cnt = batch_acts.len();
+        let mut flat = vec![Q8_0SuperBlock::default(); bpr * b_cnt];
+        for bi in 0..b_cnt {
+            for b in 0..bpr {
+                flat[b * b_cnt + bi] = q8k_to_q8_0(&batch_acts[bi][b]);
+            }
+        }
+        gemm_tile4_q4_0_batch_flat(tiles, bpr, b_cnt, &flat, out_batch);
+    }
+
+    #[inline]
+    fn gemv_q8_0(tiles: &[Self], act: &[Q8_0SuperBlock]) -> [f32; 4] {
+        gemv_tile4_q4_0(tiles, act)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8_0(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8_0SuperBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_q4_0_batch_flat(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
+}
+
+impl TileFormat for Tile4x256Q4_1 {
+    const USES_Q8_0_ACT: bool = true;
+
+    #[inline]
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
+        let bpr = tiles.len();
+        let mut q8_0 = [Q8_0SuperBlock::default(); 64];
+        if bpr <= q8_0.len() {
+            for i in 0..bpr {
+                q8_0[i] = q8k_to_q8_0(&act[i]);
+            }
+            gemv_tile4_q4_1(tiles, &q8_0[..bpr])
+        } else {
+            let v: Vec<Q8_0SuperBlock> = act[..bpr].iter().map(q8k_to_q8_0).collect();
+            gemv_tile4_q4_1(tiles, &v)
+        }
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8KBlock],
+        _acts_t_flat: &[Q8KBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        let flat: Vec<Q8_0SuperBlock> = acts_flat[..bpr * b_cnt].iter().map(q8k_to_q8_0).collect();
+        gemm_tile4_q4_1_batch_flat(tiles, bpr, b_cnt, &flat, out_batch);
+    }
+
+    #[inline]
+    fn gemm_batch_multi_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        batch_acts: &[&[Q8KBlock]],
+        _batch_acts_t: &[&[Q8KBlock]],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        let b_cnt = batch_acts.len();
+        let mut flat = vec![Q8_0SuperBlock::default(); bpr * b_cnt];
+        for bi in 0..b_cnt {
+            for b in 0..bpr {
+                flat[b * b_cnt + bi] = q8k_to_q8_0(&batch_acts[bi][b]);
+            }
+        }
+        gemm_tile4_q4_1_batch_flat(tiles, bpr, b_cnt, &flat, out_batch);
+    }
+
+    #[inline]
+    fn gemv_q8_0(tiles: &[Self], act: &[Q8_0SuperBlock]) -> [f32; 4] {
+        gemv_tile4_q4_1(tiles, act)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8_0(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8_0SuperBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_q4_1_batch_flat(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
+}
+
+impl TileFormat for Tile4x256Q4 {
+    const NEEDS_TRANSPOSED_Q8K: bool = true;
+
+    #[inline]
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
+        gemv_tile4_q4(tiles, act)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8KBlock],
+        acts_t_flat: &[Q8KBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_q4_batch_flat(tiles, bpr, b_cnt, acts_flat, acts_t_flat, out_batch);
+    }
+
+    #[inline]
+    fn gemm_batch_multi_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        batch_acts: &[&[Q8KBlock]],
+        batch_acts_t: &[&[Q8KBlock]],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_q4_batch_multi(tiles, bpr, batch_acts, batch_acts_t, out_batch);
+    }
+
+    #[inline]
+    fn gemv_q8_0(tiles: &[Self], act: &[Q8_0SuperBlock]) -> [f32; 4] {
+        gemv_tile4_q4_q8_0(tiles, act)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8_0(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8_0SuperBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_q4_q8_0_batch_flat(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
+}
+
+impl TileFormat for Tile4x256Q5_0 {
+    const USES_Q8_0_ACT: bool = true;
+
+    #[inline]
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
+        let bpr = tiles.len();
+        let mut q8_0 = [Q8_0SuperBlock::default(); 64];
+        if bpr <= q8_0.len() {
+            for i in 0..bpr {
+                q8_0[i] = q8k_to_q8_0(&act[i]);
+            }
+            gemv_tile4_q5_0(tiles, &q8_0[..bpr])
+        } else {
+            let v: Vec<Q8_0SuperBlock> = act[..bpr].iter().map(q8k_to_q8_0).collect();
+            gemv_tile4_q5_0(tiles, &v)
+        }
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8KBlock],
+        _acts_t_flat: &[Q8KBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        let flat: Vec<Q8_0SuperBlock> = acts_flat[..bpr * b_cnt].iter().map(q8k_to_q8_0).collect();
+        gemm_tile4_q5_0_batch_flat(tiles, bpr, b_cnt, &flat, out_batch);
+    }
+
+    #[inline]
+    fn gemm_batch_multi_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        batch_acts: &[&[Q8KBlock]],
+        _batch_acts_t: &[&[Q8KBlock]],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        let b_cnt = batch_acts.len();
+        let mut flat = vec![Q8_0SuperBlock::default(); bpr * b_cnt];
+        for bi in 0..b_cnt {
+            for b in 0..bpr {
+                flat[b * b_cnt + bi] = q8k_to_q8_0(&batch_acts[bi][b]);
+            }
+        }
+        gemm_tile4_q5_0_batch_flat(tiles, bpr, b_cnt, &flat, out_batch);
+    }
+
+    #[inline]
+    fn gemv_q8_0(tiles: &[Self], act: &[Q8_0SuperBlock]) -> [f32; 4] {
+        gemv_tile4_q5_0(tiles, act)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8_0(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8_0SuperBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_q5_0_batch_flat(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
+}
+
+impl TileFormat for Tile4x256Q3K {
+    #[inline]
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
+        gemv_tile4_q3k(tiles, act)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8KBlock],
+        _acts_t_flat: &[Q8KBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_q3k_batch_flat(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
+}
+
+impl TileFormat for Tile4x256Q2K {
+    #[inline]
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
+        gemv_tile4_q2k(tiles, act)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8KBlock],
+        _acts_t_flat: &[Q8KBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_q2k_batch_flat(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
+}
+
+impl<const F: u8, const N: usize> TileFormat for Tile4x256IQ2<F, N> {
+    #[inline]
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
+        gemv_tile4_iq2::<F, N>(tiles, act)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8KBlock],
+        _acts_t_flat: &[Q8KBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_iq2_batch_flat::<F, N>(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
+}
+
+impl<const S: bool> TileFormat for Tile4x256IQ3<S> {
+    #[inline]
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
+        gemv_tile4_iq3::<S>(tiles, act)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8KBlock],
+        _acts_t_flat: &[Q8KBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_iq3_batch_flat::<S>(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
+}
+
+impl TileFormat for Tile4x256IQ4XS {
+    #[inline]
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
+        gemv_tile4_iq4xs(tiles, act)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8KBlock],
+        _acts_t_flat: &[Q8KBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_iq4xs_batch_flat(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
+}
+
+impl TileFormat for Tile4x256IQ4NL {
+    const USES_Q8_0_ACT: bool = true;
+
+    #[inline]
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
+        let v: Vec<Q8_0SuperBlock> = act[..tiles.len()].iter().map(q8k_to_q8_0).collect();
+        gemv_tile4_iq4nl(tiles, &v)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8KBlock],
+        _acts_t_flat: &[Q8KBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        let flat: Vec<Q8_0SuperBlock> = acts_flat[..bpr * b_cnt].iter().map(q8k_to_q8_0).collect();
+        gemm_tile4_iq4nl_batch_flat(tiles, bpr, b_cnt, &flat, out_batch);
+    }
+
+    #[inline]
+    fn gemm_batch_multi_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        batch_acts: &[&[Q8KBlock]],
+        _batch_acts_t: &[&[Q8KBlock]],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        let b_cnt = batch_acts.len();
+        let mut flat = vec![Q8_0SuperBlock::default(); bpr * b_cnt];
+        for bi in 0..b_cnt {
+            for b in 0..bpr {
+                flat[b * b_cnt + bi] = q8k_to_q8_0(&batch_acts[bi][b]);
+            }
+        }
+        gemm_tile4_iq4nl_batch_flat(tiles, bpr, b_cnt, &flat, out_batch);
+    }
+
+    #[inline]
+    fn gemv_q8_0(tiles: &[Self], act: &[Q8_0SuperBlock]) -> [f32; 4] {
+        gemv_tile4_iq4nl(tiles, act)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8_0(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8_0SuperBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_iq4nl_batch_flat(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
+}
+
+impl TileFormat for Tile4x256Q8_0 {
+    const USES_Q8_0_ACT: bool = true;
+
+    #[inline]
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
+        let v: Vec<Q8_0SuperBlock> = act[..tiles.len()].iter().map(q8k_to_q8_0).collect();
+        gemv_tile4_q8_0(tiles, &v)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8KBlock],
+        _acts_t_flat: &[Q8KBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        let flat: Vec<Q8_0SuperBlock> = acts_flat[..bpr * b_cnt].iter().map(q8k_to_q8_0).collect();
+        gemm_tile4_q8_0_batch_flat(tiles, bpr, b_cnt, &flat, out_batch);
+    }
+
+    #[inline]
+    fn gemm_batch_multi_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        batch_acts: &[&[Q8KBlock]],
+        _batch_acts_t: &[&[Q8KBlock]],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        let b_cnt = batch_acts.len();
+        let mut flat = vec![Q8_0SuperBlock::default(); bpr * b_cnt];
+        for bi in 0..b_cnt {
+            for b in 0..bpr {
+                flat[b * b_cnt + bi] = q8k_to_q8_0(&batch_acts[bi][b]);
+            }
+        }
+        gemm_tile4_q8_0_batch_flat(tiles, bpr, b_cnt, &flat, out_batch);
+    }
+
+    #[inline]
+    fn gemv_q8_0(tiles: &[Self], act: &[Q8_0SuperBlock]) -> [f32; 4] {
+        gemv_tile4_q8_0(tiles, act)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8_0(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8_0SuperBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_q8_0_batch_flat(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
+}
+
+impl TileFormat for Tile4x256Q5K {
+    const NEEDS_TRANSPOSED_Q8K: bool = true;
+
+    #[inline]
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
+        gemv_tile4_q5k(tiles, act)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8KBlock],
+        acts_t_flat: &[Q8KBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_q5k_batch_flat(tiles, bpr, b_cnt, acts_flat, acts_t_flat, out_batch);
+    }
+
+    #[inline]
+    fn gemm_batch_multi_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        batch_acts: &[&[Q8KBlock]],
+        batch_acts_t: &[&[Q8KBlock]],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        let b_cnt = batch_acts.len();
+        let mut flat = vec![Q8KBlock::default(); bpr * b_cnt];
+        let mut flat_t = vec![Q8KBlock::default(); bpr * b_cnt];
+        for bi in 0..b_cnt {
+            for b in 0..bpr {
+                flat[b * b_cnt + bi] = batch_acts[bi][b];
+                flat_t[b * b_cnt + bi] = batch_acts_t[bi][b];
+            }
+        }
+        gemm_tile4_q5k_batch_flat(tiles, bpr, b_cnt, &flat, &flat_t, out_batch);
+    }
+}
+
+impl TileFormat for Tile4x256Q6 {
+    #[inline]
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
+        gemv_tile4_q6(tiles, act)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8KBlock],
+        _acts_t_flat: &[Q8KBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_q6_batch_flat(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
+
+    #[inline]
+    fn gemm_batch_multi_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        batch_acts: &[&[Q8KBlock]],
+        _batch_acts_t: &[&[Q8KBlock]],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_q6_batch_multi(tiles, bpr, batch_acts, out_batch);
+    }
+}
+
+impl TileFormat for Tile4x256Q8 {
+    #[inline]
+    fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
+        gemv_tile4_q8(tiles, act)
+    }
+
+    #[inline]
+    fn gemm_batch_flat_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        b_cnt: usize,
+        acts_flat: &[Q8KBlock],
+        _acts_t_flat: &[Q8KBlock],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_q8_batch_flat(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
+
+    #[inline]
+    fn gemm_batch_multi_q8k(
+        tiles: &[Self],
+        bpr: usize,
+        batch_acts: &[&[Q8KBlock]],
+        _batch_acts_t: &[&[Q8KBlock]],
+        out_batch: &mut [[f32; 4]],
+    ) {
+        gemm_tile4_q8_batch_multi(tiles, bpr, batch_acts, out_batch);
+    }
+}

@@ -13,7 +13,7 @@
 
 use crate::gguf::{GgmlType, GgufFile, MetadataValue};
 use crate::simd::{
-    dot_f32, quantize_f32_to_q8_0, quantize_f32_to_q8k, silu_mul_inplace_f32,
+    dot_f32, quantize_f32_to_q8_0, quantize_f32_to_q8k, rmsnorm, rmsnorm_inplace, gelu_mul_inplace_f32, silu_mul_inplace_f32,
     transpose_q8k_subblocks, Q8KBlock, Q8_0SuperBlock, TiledMatrix,
 };
 use crate::threadpool::SubCorePool;
@@ -74,6 +74,8 @@ pub struct MoeParams {
     pub gating: MoeGating,
     /// Multiplier on the routing weights (1.0 = none).
     pub scale: f32,
+    /// Gemma 4 layers: GELU experts next to the normal FFN, with extra norms.
+    pub gemma4: bool,
 }
 
 impl MoeParams {
@@ -102,7 +104,7 @@ impl MoeParams {
         // llama.cpp hard-codes the renormalization per architecture; newer GGUFs may state it.
         let norm_topk = meta("expert_weights_norm")
             .and_then(MetadataValue::as_bool)
-            .unwrap_or(matches!(arch, "qwen3moe" | "llama" | "mixtral" | "qwen3vlmoe"));
+            .unwrap_or(matches!(arch, "qwen3moe" | "qwen35moe" | "gemma4" | "llama" | "mixtral" | "qwen3vlmoe"));
         let gating = match meta("expert_gating_func").and_then(MetadataValue::as_u32) {
             Some(2) => MoeGating::Sigmoid,
             _ => MoeGating::Softmax,
@@ -119,6 +121,7 @@ impl MoeParams {
             norm_topk,
             gating,
             scale,
+            gemma4: arch == "gemma4",
         }))
     }
 }
@@ -173,6 +176,8 @@ struct ExpertSlice {
     cols: usize,
     /// Bytes per expert (`rows` rows).
     bytes: usize,
+    /// Bytes from one expert to the next (more than `bytes` in a fused gate|up tensor).
+    stride: usize,
 }
 
 impl ExpertSlice {
@@ -194,12 +199,31 @@ impl ExpertSlice {
             rows,
             cols: info.cols(),
             bytes: info.byte_len / n_expert,
+            stride: info.byte_len / n_expert,
         })
+    }
+
+    /// Gate and up slices of layer `l`: two tensors, or one with each expert's gate rows followed
+    /// by its up rows (`ffn_gate_up_exps`, Gemma 4).
+    fn gate_up(gguf: &GgufFile, l: usize, n_expert: usize) -> io::Result<(Self, Self)> {
+        let fused = format!("blk.{l}.ffn_gate_up_exps.weight");
+        if !gguf.tensors.contains_key(&fused) {
+            return Ok((
+                Self::of(gguf, &format!("blk.{l}.ffn_gate_exps.weight"), n_expert)?,
+                Self::of(gguf, &format!("blk.{l}.ffn_up_exps.weight"), n_expert)?,
+            ));
+        }
+        let both = Self::of(gguf, &fused, n_expert)?;
+        if both.rows % 2 != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{fused}: odd number of rows per expert")));
+        }
+        let gate = Self { rows: both.rows / 2, bytes: both.bytes / 2, ..both };
+        Ok((gate, Self { offset: gate.offset + gate.bytes as u64, ..gate }))
     }
 
     fn read(&self, file: &File, e: usize, prefer_q4: bool) -> io::Result<TiledMatrix> {
         let mut raw = vec![0u8; self.bytes];
-        read_exact_at(file, &mut raw, self.offset + (e * self.bytes) as u64)?;
+        read_exact_at(file, &mut raw, self.offset + (e * self.stride) as u64)?;
         Ok(TiledMatrix::from_gguf_raw(&raw, self.ggml_type, self.rows, self.cols, prefer_q4))
     }
 }
@@ -687,9 +711,10 @@ impl ExpertBank {
     }
 
     fn source(gguf: &GgufFile, l: usize, n: usize, n_ff: usize, prefer_q4: bool) -> io::Result<StreamSource> {
+        let (gate, up) = ExpertSlice::gate_up(gguf, l, n)?;
         Ok(StreamSource {
-            gate: ExpertSlice::of(gguf, &format!("blk.{l}.ffn_gate_exps.weight"), n)?,
-            up: ExpertSlice::of(gguf, &format!("blk.{l}.ffn_up_exps.weight"), n)?,
+            gate,
+            up,
             down: ExpertSlice::of(gguf, &format!("blk.{l}.ffn_down_exps.weight"), n)?,
             n_ff,
             n_expert: n,
@@ -779,6 +804,22 @@ impl ExpertBank {
     }
 }
 
+/// What Gemma 4 adds to a MoE layer: the shared expert is the layer's normal FFN, the routed experts
+/// and the router read the hidden state through norms of their own, and each branch is normalized
+/// before the two are added.
+struct Gemma4Moe {
+    /// Router input norm weights: `ffn_gate_inp.scale / sqrt(d)`.
+    router_norm: Vec<f32>,
+    /// `pre_ffw_norm_2`: input of the routed experts.
+    expert_norm: Vec<f32>,
+    /// `post_ffw_norm_1` / `post_ffw_norm_2`: output of the shared FFN and of the routed experts.
+    shared_post: Vec<f32>,
+    routed_post: Vec<f32>,
+    /// Output factor of every expert (`ffn_down_exps.scale`).
+    expert_scale: Vec<f32>,
+    eps: f32,
+}
+
 /// One MoE layer's FFN.
 pub struct MoeFfn {
     pub n_expert: usize,
@@ -792,6 +833,7 @@ pub struct MoeFfn {
     shared: Option<ExpertBank>,
     /// `[d]` gate of the shared expert (`sigmoid(dot)`), if the model has one.
     shared_gate: Option<Vec<f32>>,
+    gemma4: Option<Gemma4Moe>,
 }
 
 fn load_matrix(gguf: &GgufFile, file: &mut File, name: &str, prefer_q4: bool) -> io::Result<TiledMatrix> {
@@ -823,6 +865,7 @@ impl MoeFfn {
         file: &mut File,
         l: usize,
         d: usize,
+        eps: f32,
         p: &MoeParams,
         prefer_q4: bool,
         store: Option<&Arc<ExpertStore>>,
@@ -848,21 +891,48 @@ impl MoeFfn {
         let n_ff = if p.n_ff > 0 {
             p.n_ff
         } else {
-            gguf.tensors
-                .get(&format!("blk.{l}.ffn_gate_exps.weight"))
-                .map_or(0, |t| t.rows() / p.n_expert)
+            ExpertSlice::gate_up(gguf, l, p.n_expert)?.0.rows
         };
         let experts = match store {
             Some(st) => ExpertBank::streamed(gguf, l, p.n_expert, n_ff, d, prefer_q4, st, pool)?,
             None => ExpertBank::resident(gguf, file, l, p.n_expert, n_ff, d, prefer_q4, pool)?,
         };
 
-        let sh_gate_name = format!("blk.{l}.ffn_gate_shexp.weight");
+        // Gemma 4 has its own router norm; its shared expert is the layer's normal FFN.
+        let gemma4 = if p.gemma4 {
+            let mut vec = |name: String, len: usize| -> io::Result<Vec<f32>> {
+                let v = gguf.read_tensor_f32(file, &name)?;
+                if v.len() != len {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{name}: length {} != {len}", v.len())));
+                }
+                Ok(v)
+            };
+            let inv = 1.0 / (d as f32).sqrt();
+            let scale_name = format!("blk.{l}.ffn_down_exps.scale");
+            Some(Gemma4Moe {
+                router_norm: vec(format!("blk.{l}.ffn_gate_inp.scale"), d)?.iter().map(|s| s * inv).collect(),
+                expert_norm: vec(format!("blk.{l}.pre_ffw_norm_2.weight"), d)?,
+                shared_post: vec(format!("blk.{l}.post_ffw_norm_1.weight"), d)?,
+                routed_post: vec(format!("blk.{l}.post_ffw_norm_2.weight"), d)?,
+                expert_scale: if gguf.tensors.contains_key(&scale_name) {
+                    vec(scale_name, p.n_expert)?
+                } else {
+                    vec![1.0; p.n_expert]
+                },
+                eps,
+            })
+        } else {
+            None
+        };
+        let sh = if p.gemma4 { "" } else { "_shexp" };
+        let sh_gate_name = format!("blk.{l}.ffn_gate{sh}.weight");
         let shared = if gguf.tensors.contains_key(&sh_gate_name) {
             let g = load_matrix(gguf, file, &sh_gate_name, prefer_q4)?;
-            let u = load_matrix(gguf, file, &format!("blk.{l}.ffn_up_shexp.weight"), prefer_q4)?;
-            let dn = load_matrix(gguf, file, &format!("blk.{l}.ffn_down_shexp.weight"), prefer_q4)?;
+            let u = load_matrix(gguf, file, &format!("blk.{l}.ffn_up{sh}.weight"), prefer_q4)?;
+            let dn = load_matrix(gguf, file, &format!("blk.{l}.ffn_down{sh}.weight"), prefer_q4)?;
             Some(ExpertBank::single(g, u, dn, d)?)
+        } else if p.gemma4 {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("Missing {sh_gate_name}")));
         } else {
             None
         };
@@ -890,6 +960,7 @@ impl MoeFfn {
             experts,
             shared,
             shared_gate,
+            gemma4,
         })
     }
 
@@ -900,13 +971,15 @@ impl MoeFfn {
     }
 
     /// Computes the MoE FFN for `b` tokens whose normalized inputs are in `scratch.xn[..b*d]`
-    /// and writes the result (not added) to `out[bi * out_stride ..][..d]`.
+    /// and writes the result (not added) to `out[bi * out_stride ..][..d]`. `x[..b*d]` are the hidden
+    /// states before that norm (Gemma 4 normalizes them again for the router and the experts).
     ///
     /// # Safety
     /// `out` must be valid for writes of `(b - 1) * out_stride + d` floats and not aliased.
     pub unsafe fn forward(
         &self,
         b: usize,
+        x: &[f32],
         scratch: &mut MoeScratch,
         out: *mut f32,
         out_stride: usize,
@@ -917,6 +990,22 @@ impl MoeFfn {
         let ne = self.n_expert;
         let n_slots = b * k;
         scratch.ensure(b, k, ne, d);
+        if let Some(ref g) = self.gemma4 {
+            assert!(x.len() >= b * d);
+            grow(&mut scratch.router_in, b * d);
+            grow(&mut scratch.expert_in, b * d);
+            let ri = SyncPtr(scratch.router_in.as_mut_ptr());
+            let ei = SyncPtr(scratch.expert_in.as_mut_ptr());
+            pool.parallel_for(b, |_tid, bi| {
+                let x = &x[bi * d..(bi + 1) * d];
+                rmsnorm(x, &g.router_norm, g.eps, std::slice::from_raw_parts_mut(ri.get().add(bi * d), d));
+                rmsnorm(x, &g.expert_norm, g.eps, std::slice::from_raw_parts_mut(ei.get().add(bi * d), d));
+            });
+        }
+        let router_in = SyncPtr(match self.gemma4 {
+            Some(_) => scratch.router_in.as_mut_ptr(),
+            None => scratch.xn.as_mut_ptr(),
+        });
 
         // 1. Router: per token logits -> probabilities -> top-k (descending) -> weights.
         // Decode has one or two tokens: one thread per token would read the whole f32 router
@@ -926,7 +1015,7 @@ impl MoeFfn {
         if split {
             grow(&mut scratch.logits, b * ne);
             let chunks = ne.div_ceil(ROUTER_SPLIT_EXPERTS);
-            let xn = SyncPtr(scratch.xn.as_mut_ptr());
+            let xn = router_in;
             let lg = SyncPtr(scratch.logits.as_mut_ptr());
             pool.parallel_for(b * chunks, |_tid, t| {
                 let (bi, c) = (t / chunks, t % chunks);
@@ -938,7 +1027,7 @@ impl MoeFfn {
         }
         {
             let lg = SyncPtr(scratch.logits.as_mut_ptr());
-            let xn = SyncPtr(scratch.xn.as_mut_ptr());
+            let xn = router_in;
             let sel_e = SyncPtr(scratch.sel_e.as_mut_ptr());
             let sel_w = SyncPtr(scratch.sel_w.as_mut_ptr());
             let sh_w = SyncPtr(scratch.shared_w.as_mut_ptr());
@@ -994,6 +1083,9 @@ impl MoeFfn {
                     if self.scale != 1.0 {
                         w_out.iter_mut().for_each(|w| *w *= self.scale);
                     }
+                    if let Some(ref g) = self.gemma4 {
+                        w_out.iter_mut().zip(e_out.iter()).for_each(|(w, &e)| *w *= g.expert_scale[e as usize]);
+                    }
                 });
                 if let Some(ref g) = self.shared_gate {
                     *sh_w.get().add(bi) = 1.0 / (1.0 + (-dot_f32(g, x)).exp());
@@ -1036,7 +1128,8 @@ impl MoeFfn {
             &scratch.off[..ne],
             &scratch.slot_tok[..n_slots],
             &scratch.slot_grp[..n_slots],
-            &scratch.xn,
+            if self.gemma4.is_some() { &scratch.expert_in } else { &scratch.xn },
+            self.gemma4.is_some(),
             &mut scratch.routed,
             pool,
         );
@@ -1058,6 +1151,7 @@ impl MoeFfn {
                 &scratch.ident_tok[..b],
                 &scratch.ident_grp[..b],
                 &scratch.xn,
+                self.gemma4.is_some(),
                 &mut scratch.shared,
                 pool,
             );
@@ -1085,6 +1179,10 @@ impl MoeFfn {
                         *o += w * s;
                     }
                 }
+            }
+            if let Some(ref g) = self.gemma4 {
+                rmsnorm_inplace(dst, &g.routed_post, g.eps);
+                rmsnorm_inplace(std::slice::from_raw_parts_mut(ysh.get().add(bi * d), d), &g.shared_post, g.eps);
             }
             if has_shared {
                 let w = sh_w[bi];
@@ -1128,6 +1226,9 @@ pub struct BankScratch {
 pub struct MoeScratch {
     /// `[b][d]` normalized FFN inputs, filled by the caller before `MoeFfn::forward`.
     pub xn: Vec<f32>,
+    /// Gemma 4: hidden states normalized for the router and for the routed experts.
+    router_in: Vec<f32>,
+    expert_in: Vec<f32>,
     logits: Vec<f32>,
     sel_e: Vec<u32>,
     sel_w: Vec<f32>,
@@ -1278,6 +1379,7 @@ fn run_bank(
     slot_tok: &[u32],
     slot_grp: &[u32],
     xn: &[f32],
+    gelu: bool,
     s: &mut BankScratch,
     pool: &SubCorePool,
 ) {
@@ -1404,7 +1506,11 @@ fn run_bank(
                 unsafe {
                     let gf = std::slice::from_raw_parts_mut(both.as_mut_ptr() as *mut f32, half * 4);
                     let uf = std::slice::from_raw_parts(both.as_ptr().add(half) as *const f32, half * 4);
-                    silu_mul_inplace_f32(gf, uf);
+                    if gelu {
+                        gelu_mul_inplace_f32(gf, uf);
+                    } else {
+                        silu_mul_inplace_f32(gf, uf);
+                    }
                 }
                 for bi in 0..c {
                     let row = unsafe { h.get().add((off[g] + bi) * n_ff + gs * 4) };

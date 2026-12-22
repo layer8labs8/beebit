@@ -1059,7 +1059,7 @@ function modelFamily(m) {
   const n = (m.beebit_file || m.name || '').toLowerCase();
   if (n.includes('deepseek')) return 'DeepSeek-R1';
   if (arch === 'llama' && n.includes('mistral')) return 'Mistral';
-  const names = { qwen3: 'Qwen3', qwen3moe: 'Qwen3 MoE', qwen2: 'Qwen2.5', llama: 'Llama 3', gemma3: 'Gemma 3', gemma4: 'Gemma 4', qwen35: 'Qwen3.5',
+  const names = { qwen3: 'Qwen3', qwen3moe: 'Qwen3 MoE', qwen35moe: 'Qwen3.5 MoE', qwen2: 'Qwen2.5', llama: 'Llama 3', gemma3: 'Gemma 3', gemma4: 'Gemma 4', qwen35: 'Qwen3.5',
     phi3: 'Phi-4', mistral3: 'Ministral 3', 'bitnet-b1.58': 'BitNet' };
   return names[arch] || 'Other';
 }

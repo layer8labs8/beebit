@@ -1,7 +1,7 @@
 //! Qwen3.5 on a small synthetic model: Gated DeltaNet layers (convolution, L2-normed q/k, gated
 //! delta rule with more value heads than key heads, gated output norm) between attention layers
 //! with an output gate and partial RoPE. The engine is checked against a plain f32 reference
-//! written from llama.cpp's `qwen35.cpp` and its CPU ops, and decode against prefill.
+//! written from llama.cpp's `qwen35.cpp` / `qwen35moe.cpp` and its CPU ops, and decode against prefill.
 
 use beebit::engine::{Engine, EngineMode};
 use beebit::gguf::GgufFile;
@@ -38,6 +38,13 @@ const NK: usize = 2;
 const NV: usize = 4;
 const VOCAB: usize = 300;
 const EPS: f32 = 1e-6;
+thread_local! {
+    /// Smallest router-logit gap between the last used and the first unused expert since it was reset.
+    static MARGIN: std::cell::Cell<f32> = const { std::cell::Cell::new(f32::INFINITY) };
+}
+/// MoE variant: routed experts, used per token (each `FFN` wide, as the shared one).
+const N_EXP: usize = 8;
+const N_USED: usize = 2;
 
 const KEY_DIM: usize = DS * NK;
 const VALUE_DIM: usize = DS * NV;
@@ -49,10 +56,11 @@ fn recurrent(l: usize) -> bool {
 
 struct Model {
     t: Vec<(String, Vec<u64>, Vec<f32>)>,
+    moe: bool,
 }
 
 impl Model {
-    fn new() -> Self {
+    fn new(moe: bool) -> Self {
         let mut t: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
         let mut seed = 1u64;
         let mut rnd = |n: usize, s: f32| {
@@ -85,11 +93,23 @@ impl Model {
                 t.push((b("attn_k_norm.weight"), vec![HD as u64], norm(HD, 500 + l as u64)));
                 t.push((b("attn_output.weight"), vec![(N_HEADS * HD) as u64, D as u64], rnd(D * N_HEADS * HD, 0.1)));
             }
+            if moe {
+                let (d, f, e) = (D as u64, FFN as u64, N_EXP as u64);
+                t.push((b("ffn_gate_inp.weight"), vec![d, e], rnd(N_EXP * D, 0.25)));
+                t.push((b("ffn_gate_exps.weight"), vec![d, f, e], rnd(N_EXP * FFN * D, 0.1)));
+                t.push((b("ffn_up_exps.weight"), vec![d, f, e], rnd(N_EXP * FFN * D, 0.1)));
+                t.push((b("ffn_down_exps.weight"), vec![f, d, e], rnd(N_EXP * D * FFN, 0.1)));
+                t.push((b("ffn_gate_inp_shexp.weight"), vec![d], rnd(D, 0.1)));
+                t.push((b("ffn_gate_shexp.weight"), vec![d, f], rnd(FFN * D, 0.1)));
+                t.push((b("ffn_up_shexp.weight"), vec![d, f], rnd(FFN * D, 0.1)));
+                t.push((b("ffn_down_shexp.weight"), vec![f, d], rnd(D * FFN, 0.1)));
+                continue;
+            }
             t.push((b("ffn_gate.weight"), vec![D as u64, FFN as u64], rnd(FFN * D, 0.1)));
             t.push((b("ffn_up.weight"), vec![D as u64, FFN as u64], rnd(FFN * D, 0.1)));
             t.push((b("ffn_down.weight"), vec![FFN as u64, D as u64], rnd(D * FFN, 0.1)));
         }
-        Self { t }
+        Self { t, moe }
     }
 
     fn get(&self, name: &str) -> &[f32] {
@@ -97,7 +117,42 @@ impl Model {
     }
 
     fn matvec(&self, name: &str, x: &[f32], rows: usize) -> Vec<f32> {
-        let w = self.get(name);
+        Self::mul(self.get(name), name, x, rows)
+    }
+
+    /// `x` times expert `e` of a stacked tensor.
+    fn matvec_exp(&self, name: &str, e: usize, x: &[f32], rows: usize) -> Vec<f32> {
+        let n = rows * x.len();
+        Self::mul(&self.get(name)[e * n..(e + 1) * n], name, x, rows)
+    }
+
+    /// SwiGLU FFN with tensors `ffn_{gate,up,down}{suffix}`, of one expert when `e` is set.
+    fn swiglu(&self, l: usize, suffix: &str, e: Option<usize>, x: &[f32]) -> Vec<f32> {
+        let m = |p: &str, x: &[f32], rows: usize| self.matvec_exp(&format!("blk.{l}.ffn_{p}{suffix}.weight"), e.unwrap_or(0), x, rows);
+        let (g, u) = (m("gate", x, FFN), m("up", x, FFN));
+        let a: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| (silu(g as f64) * u as f64) as f32).collect();
+        m("down", &a, D)
+    }
+
+    /// Softmax router, top `N_USED` renormalized, plus the shared expert times its sigmoid gate.
+    fn moe_ffn(&self, l: usize, x: &[f32]) -> Vec<f32> {
+        let lg = self.matvec(&format!("blk.{l}.ffn_gate_inp.weight"), x, N_EXP);
+        let p: Vec<f64> = lg.iter().map(|&v| (v as f64).exp()).collect();
+        let mut order: Vec<usize> = (0..N_EXP).collect();
+        order.sort_by(|&a, &b| p[b].total_cmp(&p[a]));
+        MARGIN.with(|m| m.set(m.get().min(lg[order[N_USED - 1]] - lg[order[N_USED]])));
+        let sum: f64 = order[..N_USED].iter().map(|&e| p[e]).sum();
+        let gate = sigmoid(self.matvec(&format!("blk.{l}.ffn_gate_inp_shexp.weight"), x, 1)[0] as f64);
+        let mut y: Vec<f64> = self.swiglu(l, "_shexp", None, x).iter().map(|&v| v as f64 * gate).collect();
+        for &e in &order[..N_USED] {
+            for (y, v) in y.iter_mut().zip(self.swiglu(l, "_exps", Some(e), x)) {
+                *y += p[e] / sum * v as f64;
+            }
+        }
+        y.iter().map(|&v| v as f32).collect()
+    }
+
+    fn mul(w: &[f32], name: &str, x: &[f32], rows: usize) -> Vec<f32> {
         let cols = x.len();
         assert_eq!(w.len(), rows * cols, "{name}");
         (0..rows).map(|r| (0..cols).map(|c| w[r * cols + c] as f64 * x[c] as f64).sum::<f64>() as f32).collect()
@@ -114,9 +169,9 @@ impl Model {
             u64_(b, s.len() as u64);
             b.extend_from_slice(s.as_bytes());
         }
-        let u32s: [(&str, u32); 14] = [
+        let arch = if self.moe { "qwen35moe" } else { "qwen35" };
+        let mut u32s = vec![
             ("embedding_length", D as u32),
-            ("feed_forward_length", FFN as u32),
             ("block_count", N_LAYERS as u32),
             ("attention.head_count", N_HEADS as u32),
             ("attention.head_count_kv", N_KV as u32),
@@ -130,6 +185,17 @@ impl Model {
             ("ssm.inner_size", VALUE_DIM as u32),
             ("full_attention_interval", INTERVAL as u32),
         ];
+        if self.moe {
+            // As in the real files: no `feed_forward_length`.
+            u32s.extend([
+                ("expert_count", N_EXP as u32),
+                ("expert_used_count", N_USED as u32),
+                ("expert_feed_forward_length", FFN as u32),
+                ("expert_shared_feed_forward_length", FFN as u32),
+            ]);
+        } else {
+            u32s.push(("feed_forward_length", FFN as u32));
+        }
         let f32s: [(&str, f32); 2] = [("rope.freq_base", THETA as f32), ("attention.layer_norm_rms_epsilon", EPS)];
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
@@ -138,14 +204,14 @@ impl Model {
         u64_(&mut buf, (1 + u32s.len() + f32s.len()) as u64);
         s_(&mut buf, "general.architecture");
         u32_(&mut buf, 8);
-        s_(&mut buf, "qwen35");
+        s_(&mut buf, arch);
         for (k, v) in u32s {
-            s_(&mut buf, &format!("qwen35.{k}"));
+            s_(&mut buf, &format!("{arch}.{k}"));
             u32_(&mut buf, 4);
             u32_(&mut buf, v);
         }
         for (k, v) in f32s {
-            s_(&mut buf, &format!("qwen35.{k}"));
+            s_(&mut buf, &format!("{arch}.{k}"));
             u32_(&mut buf, 6);
             buf.extend_from_slice(&v.to_le_bytes());
         }
@@ -306,10 +372,7 @@ fn reference_logits(m: &Model, tokens: &[u32]) -> Vec<Vec<f32>> {
                 x[i] += mix[i];
             }
             let f = rmsnorm(&x, Some(m.get(&b("post_attention_norm.weight"))), EPS);
-            let g = m.matvec(&b("ffn_gate.weight"), &f, FFN);
-            let u = m.matvec(&b("ffn_up.weight"), &f, FFN);
-            let a: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| (silu(g as f64) * u as f64) as f32).collect();
-            let y = m.matvec(&b("ffn_down.weight"), &a, D);
+            let y = if m.moe { m.moe_ffn(l, &f) } else { m.swiglu(l, "", None, &f) };
             for i in 0..D {
                 x[i] += y[i];
             }
@@ -318,6 +381,24 @@ fn reference_logits(m: &Model, tokens: &[u32]) -> Vec<Vec<f32>> {
         all.push(m.matvec("token_embd.weight", &xn, VOCAB));
     }
     all
+}
+
+/// `n` tokens for which every layer routes clearly: with a near-tie, rounding alone can change the
+/// chosen expert, which no engine can match. (A dense model takes the first `n` candidates.)
+fn clear_tokens(m: &Model, n: usize) -> Vec<u32> {
+    let mut toks: Vec<u32> = Vec::new();
+    for i in 0..VOCAB as u32 {
+        toks.push((i * 37 + 5) % VOCAB as u32);
+        MARGIN.with(|g| g.set(f32::INFINITY));
+        reference_logits(m, &toks);
+        if MARGIN.with(|g| g.get()) < 0.35 {
+            toks.pop();
+        }
+        if toks.len() == n {
+            return toks;
+        }
+    }
+    panic!("no clearly routed token sequence");
 }
 
 fn cosine(a: &[f32], b: &[f32]) -> f64 {
@@ -329,16 +410,25 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 
 #[test]
 fn qwen35_synthetic_matches_reference() {
-    let m = Model::new();
-    let path = std::env::temp_dir().join("beebit_test_qwen35_synth.gguf");
+    check_synthetic(Model::new(false), "beebit_test_qwen35_synth.gguf");
+}
+
+#[test]
+fn qwen35_moe_synthetic_matches_reference() {
+    check_synthetic(Model::new(true), "beebit_test_qwen35moe_synth.gguf");
+}
+
+fn check_synthetic(m: Model, file: &str) {
+    let path = std::env::temp_dir().join(file);
     m.write(&path);
     let gguf = GgufFile::open(&path).expect("open synthetic qwen35");
     let pool = SubCorePool::new(4);
     let eng = Engine::load(&gguf, &pool, EngineMode::Exact, 64, None).expect("load synthetic qwen35");
     assert_eq!(eng.cfg.layer_dims.iter().map(|ld| ld.recurrent).collect::<Vec<_>>(), vec![true, false, true, false]);
     assert_eq!(eng.cfg.kv_values_per_token(), 2 * N_KV * HD);
+    assert_eq!(eng.moe_experts, m.moe.then_some((N_EXP, N_USED)));
 
-    let tokens: Vec<u32> = (0..12u32).map(|i| (i * 37 + 5) % VOCAB as u32).collect();
+    let tokens = clear_tokens(&m, 12);
     let want = reference_logits(&m, &tokens);
 
     let (mut kv_d, mut sc_d) = (eng.new_kv_cache(), eng.new_scratch(&pool));
@@ -347,6 +437,7 @@ fn qwen35_synthetic_matches_reference() {
     for (p, &t) in tokens.iter().enumerate() {
         eng.forward_token_logits(t, p, &mut kv_d, &mut sc_d, &pool, EngineMode::Exact, &mut logits);
         let c = cosine(&logits, &want[p]);
+        eprintln!("decode pos {p}: cosine {c:.5}");
         // Q8 weights and activations: 0.995-0.999 (a wrong key head per value head gives 0.1-0.9).
         assert!(c > 0.99, "decode pos {p}: cosine {c} to the reference");
         decode.push(logits.clone());
@@ -378,7 +469,7 @@ fn qwen35_synthetic_matches_reference() {
 #[test]
 fn qwen35_resumes_from_saved_state() {
     let path = std::env::temp_dir().join("beebit_test_qwen35_resume.gguf");
-    Model::new().write(&path);
+    Model::new(false).write(&path);
     let gguf = GgufFile::open(&path).unwrap();
     let pool = SubCorePool::new(4);
     let eng = Engine::load(&gguf, &pool, EngineMode::Exact, 64, None).unwrap();

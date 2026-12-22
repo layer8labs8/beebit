@@ -1219,6 +1219,16 @@ pub enum TiledMatrix {
         blocks_per_row: usize,
         data: AlignedBytes,
     },
+    /// Exact GGUF `Q5_1`: `w = d * q + m = d * (q - 16) + (m + 16 d)`, kept as `Q5_0` tiles plus one
+    /// offset `m + 16 d` per `[tile][32-value sub-block][row]`.
+    Q5_1 {
+        rows: usize,
+        cols: usize,
+        padded_rows: usize,
+        blocks_per_row: usize,
+        data: AlignedBytes,
+        offsets: Vec<[[f32; 4]; 8]>,
+    },
     /// Exact GGUF `Q3_K` (original bits and scales), dotted with `Q8_K` activations.
     Q3K {
         rows: usize,
@@ -1367,6 +1377,7 @@ impl TiledMatrix {
             | Self::Q4_1 { rows, .. }
             | Self::Q4 { rows, .. }
             | Self::Q5_0 { rows, .. }
+            | Self::Q5_1 { rows, .. }
             | Self::Q8_0 { rows, .. }
             | Self::IQ4NL { rows, .. }
             | Self::Q3K { rows, .. }
@@ -1395,6 +1406,7 @@ impl TiledMatrix {
             | Self::Q4_1 { cols, .. }
             | Self::Q4 { cols, .. }
             | Self::Q5_0 { cols, .. }
+            | Self::Q5_1 { cols, .. }
             | Self::Q8_0 { cols, .. }
             | Self::IQ4NL { cols, .. }
             | Self::Q3K { cols, .. }
@@ -1417,6 +1429,7 @@ impl TiledMatrix {
     #[inline]
     pub fn byte_len(&self) -> usize {
         match self {
+            Self::Q5_1 { data, offsets, .. } => data.len() + std::mem::size_of_val(offsets.as_slice()),
             Self::I2S { data, .. }
             | Self::Q3 { data, .. }
             | Self::Q4_0 { data, .. }
@@ -1451,6 +1464,7 @@ impl TiledMatrix {
             | Self::Q4_1 { blocks_per_row, .. }
             | Self::Q4 { blocks_per_row, .. }
             | Self::Q5_0 { blocks_per_row, .. }
+            | Self::Q5_1 { blocks_per_row, .. }
             | Self::Q8_0 { blocks_per_row, .. }
             | Self::IQ4NL { blocks_per_row, .. }
             | Self::Q3K { blocks_per_row, .. }
@@ -1472,14 +1486,14 @@ impl TiledMatrix {
 
     #[inline]
     pub fn uses_q8_0_act(&self) -> bool {
-        matches!(self, Self::Q4_0 { .. } | Self::Q4_1 { .. } | Self::Q5_0 { .. } | Self::Q8_0 { .. } | Self::IQ4NL { .. })
+        matches!(self, Self::Q4_0 { .. } | Self::Q4_1 { .. } | Self::Q5_0 { .. } | Self::Q5_1 { .. } | Self::Q8_0 { .. } | Self::IQ4NL { .. })
     }
 
     #[inline]
     pub fn supports_q8_0_act(&self) -> bool {
         matches!(
             self,
-            Self::Q4_0 { .. } | Self::Q4_1 { .. } | Self::Q4 { .. } | Self::Q5_0 { .. } | Self::Q8_0 { .. } | Self::IQ4NL { .. }
+            Self::Q4_0 { .. } | Self::Q4_1 { .. } | Self::Q4 { .. } | Self::Q5_0 { .. } | Self::Q5_1 { .. } | Self::Q8_0 { .. } | Self::IQ4NL { .. }
         )
     }
 
@@ -1523,6 +1537,7 @@ impl TiledMatrix {
             | Self::Q4_1 { padded_rows, .. }
             | Self::Q4 { padded_rows, .. }
             | Self::Q5_0 { padded_rows, .. }
+            | Self::Q5_1 { padded_rows, .. }
             | Self::Q8_0 { padded_rows, .. }
             | Self::IQ4NL { padded_rows, .. }
             | Self::Q3K { padded_rows, .. }
@@ -1572,6 +1587,8 @@ impl TiledMatrix {
             Self::pack_q4_1_from_raw(raw, rows, cols)
         } else if dtype == GgmlType::Q5_0 {
             Self::pack_q5_0_from_raw(raw, rows, cols)
+        } else if dtype == GgmlType::Q5_1 {
+            Self::pack_q5_1_from_raw(raw, rows, cols)
         } else if dtype == GgmlType::Q3K && cols % 256 == 0 {
             Self::pack_q3k_tiles_from_raw(raw, rows, cols)
         } else if cols % 256 == 0 && is_iq23(dtype) && iq_unpack() {
@@ -1817,6 +1834,29 @@ impl TiledMatrix {
             blocks_per_row,
             data,
         }
+    }
+
+    /// Exact repack of GGUF `Q5_1` rows: the 5-bit values and scales as `Q5_0` tiles, the mins as
+    /// offsets (see [`TiledMatrix::Q5_1`]).
+    pub fn pack_q5_1_from_raw(raw: &[u8], rows: usize, cols: usize) -> Self {
+        // `Q5_1` blocks are `Q5_0` blocks with `m` after `d`.
+        let mut q5_0 = Vec::with_capacity(raw.len() / 24 * 22);
+        for blk in raw.chunks_exact(24) {
+            q5_0.extend_from_slice(&blk[..2]);
+            q5_0.extend_from_slice(&blk[4..]);
+        }
+        let Self::Q5_0 { rows, cols, padded_rows, blocks_per_row, data } = Self::pack_q5_0_from_raw(&q5_0, rows, cols) else {
+            unreachable!()
+        };
+        let total_sub = cols / 32;
+        let mut offsets = vec![[[0.0f32; 4]; 8]; padded_rows / 4 * blocks_per_row];
+        for (i, blk) in raw.chunks_exact(24).take(rows * total_sub).enumerate() {
+            let (r, sub) = (i / total_sub, i % total_sub);
+            let d = crate::gguf::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            let m = crate::gguf::f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+            offsets[r / 4 * blocks_per_row + sub / 8][sub % 8][r % 4] = m + 16.0 * d;
+        }
+        Self::Q5_1 { rows, cols, padded_rows, blocks_per_row, data, offsets }
     }
 
     /// Exact repack of GGUF `Q3_K` rows (110 bytes per 256) into `Tile4x256Q3K`.
@@ -2708,6 +2748,10 @@ impl TiledMatrix {
             Self::Q5_0 { blocks_per_row, data, .. } => {
                 slab_gemv_q8k::<Tile4x256Q5_0>(data, *blocks_per_row, rg, act)
             }
+            Self::Q5_1 { blocks_per_row, .. } => {
+                let q8_0: Vec<Q8_0SuperBlock> = act[..*blocks_per_row].iter().map(q8k_to_q8_0).collect();
+                self.gemv_row_group_q8_0(rg, &q8_0)
+            }
             Self::Q8_0 { blocks_per_row, data, .. } => {
                 slab_gemv_q8k::<Tile4x256Q8_0>(data, *blocks_per_row, rg, act)
             }
@@ -2828,6 +2872,12 @@ impl TiledMatrix {
             Self::Q5_0 { blocks_per_row, data, .. } => {
                 slab_gemv_q8_0::<Tile4x256Q5_0>(data, *blocks_per_row, rg, act)
             }
+            Self::Q5_1 { blocks_per_row, data, offsets, .. } => {
+                let bpr = *blocks_per_row;
+                let mut out = slab_gemv_q8_0::<Tile4x256Q5_0>(data, bpr, rg, act);
+                add_q5_1_offsets(&offsets[rg * bpr..(rg + 1) * bpr], act, 1, 0, &mut out);
+                out
+            }
             Self::Q8_0 { blocks_per_row, data, .. } => {
                 slab_gemv_q8_0::<Tile4x256Q8_0>(data, *blocks_per_row, rg, act)
             }
@@ -2869,6 +2919,16 @@ impl TiledMatrix {
                 slab_gemm_batch_flat_q8_0::<Tile4x256Q5_0>(
                     data, *blocks_per_row, rg0, n_rg, b_cnt, acts_block_major, out_batch,
                 );
+            }
+            Self::Q5_1 { blocks_per_row, data, offsets, .. } => {
+                let bpr = *blocks_per_row;
+                slab_gemm_batch_flat_q8_0::<Tile4x256Q5_0>(data, bpr, rg0, n_rg, b_cnt, acts_block_major, out_batch);
+                for j in 0..n_rg {
+                    let off = &offsets[(rg0 + j) * bpr..(rg0 + j + 1) * bpr];
+                    for bi in 0..b_cnt {
+                        add_q5_1_offsets(off, acts_block_major, b_cnt, bi, &mut out_batch[j * b_cnt + bi]);
+                    }
+                }
             }
             Self::Q8_0 { blocks_per_row, data, .. } => {
                 slab_gemm_batch_flat_q8_0::<Tile4x256Q8_0>(
@@ -3024,6 +3084,11 @@ impl TiledMatrix {
                     data, *blocks_per_row, rg0, n_rg, batch_acts, batch_acts_t, out_batch,
                 );
             }
+            Self::Q5_1 { blocks_per_row, .. } => {
+                let flat: Vec<Q8_0SuperBlock> =
+                    (0..*blocks_per_row).flat_map(|b| batch_acts.iter().map(move |a| q8k_to_q8_0(&a[b]))).collect();
+                self.gemm_row_groups_batch_flat_q8_0(rg0, n_rg, batch_acts.len(), &flat, out_batch);
+            }
             Self::Q8_0 { blocks_per_row, data, .. } => {
                 slab_gemm_batch_multi_q8k::<Tile4x256Q8_0>(
                     data, *blocks_per_row, rg0, n_rg, batch_acts, batch_acts_t, out_batch,
@@ -3141,6 +3206,11 @@ impl TiledMatrix {
                 slab_gemm_batch_flat_q8k::<Tile4x256Q5_0>(
                     data, *blocks_per_row, rg0, n_rg, b_cnt, acts_block_major, acts_t_block_major, out_batch,
                 );
+            }
+            Self::Q5_1 { blocks_per_row, .. } => {
+                let flat: Vec<Q8_0SuperBlock> =
+                    acts_block_major[..*blocks_per_row * b_cnt].iter().map(q8k_to_q8_0).collect();
+                self.gemm_row_groups_batch_flat_q8_0(rg0, n_rg, b_cnt, &flat, out_batch);
             }
             Self::Q8_0 { blocks_per_row, data, .. } => {
                 slab_gemm_batch_flat_q8k::<Tile4x256Q8_0>(
@@ -8752,7 +8822,6 @@ unsafe fn q5_unpack_8_subblocks_avx2(
     ]
 }
 
-/// Scalar reference for [`gemv_tile4_q5_0`]: exact `Q5_0 x Q8_0` dot product.
 /// Scalar reference for [`gemv_tile4_iq4nl`] (same integer math, same float order).
 pub fn gemv_tile4_iq4nl_scalar(tiles: &[Tile4x256IQ4NL], act: &[Q8_0SuperBlock]) -> [f32; 4] {
     use crate::gguf::KVALUES_IQ4NL;
@@ -10163,6 +10232,27 @@ pub fn gemm_tile4_q8_0_batch_flat(
     }
 }
 
+/// Adds the `Q5_1` part of 4 dot products that `Q5_0` tiles leave out: `offset * sum(x)` per
+/// sub-block, activation `bi` of `b_cnt` in block-major order. Decode and batch share it, so both
+/// give the same bits.
+#[inline]
+fn add_q5_1_offsets(off: &[[[f32; 4]; 8]], acts: &[Q8_0SuperBlock], b_cnt: usize, bi: usize, out: &mut [f32; 4]) {
+    let mut sum = [0.0f32; 4];
+    for (b, tile) in off.iter().enumerate() {
+        let a = &acts[b * b_cnt + bi];
+        for s in 0..8 {
+            let x = a.d[s] * a.bsums[s] as f32;
+            for r in 0..4 {
+                sum[r] += tile[s][r] * x;
+            }
+        }
+    }
+    for r in 0..4 {
+        out[r] += sum[r];
+    }
+}
+
+/// Scalar reference for [`gemv_tile4_q5_0`]: exact `Q5_0 x Q8_0` dot product.
 pub fn gemv_tile4_q5_0_scalar(tiles: &[Tile4x256Q5_0], act: &[Q8_0SuperBlock]) -> [f32; 4] {
     let mut sum = [0.0f32; 4];
     for (tile, a) in tiles.iter().zip(act.iter()) {

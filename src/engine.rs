@@ -115,7 +115,8 @@ impl ModelConfig {
         // MoE GGUFs may only state the per-expert width.
         let intermediate_size = get_usize("feed_forward_length")
             .or_else(|_| get_usize("expert_feed_forward_length"))?;
-        let num_layers = get_usize("block_count")?;
+        // `block_count` includes the draft (MTP) layers some files carry after the model's own; they are not run.
+        let num_layers = get_usize("block_count")?.saturating_sub(get_usize("nextn_predict_layers").unwrap_or(0));
         let num_heads = get_usize("attention.head_count")?;
         if hidden_size == 0
             || intermediate_size == 0
@@ -154,20 +155,8 @@ impl ModelConfig {
         } else {
             0
         };
-        if is_gemma4 && get_meta("expert_count").and_then(|v| v.as_usize()).unwrap_or(0) > 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Gemma 4 mixture-of-experts models (26B-A4B) are not supported yet; the dense Gemma 4 models are",
-            ));
-        }
         // Qwen3.5: every `full_attention_interval`-th layer attends; the others are Gated DeltaNet.
         let is_qwen35 = arch == "qwen35" || arch == "qwen35moe";
-        if is_qwen35 && get_meta("expert_count").and_then(|v| v.as_usize()).unwrap_or(0) > 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Qwen3.5 mixture-of-experts models are not supported yet; the dense Qwen3.5 models are",
-            ));
-        }
         let gdn = if is_qwen35 {
             let g = |k: &str| get_meta(k).and_then(|v| v.as_usize()).unwrap_or(0);
             let dims = crate::gdn::GdnDims {
@@ -1814,6 +1803,7 @@ impl Engine {
                             &mut file,
                             l,
                             cfg.hidden_size,
+                            cfg.rms_eps,
                             p,
                             prefer_q4,
                             moe_store.as_ref(),
@@ -3303,7 +3293,10 @@ impl Engine {
             scratch.moe.xn[..d].copy_from_slice(&scratch.x_norm);
             let proj = scratch.proj_tmp.get();
             unsafe {
-                moe.forward(1, &mut scratch.moe, (*proj).as_mut_ptr(), d, pool);
+                moe.forward(1, &scratch.x, &mut scratch.moe, (*proj).as_mut_ptr(), d, pool);
+                if let Some(ref pn) = layer.norms.post_ffn_norm {
+                    rmsnorm_inplace(&mut (&mut *proj)[..d], pn, cfg.rms_eps);
+                }
                 let out = &*proj;
                 for i in 0..d {
                     scratch.x[i] += out[i];
@@ -4384,7 +4377,10 @@ impl Engine {
 
             // 6. Batched FFN: mixture of experts, BitNet exact `ReLU^2` Zero-Skipping, or Dense SwiGLU
             if let Some(ref moe) = layer.moe {
-                unsafe { moe.forward(b, &mut scratch.moe, proj_batch.as_mut_ptr(), d_stride, pool) };
+                unsafe {
+                    let x = std::slice::from_raw_parts(xs.as_mut_ptr(), b * d);
+                    moe.forward(b, x, &mut scratch.moe, proj_batch.as_mut_ptr(), d_stride, pool)
+                };
             } else if let Some((ref up_rows, ref down_cols)) = layer.relu2_exact_ffn {
                 let m_step = 16usize;
                 let m_tasks = (m_groups + m_step - 1) / m_step;
@@ -5077,7 +5073,7 @@ fn moe_expert_store(
     let mut per_layer_max = 0u64;
     for l in 0..num_layers {
         let mut layer = 0u64;
-        for part in ["gate", "up", "down"] {
+        for part in ["gate", "up", "gate_up", "down"] {
             if let Some(t) = gguf.tensors.get(&format!("blk.{l}.ffn_{part}_exps.weight")) {
                 layer += t.byte_len as u64;
             }

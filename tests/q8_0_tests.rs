@@ -87,3 +87,67 @@ fn q8_0_head_uses_q8_0_activations() {
         assert_eq!(got.to_bits(), dot_q8_0_q8_0(row, &z).to_bits());
     }
 }
+
+/// `Q5_1` keeps its 5-bit values, scales and mins: equal to the f64 reference, and batch equal to
+/// decode bit for bit, with both activation kinds.
+#[test]
+fn q5_1_tiles_match_reference_and_batch_matches_decode() {
+    use beebit::simd::{q8k_to_q8_0, quantize_f32_to_q8k, Q8KBlock};
+    for cols in [704usize, 1024] {
+        let (rows, b) = (12usize, 5usize);
+        let mut raw = Vec::new();
+        for i in 0..rows * cols / 32 {
+            raw.extend_from_slice(&f32_to_f16(0.002 + (i % 50) as f32 * 0.0007).to_le_bytes());
+            raw.extend_from_slice(&f32_to_f16(-0.03 - (i % 37) as f32 * 0.0011).to_le_bytes());
+            raw.extend((0..20).map(|j| ((i * 131 + j * 77 + i * j * 13) % 256) as u8));
+        }
+        let m = TiledMatrix::from_gguf_raw(&raw, GgmlType::Q5_1, rows, cols, false);
+        assert!(matches!(m, TiledMatrix::Q5_1 { .. }) && m.uses_q8_0_act());
+        let bpr = cols.div_ceil(256);
+        let row_bytes = cols / 32 * 24;
+        let k_acts: Vec<Vec<Q8KBlock>> = (0..b)
+            .map(|bi| {
+                let mut x = activations(bpr * 256, bi);
+                x[cols..].fill(0.0);
+                let mut q = vec![Q8KBlock::default(); bpr];
+                quantize_f32_to_q8k(&x, &mut q);
+                q
+            })
+            .collect();
+        let acts: Vec<Vec<Q8_0SuperBlock>> = (0..b)
+            .map(|bi| {
+                let mut x = activations(bpr * 256, bi);
+                x[cols..].fill(0.0);
+                let mut q = vec![Q8_0SuperBlock::default(); bpr];
+                quantize_f32_to_q8_0(&x, &mut q);
+                q
+            })
+            .collect();
+        let flat: Vec<Q8_0SuperBlock> = (0..bpr).flat_map(|k| acts.iter().map(move |a| a[k])).collect();
+        let k_flat: Vec<Q8KBlock> = (0..bpr).flat_map(|k| k_acts.iter().map(move |a| a[k])).collect();
+        let n_rg = rows / 4;
+        let (mut out, mut k_out) = (vec![[0.0f32; 4]; n_rg * b], vec![[0.0f32; 4]; n_rg * b]);
+        m.gemm_row_groups_batch_flat_q8_0(0, n_rg, b, &flat, &mut out);
+        m.gemm_row_groups_batch_flat(0, n_rg, b, &k_flat, &k_flat, &mut k_out);
+        let check = |r: usize, bi: usize, act: &[Q8_0SuperBlock], one: f32, batch: f32| {
+            let mut w = vec![0f32; cols];
+            dequantize_row_slice(&raw[r * row_bytes..(r + 1) * row_bytes], GgmlType::Q5_1, &mut w);
+            let term = |i: usize| w[i] as f64 * (act[i / 256].d[(i % 256) / 32] as f64 * act[i / 256].qs[i % 256] as f64);
+            let want: f64 = (0..cols).map(term).sum();
+            let size: f64 = (0..cols).map(|i| term(i).abs()).sum();
+            assert!((one as f64 - want).abs() <= 1e-6 * size, "cols {cols} row {r} act {bi}: {one} vs {want}");
+            assert_eq!(one.to_bits(), batch.to_bits(), "cols {cols} row {r}: batch differs from decode");
+        };
+        for rg in 0..n_rg {
+            for bi in 0..b {
+                let v = m.gemv_row_group_q8_0(rg, &acts[bi]);
+                let vk = m.gemv_row_group(rg, &k_acts[bi]);
+                let conv: Vec<Q8_0SuperBlock> = k_acts[bi].iter().map(q8k_to_q8_0).collect();
+                for k in 0..4 {
+                    check(rg * 4 + k, bi, &acts[bi], v[k], out[rg * b + bi][k]);
+                    check(rg * 4 + k, bi, &conv, vk[k], k_out[rg * b + bi][k]);
+                }
+            }
+        }
+    }
+}

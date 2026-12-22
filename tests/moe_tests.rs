@@ -19,6 +19,8 @@ enum ExpertType {
     F16,
     Q8_0,
     Q4_0,
+    /// Random valid blocks: `(gate and up, down)`.
+    Low(GgmlType, GgmlType),
 }
 
 #[derive(Clone)]
@@ -164,6 +166,41 @@ fn quantize_q8_0(x: &[f32]) -> (Vec<u8>, Vec<f32>) {
     (bytes, deq)
 }
 
+/// Rows of `t` with random bits, scaled to a standard deviation of about `std` (and what they decode to).
+fn random_blocks(t: GgmlType, n: usize, std: f32, seed: u64) -> (Vec<u8>, Vec<f32>) {
+    let (elems, bs) = t.block_geometry();
+    let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut raw: Vec<u8> = (0..n / elems * bs).map(|_| ((r.next_f32() + 1.0) * 127.99) as u8).collect();
+    let set = |raw: &mut [u8], d: f32| {
+        for blk in raw.chunks_exact_mut(bs) {
+            let put = |b: &mut [u8], v: f32| b.copy_from_slice(&f32_to_f16(v).to_le_bytes());
+            match t {
+                GgmlType::Q2K => {
+                    put(&mut blk[80..82], d);
+                    put(&mut blk[82..84], d * 1.4);
+                }
+                GgmlType::Q3K => put(&mut blk[108..110], d),
+                GgmlType::Q4K => {
+                    put(&mut blk[0..2], d);
+                    put(&mut blk[2..4], d * 7.5);
+                }
+                GgmlType::Q5_1 => {
+                    put(&mut blk[0..2], d);
+                    put(&mut blk[2..4], d * -15.0);
+                }
+                _ => put(&mut blk[0..2], d),
+            }
+        }
+    };
+    let mut deq = vec![0.0f32; n];
+    set(&mut raw, 0.01);
+    beebit::gguf::try_dequantize_row_slice(&raw, t, &mut deq).unwrap();
+    let rms = (deq.iter().map(|v| v * v).sum::<f32>() / n as f32).sqrt();
+    set(&mut raw, 0.01 * std / rms);
+    beebit::gguf::try_dequantize_row_slice(&raw, t, &mut deq).unwrap();
+    (raw, deq)
+}
+
 /// Writes the model; expert tensors in `c.experts` format (the reference weights are replaced by
 /// their dequantized values so both sides see the same numbers).
 fn write_model(c: &Synth, w: &mut Weights, path: &Path, tokenizer: Option<&GgufFile>) {
@@ -227,6 +264,15 @@ fn write_model(c: &Synth, w: &mut Weights, path: &Path, tokenizer: Option<&GgufF
                     let (bytes, deq) = quantize_q4_0(vals);
                     *vals = deq;
                     g.add_tensor(&n(name), &dims, GgmlType::Q4_0, bytes).unwrap();
+                }
+                ExpertType::Low(gate_up, down) => {
+                    let is_down = name.starts_with("ffn_down");
+                    let t = if is_down { down } else { gate_up };
+                    let std = if is_down { 3.0 / (c.n_ff as f32).sqrt() } else { 1.0 / (c.d as f32).sqrt() };
+                    let seed = c.seed * 1000 + l as u64 * 10 + name.len() as u64;
+                    let (bytes, deq) = random_blocks(t, vals.len(), std, seed);
+                    *vals = deq;
+                    g.add_tensor(&n(name), &dims, t, bytes).unwrap();
                 }
             }
         }
@@ -388,23 +434,26 @@ fn argmax(v: &[f32]) -> usize {
 }
 
 fn check_against_reference(c: &Synth, tag: &str) {
-    let tokens = test_tokens(24, c.vocab);
-    // Pick the first seed whose routing has no near-ties.
-    let mut c = c.clone();
-    let (mut w, want) = loop {
-        let mut w = make_weights(&c);
-        if c.experts != ExpertType::F16 {
-            write_model(&c, &mut w, &tmp_model_path(tag), None);
-        }
-        let (want, margin) = reference_logits_margin(&c, &w, &tokens, c.norm_meta.unwrap_or(true));
-        if margin > 0.01 * c.router_std {
-            break (w, want);
-        }
-        eprintln!("{tag}: seed {} has a routing near-tie ({margin:.4}), trying the next", c.seed);
-        c.seed += 1000;
-    };
+    let mut w = make_weights(c);
     let path = tmp_model_path(tag);
-    write_model(&c, &mut w, &path, None);
+    // Quantized experts: also replaces the reference weights by what the file decodes to.
+    write_model(c, &mut w, &path, None);
+    // Tokens for which every layer routes clearly: with a near-tie, activation rounding alone can
+    // change the chosen expert.
+    let (mut tokens, mut want) = (Vec::new(), Vec::new());
+    for t in test_tokens(c.vocab, c.vocab) {
+        tokens.push(t);
+        let (logits, margin) = reference_logits_margin(c, &w, &tokens, c.norm_meta.unwrap_or(true));
+        if margin > 0.15 * c.router_std {
+            want = logits;
+        } else {
+            tokens.pop();
+        }
+        if tokens.len() == 24 {
+            break;
+        }
+    }
+    assert_eq!(tokens.len(), 24, "{tag}: no clearly routed token sequence");
     let got = engine_decode_logits(&path, &tokens, 4);
     let _ = std::fs::remove_file(&path);
     let mut worst = 1.0f64;
@@ -417,7 +466,9 @@ fn check_against_reference(c: &Synth, tag: &str) {
         top1 += usize::from(argmax(g) == argmax(r));
     }
     eprintln!("{tag}: worst cosine {worst:.5}, top-1 agreement {top1}/{}", tokens.len());
-    assert!(worst > 0.997, "{tag}: logits differ from the f32 reference (cosine {worst})");
+    // The 8-bit activations alone give 0.9995 after one layer; every further layer amplifies that.
+    let limit = if c.n_layer == 1 { 0.998 } else { 0.997 };
+    assert!(worst > limit, "{tag}: logits differ from the f32 reference (cosine {worst})");
     assert!(top1 * 10 >= tokens.len() * 9, "{tag}: top-1 agreement {top1}/{}", tokens.len());
 }
 
@@ -563,6 +614,50 @@ fn moe_streamed_experts_match_resident_bit_for_bit() {
         assert!(s1, "{tag}: a 1 MB budget must stream the experts");
         assert_eq!(dec_ram, dec_disk, "{tag}: streamed decode logits differ");
         assert_eq!(nll_ram, nll_disk, "{tag}: streamed batch NLLs differ");
+    }
+}
+
+/// The expert formats of 2-3 bit files (Qwen3 30B, Qwen3.5 35B, Gemma 4 26B): equal to the f32
+/// reference, prefill equal to decode and streamed equal to resident, bit for bit.
+#[test]
+fn moe_low_bit_experts() {
+    use GgmlType::*;
+    let cases = [
+        (IQ2XXS, IQ3XXS, 256),
+        (IQ2XS, IQ4XS, 256),
+        (IQ2S, IQ2S, 256),
+        (IQ3XXS, IQ3S, 256),
+        (IQ3S, Q3K, 256),
+        (Q2K, Q3K, 256),
+        (Q3K, Q2K, 256),
+        // Experts whose width is not a multiple of 256 (Gemma 4: 704) have 32-value blocks below.
+        (IQ2XXS, IQ4NL, 320),
+        (Q4K, Q5_1, 320),
+    ];
+    for (i, (gate_up, down, n_ff)) in cases.into_iter().enumerate() {
+        let tag = format!("low_{gate_up:?}_{down:?}");
+        let c = Synth { experts: ExpertType::Low(gate_up, down), n_ff, n_layer: 1, seed: 41 + i as u64, ..Synth::small() };
+        check_against_reference(&c, &tag);
+
+        let c = Synth { n_expert: 16, k: 4, n_layer: 3, ..c };
+        let mut w = make_weights(&c);
+        let path = tmp_model_path(&tag);
+        write_model(&c, &mut w, &path, None);
+        let tokens = test_tokens(24, c.vocab);
+        let (dec_ram, nll_ram, s0) = engine_run(&path, &tokens, None);
+        let (dec_disk, nll_disk, s1) = engine_run(&path, &tokens, Some(1));
+        let gguf = GgufFile::open(&path).unwrap();
+        let pool = SubCorePool::new(4);
+        let eng = Engine::load(&gguf, &pool, EngineMode::Exact, 256, None).unwrap();
+        for n in [2usize, 7, 24] {
+            let (mut kv, mut sc, mut lg) = (eng.new_kv_cache(), eng.new_scratch(&pool), Vec::new());
+            eng.prefill_tokens_logits(&tokens[..n], 0, &mut kv, &mut sc, &pool, EngineMode::Exact, &mut lg);
+            assert!(lg == dec_ram[n - 1], "{tag}: prefill of {n} tokens differs from decode");
+        }
+        drop(gguf);
+        let _ = std::fs::remove_file(&path);
+        assert!(!s0 && s1, "{tag}: resident {s0}, streamed {s1}");
+        assert!(dec_ram == dec_disk && nll_ram == nll_disk, "{tag}: streamed experts give other bits");
     }
 }
 

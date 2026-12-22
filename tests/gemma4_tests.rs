@@ -37,7 +37,15 @@ const PLE: usize = 32;
 const VOCAB: usize = 320;
 const WINDOW: usize = 6;
 const EPS: f32 = 1e-6;
+thread_local! {
+    /// Smallest router-logit gap between the last used and the first unused expert since it was reset.
+    static MARGIN: std::cell::Cell<f32> = const { std::cell::Cell::new(f32::INFINITY) };
+}
 const SOFTCAP: f32 = 30.0;
+/// MoE variant (26B-A4B): routed experts next to the normal FFN, used per token, expert width.
+const N_EXP: usize = 8;
+const N_USED: usize = 2;
+const EXP_FF: usize = 320;
 
 fn hd(l: usize) -> usize {
     if SWA[l] {
@@ -60,10 +68,11 @@ fn kv_src(l: usize) -> usize {
 /// Weights by name: `(gguf dims, values)`.
 struct Model {
     t: Vec<(String, Vec<u64>, Vec<f32>)>,
+    moe: bool,
 }
 
 impl Model {
-    fn new() -> Self {
+    fn new(moe: bool) -> Self {
         let mut t = Vec::new();
         let mut seed = 1u64;
         let add = |t: &mut Vec<(String, Vec<u64>, Vec<f32>)>, name: String, dims: Vec<u64>, v: Vec<f32>| {
@@ -111,12 +120,31 @@ impl Model {
             add(&mut t, b("ffn_up.weight"), vec![D as u64, m as u64], rnd(m * D, 0.08));
             add(&mut t, b("ffn_down.weight"), vec![m as u64, D as u64], rnd(D * m, 0.08));
             add(&mut t, b("post_ffw_norm.weight"), vec![D as u64], norm(D, 600 + l as u64));
+            if moe {
+                let (d, f, e) = (D as u64, EXP_FF as u64, N_EXP as u64);
+                add(&mut t, b("ffn_gate_inp.weight"), vec![d, e], rnd(N_EXP * D, 4.0));
+                add(&mut t, b("ffn_gate_inp.scale"), vec![d], norm(D, 1000 + l as u64));
+                add(&mut t, b("ffn_down_exps.weight"), vec![f, d, e], rnd(N_EXP * D * EXP_FF, 0.08));
+                add(&mut t, b("ffn_down_exps.scale"), vec![e], norm(N_EXP, 1100 + l as u64));
+                add(&mut t, b("pre_ffw_norm_2.weight"), vec![d], norm(D, 1200 + l as u64));
+                add(&mut t, b("post_ffw_norm_1.weight"), vec![d], norm(D, 1300 + l as u64));
+                add(&mut t, b("post_ffw_norm_2.weight"), vec![d], norm(D, 1400 + l as u64));
+                // Both layouts found in files: gate and up fused per expert, or two tensors.
+                let gate_up = rnd(N_EXP * 2 * EXP_FF * D, 0.08);
+                if l % 2 == 0 {
+                    add(&mut t, b("ffn_gate_up_exps.weight"), vec![d, 2 * f, e], gate_up);
+                } else {
+                    let (gate, up) = gate_up.split_at(N_EXP * EXP_FF * D);
+                    add(&mut t, b("ffn_gate_exps.weight"), vec![d, f, e], gate.to_vec());
+                    add(&mut t, b("ffn_up_exps.weight"), vec![d, f, e], up.to_vec());
+                }
+            }
             add(&mut t, b("inp_gate.weight"), vec![D as u64, PLE as u64], rnd(PLE * D, 0.1));
             add(&mut t, b("proj.weight"), vec![PLE as u64, D as u64], rnd(D * PLE, 0.1));
             add(&mut t, b("post_norm.weight"), vec![D as u64], norm(D, 700 + l as u64));
             add(&mut t, b("layer_output_scale.weight"), vec![1], vec![0.5 + 0.2 * l as f32]);
         }
-        Self { t }
+        Self { t, moe }
     }
 
     fn get(&self, name: &str) -> &[f32] {
@@ -186,6 +214,11 @@ impl Model {
         kvs.push(kv_u32("embedding_length_per_layer_input", PLE as u32));
         kvs.push(kv_f32("final_logit_softcapping", SOFTCAP));
         kvs.push(kv_u32("context_length", 4096));
+        if self.moe {
+            kvs.push(kv_u32("expert_count", N_EXP as u32));
+            kvs.push(kv_u32("expert_used_count", N_USED as u32));
+            kvs.push(kv_u32("expert_feed_forward_length", EXP_FF as u32));
+        }
         kvs.push(Box::new(|b| {
             s_(b, "gemma4.attention.sliding_window_pattern");
             u32_(b, 9);
@@ -226,7 +259,39 @@ impl Model {
     // ---- f32 reference ----
 
     fn matvec(&self, name: &str, x: &[f32], rows: usize) -> Vec<f32> {
-        let w = self.get(name);
+        Self::mul(self.get(name), name, x, rows)
+    }
+
+    /// Routed experts of layer `l`: `h` is the hidden state before any FFN norm.
+    fn experts(&self, l: usize, h: &[f32]) -> Vec<f32> {
+        let b = |s: &str| format!("blk.{l}.{s}");
+        let r: Vec<f32> = rmsnorm(h, Some(self.get(&b("ffn_gate_inp.scale"))), EPS).iter().map(|v| v / (D as f32).sqrt()).collect();
+        let lg = self.matvec(&b("ffn_gate_inp.weight"), &r, N_EXP);
+        let p: Vec<f64> = lg.iter().map(|&v| (v as f64).exp()).collect();
+        let mut order: Vec<usize> = (0..N_EXP).collect();
+        order.sort_by(|&a, &b| p[b].total_cmp(&p[a]));
+        MARGIN.with(|m| m.set(m.get().min(lg[order[N_USED - 1]] - lg[order[N_USED]])));
+        let sum: f64 = order[..N_USED].iter().map(|&e| p[e]).sum();
+        let x = rmsnorm(h, Some(self.get(&b("pre_ffw_norm_2.weight"))), EPS);
+        let n = EXP_FF * D;
+        let mut y = vec![0.0f32; D];
+        for &e in &order[..N_USED] {
+            let (gw, uw) = if self.has(&b("ffn_gate_up_exps.weight")) {
+                let w = &self.get(&b("ffn_gate_up_exps.weight"))[2 * e * n..2 * (e + 1) * n];
+                w.split_at(n)
+            } else {
+                (&self.get(&b("ffn_gate_exps.weight"))[e * n..(e + 1) * n], &self.get(&b("ffn_up_exps.weight"))[e * n..(e + 1) * n])
+            };
+            let (g, u) = (Self::mul(gw, "gate", &x, EXP_FF), Self::mul(uw, "up", &x, EXP_FF));
+            let a: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| gelu(g) * u).collect();
+            let o = Self::mul(&self.get(&b("ffn_down_exps.weight"))[e * n..(e + 1) * n], "down", &a, D);
+            let w = (p[e] / sum) as f32 * self.get(&b("ffn_down_exps.scale"))[e];
+            y.iter_mut().zip(&o).for_each(|(y, o)| *y += w * o);
+        }
+        rmsnorm(&y, Some(self.get(&b("post_ffw_norm_2.weight"))), EPS)
+    }
+
+    fn mul(w: &[f32], name: &str, x: &[f32], rows: usize) -> Vec<f32> {
         let cols = x.len();
         assert_eq!(w.len(), rows * cols, "{name}");
         (0..rows).map(|r| (0..cols).map(|c| w[r * cols + c] as f64 * x[c] as f64).sum::<f64>() as f32).collect()
@@ -330,7 +395,11 @@ fn reference_logits(m: &Model, tokens: &[u32]) -> Vec<Vec<f32>> {
             let g = m.matvec(&b("ffn_gate.weight"), &f, FFN[l]);
             let u = m.matvec(&b("ffn_up.weight"), &f, FFN[l]);
             let a: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| gelu(g) * u).collect();
-            let y = m.matvec(&b("ffn_down.weight"), &a, D);
+            let mut y = m.matvec(&b("ffn_down.weight"), &a, D);
+            if m.moe {
+                y = rmsnorm(&y, Some(m.get(&b("post_ffw_norm_1.weight"))), EPS);
+                y.iter_mut().zip(m.experts(l, &x)).for_each(|(y, e)| *y += e);
+            }
             let y = rmsnorm(&y, Some(m.get(&b("post_ffw_norm.weight"))), EPS);
             for i in 0..D {
                 x[i] += y[i];
@@ -351,6 +420,24 @@ fn reference_logits(m: &Model, tokens: &[u32]) -> Vec<Vec<f32>> {
     all
 }
 
+/// `n` tokens for which every layer routes clearly: with a near-tie, rounding alone can change the
+/// chosen expert, which no engine can match. (A dense model takes the first `n` candidates.)
+fn clear_tokens(m: &Model, n: usize) -> Vec<u32> {
+    let mut toks: Vec<u32> = Vec::new();
+    for i in 0..VOCAB as u32 {
+        toks.push((i * 37 + 5) % VOCAB as u32);
+        MARGIN.with(|g| g.set(f32::INFINITY));
+        reference_logits(m, &toks);
+        if MARGIN.with(|g| g.get()) < 0.35 {
+            toks.pop();
+        }
+        if toks.len() == n {
+            return toks;
+        }
+    }
+    panic!("no clearly routed token sequence");
+}
+
 fn cosine(a: &[f32], b: &[f32]) -> f64 {
     let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
     let na: f64 = a.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
@@ -360,8 +447,16 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 
 #[test]
 fn gemma4_synthetic_matches_reference() {
-    let m = Model::new();
-    let path = std::env::temp_dir().join("beebit_test_gemma4_synth.gguf");
+    check_synthetic(Model::new(false), "beebit_test_gemma4_synth.gguf");
+}
+
+#[test]
+fn gemma4_moe_synthetic_matches_reference() {
+    check_synthetic(Model::new(true), "beebit_test_gemma4_moe_synth.gguf");
+}
+
+fn check_synthetic(m: Model, file: &str) {
+    let path = std::env::temp_dir().join(file);
     m.write(&path);
     let gguf = GgufFile::open(&path).expect("open synthetic gemma4");
     let pool = SubCorePool::new(4);
@@ -377,7 +472,7 @@ fn gemma4_synthetic_matches_reference() {
     assert_eq!(eng.cfg.kv_values_per_token(), 128 + 128);
 
     // 12 tokens: longer than the sliding window.
-    let tokens: Vec<u32> = (0..12u32).map(|i| (i * 37 + 5) % VOCAB as u32).collect();
+    let tokens = clear_tokens(&m, 12);
     let want = reference_logits(&m, &tokens);
 
     // Decode, token by token.
@@ -387,10 +482,13 @@ fn gemma4_synthetic_matches_reference() {
     for (p, &t) in tokens.iter().enumerate() {
         eng.forward_token_logits(t, p, &mut kv_d, &mut sc_d, &pool, EngineMode::Exact, &mut logits);
         let c = cosine(&logits, &want[p]);
+        eprintln!("decode pos {p}: cosine {c:.5}");
         // Q8 weights and activations: about 0.999 (without RoPE in the reference it drops to ~0.8).
         assert!(c > 0.997, "decode pos {p}: cosine {c} to the reference");
         let am = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
-        assert_eq!(am(&logits), am(&want[p]), "decode pos {p}: argmax differs from the reference");
+        let (w, sd) = (&want[p], (want[p].iter().map(|z| z * z).sum::<f32>() / VOCAB as f32).sqrt());
+        // The best token of the reference, or one it scores the same within the rounding noise.
+        assert!(w[am(w)] - w[am(&logits)] < 0.1 * sd, "decode pos {p}: argmax differs from the reference");
         assert!(logits.iter().all(|z| z.abs() <= SOFTCAP), "softcap not applied");
         decode_last = logits.clone();
     }

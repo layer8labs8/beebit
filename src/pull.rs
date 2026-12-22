@@ -609,14 +609,13 @@ pub struct SupportedFamily {
 /// Families checked against llama.cpp (same file, same text: perplexity and tokens match).
 pub const SUPPORTED_FAMILIES: &[SupportedFamily] = &[
     SupportedFamily { arch: "qwen3", label: "Qwen3 (0.6B - 32B)", search: "Qwen3-", keep: &["qwen3-#.#b", "qwen3-#b", "qwen3-##b"] },
-    // Dense Qwen3.5 only: 35B-A3B and 122B-A10B (`qwen35moe`) are not supported yet.
     SupportedFamily { arch: "qwen35", label: "Qwen3.5 (0.8B - 27B)", search: "Qwen3.5-", keep: &["qwen3.5-#.#b", "qwen3.5-#b", "qwen3.5-27b"] },
+    SupportedFamily { arch: "qwen35moe", label: "Qwen3.5 MoE (35B-A3B)", search: "Qwen3.5-35B-A3B", keep: &["qwen3.5-35b-a3b"] },
     SupportedFamily { arch: "qwen3moe", label: "Qwen3 MoE (30B-A3B)", search: "Qwen3-30B-A3B", keep: &["qwen3-30b-a3b"] },
     SupportedFamily { arch: "qwen2", label: "Qwen2.5, DeepSeek-R1-Distill-Qwen", search: "Qwen2.5-", keep: &["qwen2.5-#", "r1-distill-qwen"] },
     SupportedFamily { arch: "llama", label: "Llama 3.x", search: "Llama-3", keep: &["llama-3.#-#", "llama-3-#", "r1-distill-llama"] },
     SupportedFamily { arch: "gemma3", label: "Gemma 3", search: "gemma-3-", keep: &["gemma-3-#"] },
-    // Dense Gemma 4 only: the 26B-A4B mixture-of-experts model is not supported yet.
-    SupportedFamily { arch: "gemma4", label: "Gemma 4 (E2B - 12B)", search: "gemma-4-", keep: &["gemma-4-e#b", "gemma-4-12b"] },
+    SupportedFamily { arch: "gemma4", label: "Gemma 4 (E2B - 12B, 26B-A4B MoE)", search: "gemma-4-", keep: &["gemma-4-e#b", "gemma-4-12b", "gemma-4-26b-a4b"] },
     SupportedFamily { arch: "phi3", label: "Phi-4-mini", search: "Phi-4-mini", keep: &["phi-4-mini"] },
     SupportedFamily { arch: "mistral3", label: "Ministral 3 (3B - 14B)", search: "Ministral-3-", keep: &["ministral-3-#"] },
     // Older Mistral files say `llama`; the repo name tells them apart from Llama 3.
@@ -641,7 +640,7 @@ pub fn name_matches_pattern(name: &str, pat: &str) -> bool {
 
 /// Families people often look for that BeeBit does not run yet.
 pub const UNSUPPORTED_FAMILIES: &str =
-    "Gemma 2, Gemma 4 26B-A4B (MoE), Qwen3.5 MoE (35B-A3B), Phi-3, DeepSeek V2/V3, gpt-oss, Mamba, RWKV, vision (mmproj) files";
+    "Gemma 2, Phi-3, DeepSeek V2/V3, gpt-oss, Mamba, RWKV, vision (mmproj) files";
 
 /// Quant types in file names, longest first so `IQ2_XXS` is not read as `IQ2_XS`.
 const QUANT_NAMES: &[(&str, bool)] = &[

@@ -1615,6 +1615,15 @@ impl Engine {
         )
     }
 
+    /// Reads experts kept on disk into memory while the user is still typing (see
+    /// [`ExpertStore::preload`]). The list of experts to begin with is a small file in `dir`.
+    pub fn preload_experts(&self, model: &Path, dir: Option<&Path>) {
+        let (Some(st), Some(dir), Some(name)) = (&self.moe_store, dir, model.file_name()) else { return };
+        let _ = std::fs::create_dir_all(dir);
+        let len = model.metadata().map_or(0, |m| m.len());
+        st.preload(dir.join(format!("{}.{len}.experts", name.to_string_lossy())));
+    }
+
     /// Loads the model with universal automatic GPU + CPU Hybrid offload (`--gpu-layers auto|0|N`).
     /// Works on any OpenCL GPU from 2 GB MX230 to 24 GB RTX 4090, never duplicating GPU layers in CPU RAM!
     #[allow(clippy::too_many_arguments)]

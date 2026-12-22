@@ -704,6 +704,56 @@ fn moe_streamed_cache_keeps_experts_across_prefill_passes() {
     assert!(last > 0.3, "expert cache hit rate after warm-up is {last:.2}");
 }
 
+/// Experts that earlier questions needed are read before the next first question, which then gives the
+/// same bits with fewer reads; a damaged list is ignored.
+#[test]
+fn moe_experts_of_earlier_questions_are_read_before_the_first() {
+    let c = Synth { experts: ExpertType::F16, seed: 53, n_expert: 16, k: 2, n_layer: 4, ..Synth::small() };
+    let mut w = make_weights(&c);
+    let path = tmp_model_path("preload");
+    write_model(&c, &mut w, &path, None);
+    let dir = path.with_extension("lists");
+    let tokens = test_tokens(100, c.vocab);
+    let gguf = GgufFile::open(&path).unwrap();
+    let pool = SubCorePool::new(4);
+    // Returns (experts read for the question, bytes read before it, its logits, those of the next word).
+    let ask = |preload: bool| {
+        let eng = Engine::load_with_moe_cache(&gguf, &pool, EngineMode::Exact, 256, 0.5).unwrap();
+        let st = eng.moe_store.clone().expect("streamed");
+        if preload {
+            eng.preload_experts(&path, Some(&dir));
+            let (mut last, mut same) = (0, 0);
+            while same < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                same = if st.early_bytes() == last { same + 1 } else { 0 };
+                last = st.early_bytes();
+            }
+        }
+        let (mut kv, mut sc, mut a, mut b) = (eng.new_kv_cache(), eng.new_scratch(&pool), Vec::new(), Vec::new());
+        let m0 = st.stats().1;
+        eng.prefill_tokens_logits(&tokens, 0, &mut kv, &mut sc, &pool, EngineMode::Exact, &mut a);
+        let m1 = st.stats().1;
+        eng.prefill_tokens_logits(&tokens[..1], 100, &mut kv, &mut sc, &pool, EngineMode::Exact, &mut b);
+        (m1 - m0, st.early_bytes(), a, b)
+    };
+    let plain = ask(false);
+    assert_eq!(plain.1, 0);
+    let first = ask(true);
+    let list = std::fs::read_dir(&dir).unwrap().next().expect("a list").unwrap().path();
+    assert!(std::fs::read(&list).unwrap()[8..].iter().any(|&c| c == 1), "the question was not noted");
+    let second = ask(true);
+    std::fs::write(&list, b"BEEXPRT1 cut").unwrap();
+    let damaged = ask(true);
+    drop(gguf);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!("experts read for the question: {} without, {} first time, {} with a list", plain.0, first.0, second.0);
+    for r in [&first, &second, &damaged] {
+        assert!(r.1 > 0 && r.0 < plain.0, "read {} experts, {} without", r.0, plain.0);
+        assert!(r.2 == plain.2 && r.3 == plain.3, "other bits");
+    }
+}
+
 #[test]
 fn moe_streamed_cache_serves_decode_after_prefill() {
     // A prefill fills the cache with experts on probation; decode must still be able to bring

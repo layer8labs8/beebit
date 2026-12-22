@@ -21,8 +21,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 /// Gate and up rows are interleaved in strips of this many 4-row groups (as the dense FFN does).
@@ -282,6 +282,65 @@ pub struct ExpertStore {
     staged_hits: AtomicU64,
     misses: AtomicU64,
     bytes_read: AtomicU64,
+    /// Bytes read by [`ExpertStore::preload`] before the first question.
+    early: AtomicU64,
+    asked: Mutex<Option<Asked>>,
+}
+
+/// Which experts earlier questions needed, kept in a small file across restarts: short questions share
+/// about 80% of their experts, so these are worth reading before the next first question arrives.
+struct Asked {
+    path: PathBuf,
+    n_expert: usize,
+    /// Questions that needed expert `e` of layer `l`, at `l * n_expert + e`.
+    counts: Vec<u8>,
+    /// Experts of the question being read now.
+    now: HashSet<usize>,
+}
+
+impl Asked {
+    const MAGIC: &'static [u8; 8] = b"BEEXPRT1";
+    /// All counts are halved when one passes this, so that the list follows what is asked lately.
+    const MAX: u8 = 32;
+
+    fn open(path: PathBuf, n_layers: usize, n_expert: usize) -> Self {
+        let mut counts = vec![0u8; n_layers * n_expert];
+        if let Ok(b) = std::fs::read(&path) {
+            // Another shape or a half-written file: start a new list.
+            if b.len() == 8 + counts.len() && b.starts_with(Self::MAGIC) {
+                counts.copy_from_slice(&b[8..]);
+            }
+        }
+        Self { path, n_expert, counts, now: HashSet::new() }
+    }
+
+    /// Notes the experts of one pass over a question; the first pass that writes ends the question.
+    fn note(&mut self, layer: u32, wanted: &[u32], question: bool) {
+        if question {
+            self.now.extend(wanted.iter().map(|&e| layer as usize * self.n_expert + e as usize));
+            return;
+        }
+        if self.now.is_empty() {
+            return;
+        }
+        for i in self.now.drain() {
+            self.counts[i] = self.counts[i].saturating_add(1);
+        }
+        if self.counts.iter().any(|&c| c > Self::MAX) {
+            self.counts.iter_mut().for_each(|c| *c /= 2);
+        }
+        // Only a hint for the next start: a failed write costs nothing but that.
+        let _ = std::fs::write(&self.path, [Self::MAGIC.as_slice(), &self.counts].concat());
+    }
+
+    /// Experts to read first, most asked for first. Read in chunks sorted by place in the file, which
+    /// a hard disk needs.
+    fn order(&self) -> Vec<(u32, u32)> {
+        let mut v: Vec<usize> = (0..self.counts.len()).collect();
+        v.sort_by_key(|&i| std::cmp::Reverse(self.counts[i]));
+        v.chunks_mut(256).for_each(|c| c.sort_unstable());
+        v.into_iter().map(|i| ((i / self.n_expert) as u32, (i % self.n_expert) as u32)).collect()
+    }
 }
 
 const AGE_EVERY: u64 = 4096;
@@ -318,7 +377,57 @@ impl ExpertStore {
             staged_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             bytes_read: AtomicU64::new(0),
+            early: AtomicU64::new(0),
+            asked: Mutex::new(None),
         }))
+    }
+
+    /// Bytes read by [`Self::preload`] so far.
+    pub fn early_bytes(&self) -> u64 {
+        self.early.load(Ordering::Relaxed)
+    }
+
+    /// Fills the free part of the cache in the background until the first question arrives, starting
+    /// with the experts earlier questions needed (see [`Asked`], kept in `list`).
+    pub fn preload(self: &Arc<Self>, list: PathBuf) {
+        let sources: HashMap<u32, Arc<StreamSource>> =
+            self.sources.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+        let (Some(last), Some(n_expert)) = (sources.keys().max(), sources.values().map(|s| s.n_expert).max()) else { return };
+        let asked = Asked::open(list, *last as usize + 1, n_expert);
+        let order = asked.order();
+        *self.asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(asked);
+        let start = self.lock().tick;
+        let shared = Arc::new((sources, order, AtomicUsize::new(0)));
+        for _ in 0..io_threads() {
+            let (weak, shared) = (Arc::downgrade(self), shared.clone());
+            let _ = std::thread::Builder::new().name("beebit-moe-preload".into()).spawn(move || {
+                let (sources, order, next) = &*shared;
+                // Ends when the model is closed, a question arrives or the cache is full.
+                while let (Some(st), Some(&key)) = (weak.upgrade(), order.get(next.fetch_add(1, Ordering::Relaxed))) {
+                    let Some(src) = sources.get(&key.0).filter(|s| (key.1 as usize) < s.n_expert) else { continue };
+                    {
+                        let mut g = st.lock();
+                        if g.tick != start || g.used + src.bytes() > st.budget {
+                            return;
+                        }
+                        if g.map.contains_key(&key) || !g.loading.insert(key) {
+                            continue;
+                        }
+                    }
+                    let r = st.load_one(src, key.1 as usize);
+                    let mut g = st.lock();
+                    g.loading.remove(&key);
+                    if let Ok(t) = r {
+                        if g.used + t.byte_len() <= st.budget {
+                            st.early.fetch_add(src.bytes() as u64, Ordering::Relaxed);
+                            Self::insert(&mut g, key, Arc::new(t), 0, true, st.budget);
+                        }
+                    }
+                    drop(g);
+                    st.ready.notify_all();
+                }
+            });
+        }
     }
 
     pub fn budget_bytes(&self) -> usize {
@@ -338,11 +447,12 @@ impl ExpertStore {
         let m = self.misses.load(Ordering::Relaxed);
         let total = (h + s + m).max(1);
         format!(
-            "MoE expert cache: {:.1}% hits, {:.1}% read ahead, {:.1}% read on demand, {:.2} GB read from disk",
+            "MoE expert cache: {:.1}% hits, {:.1}% read ahead, {:.1}% read on demand, {:.2} GB read from disk ({:.2} GB before the first question)",
             100.0 * h as f64 / total as f64,
             100.0 * s as f64 / total as f64,
             100.0 * m as f64 / total as f64,
-            self.bytes_read.load(Ordering::Relaxed) as f64 / 1e9
+            self.bytes_read.load(Ordering::Relaxed) as f64 / 1e9,
+            self.early_bytes() as f64 / 1e9
         )
     }
 
@@ -399,6 +509,9 @@ impl ExpertStore {
         scan: bool,
         pool: &SubCorePool,
     ) -> io::Result<Vec<Arc<ExpertTiles>>> {
+        if let Some(a) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            a.note(layer, wanted, scan);
+        }
         let mut out: Vec<Option<Arc<ExpertTiles>>> = vec![None; wanted.len()];
         let mut mine = Vec::new();
         let tick;
@@ -458,7 +571,7 @@ impl ExpertStore {
             if io <= pool.num_threads() {
                 pool.parallel_for(mine.len(), |_tid, m| job(m));
             } else {
-                let next = std::sync::atomic::AtomicUsize::new(0);
+                let next = AtomicUsize::new(0);
                 std::thread::scope(|sc| {
                     for _ in 0..io {
                         sc.spawn(|| loop {

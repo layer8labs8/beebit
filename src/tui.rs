@@ -646,6 +646,7 @@ pub fn run_tui(cfg: TuiConfig) -> io::Result<()> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| cfg.model_path.clone());
     let radix_kv = RadixKvCache::new(&gguf.path, &engine.cfg, cfg.kv_cache_dir.clone(), 256);
+    engine.preload_experts(&gguf.path, cfg.kv_cache_dir.as_deref());
     let kv = engine.new_kv_cache();
     let scratch = engine.new_scratch(&pool);
     let use_speculative = matches!(cfg.mode, EngineMode::Speculative);

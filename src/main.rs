@@ -985,6 +985,7 @@ fn cmd_interactive(args: &[String]) {
         "Failed to build engine",
     );
     let load_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
+    engine.preload_experts(&gguf.path, Some(&opts.kv_cache_dir.clone().unwrap_or_else(default_kv_cache_dir)));
 
     let mut kv = engine.new_kv_cache();
     let mut scratch = engine.new_scratch(&pool);
@@ -1654,6 +1655,7 @@ fn build_server_state(opts: CliOpts) -> (ServerState, String, u16) {
         .clone()
         .or_else(|| Some(default_kv_cache_dir()));
     let radix_kv = RadixKvCache::new(&gguf.path, &engine.cfg, cache_dir.clone(), 256);
+    engine.preload_experts(&gguf.path, cache_dir.as_deref());
     let kv = engine.new_kv_cache();
     let scratch = engine.new_scratch(&pool);
     let use_speculative = matches!(engine_mode, EngineMode::Speculative) || draft_runner.is_some();

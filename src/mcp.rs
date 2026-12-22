@@ -475,6 +475,7 @@ impl McpServer {
                 self.config.kv_cache_dir.clone(),
                 256,
             );
+            engine.preload_experts(&gguf.path, self.config.kv_cache_dir.as_deref());
             let kv = engine.new_kv_cache();
             let scratch = engine.new_scratch(&pool);
             let use_speculative = matches!(self.config.mode, EngineMode::Speculative);

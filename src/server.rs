@@ -391,6 +391,7 @@ impl ServerState {
         // The same model again (other context, CPU/GPU): its arena is locked by the cache in use.
         self.radix_kv.close_disk();
         let radix_kv = RadixKvCache::new(&gguf.path, &engine.cfg, dcfg.kv_cache_dir.clone(), 256);
+        engine.preload_experts(&gguf.path, dcfg.kv_cache_dir.as_deref());
         let kv = engine.new_kv_cache();
         let scratch = engine.new_scratch(&self.pool);
 

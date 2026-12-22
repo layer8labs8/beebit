@@ -13,7 +13,7 @@ use crate::gguf::GgufFile;
 use crate::gpu::{list_gpu_devices, GpuLayersMode};
 use crate::memory::process_rss_bytes;
 use crate::pull::{
-    default_models_dir, discover_local_models, fetch_gguf_head, list_hf_repo_ggufs, lookup_catalog,
+    addon_note, default_models_dir, discover_local_models, fetch_gguf_head, repo_head_file, list_hf_repo_ggufs, lookup_catalog,
     pull_model_with_progress, quant_of_filename, sanitize_pull_filename, search_hf_gguf_repos,
     name_matches_pattern, size_label_billions, PullProgress, MODEL_CATALOG, SUPPORTED_FAMILIES,
     UNSUPPORTED_FAMILIES,
@@ -1603,13 +1603,8 @@ fn handle_beebit_hf_search(
     match list_hf_repo_ggufs(&repo_raw) {
         Ok((repo_id, files)) => {
             let is_split = |n: &str| n.contains("-of-0");
-            let is_vision = |n: &str| n.to_ascii_lowercase().starts_with("mmproj");
             // One header is enough for the repo: every model file in it has the same family.
-            let head = files
-                .iter()
-                .filter(|f| !is_vision(&f.filename) && (!is_split(&f.filename) || f.filename.contains("00001-of-")))
-                .min_by_key(|f| f.size_bytes)
-                .and_then(|f| fetch_gguf_head(&f.url).ok());
+            let head = repo_head_file(&files).and_then(|f| fetch_gguf_head(&f.url).ok());
             let family = head
                 .as_ref()
                 .and_then(|h| {
@@ -1626,8 +1621,8 @@ fn handle_beebit_hf_search(
                 .iter()
                 .map(|f| {
                     let quant = quant_of_filename(&f.filename);
-                    let (ok, note) = if is_vision(&f.filename) {
-                        (false, "vision add-on, not a chat model".to_string())
+                    let (ok, note) = if let Some(why) = addon_note(&f.filename) {
+                        (false, why.to_string())
                     } else if is_split(&f.filename) {
                         (false, "split into parts: not supported yet".to_string())
                     } else if head.is_some() && family.is_none() {

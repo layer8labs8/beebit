@@ -4553,3 +4553,31 @@ fn test_attention_is_the_same_for_any_group() {
         }
     }
 }
+
+/// Repos with add-on files (vision, draft model, statistics) are judged by a chat model in them.
+#[test]
+fn hf_repo_is_judged_by_its_chat_models() {
+    use beebit::pull::{addon_note, repo_head_file, HfGgufFile};
+    let pick = |names: &[(&str, u64)]| {
+        let files: Vec<HfGgufFile> = names
+            .iter()
+            .map(|&(n, mb)| HfGgufFile { path: n.into(), filename: n.into(), size_bytes: mb << 20, url: n.into() })
+            .collect();
+        repo_head_file(&files).map(|f| f.filename.clone())
+    };
+    let gemma = [
+        ("mtp-gemma-4-E2B-it.gguf", 76),
+        ("mmproj-F16.gguf", 985),
+        ("gemma-4-E2B-it-IQ2_M.gguf", 1780),
+        ("gemma-4-E2B-it-Q4_K_M.gguf", 2900),
+    ];
+    assert_eq!(pick(&gemma).as_deref(), Some("gemma-4-E2B-it-Q4_K_M.gguf"));
+    let unknown = [("new-helper.gguf", 20), ("m-Q2_K.gguf", 900), ("m-Q4_K_M.gguf", 1500)];
+    assert_eq!(pick(&unknown).as_deref(), Some("m-Q2_K.gguf"));
+    assert_eq!(pick(&[("m-00001-of-00002.gguf", 9), ("m-00002-of-00002.gguf", 5)]).as_deref(), Some("m-00001-of-00002.gguf"));
+    assert_eq!(pick(&[("mmproj-F16.gguf", 985)]), None);
+    for n in ["Model.mmproj-f16.gguf", "eagle3-gpt-oss-20b-Q8_0.gguf", "Qwen3.5-4B-imatrix.gguf"] {
+        assert!(addon_note(n).is_some(), "{n}");
+    }
+    assert!(addon_note("Qwen3-0.6B-Q4_0.gguf").is_none());
+}

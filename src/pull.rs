@@ -771,6 +771,32 @@ pub fn parse_gguf_head(bytes: &[u8]) -> Option<GgufHead> {
     (!head.arch.is_empty()).then_some(head)
 }
 
+/// Why a file in a model repo is not a chat model itself: vision part, draft model, statistics.
+pub fn addon_note(filename: &str) -> Option<&'static str> {
+    let n = filename.to_ascii_lowercase();
+    if n.contains("mmproj") {
+        Some("vision add-on, not a chat model")
+    } else if n.starts_with("mtp-") || n.starts_with("eagle3-") {
+        Some("draft model add-on, not a chat model")
+    } else if n.contains("imatrix") {
+        Some("quantization data, not a chat model")
+    } else {
+        None
+    }
+}
+
+/// The file whose header tells the family of a whole repo: the middle one by size of the chat
+/// models, so that an add-on with an unknown name (they are small) does not decide.
+pub fn repo_head_file(files: &[HfGgufFile]) -> Option<&HfGgufFile> {
+    let mut models: Vec<_> = files
+        .iter()
+        .filter(|f| addon_note(&f.filename).is_none())
+        .filter(|f| !f.filename.contains("-of-0") || f.filename.contains("00001-of-"))
+        .collect();
+    models.sort_by_key(|f| f.size_bytes);
+    models.get(models.len() / 2).copied()
+}
+
 /// Downloads only the first 64 KiB of a GGUF file and reads its header.
 pub fn fetch_gguf_head(url: &str) -> io::Result<GgufHead> {
     const HEAD: usize = 64 * 1024;

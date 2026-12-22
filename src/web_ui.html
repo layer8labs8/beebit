@@ -1773,6 +1773,10 @@ async function handleHfOrUrl() {
     await startPull(raw);
     return;
   }
+  if (/^https?:\/\//i.test(raw) && !/^https?:\/\/(www\.)?(huggingface\.co|hf\.co)\//i.test(raw)) {
+    setHfMsg('This link is not a .gguf file or a HuggingFace page.', true);
+    return;
+  }
   // Plain words -> search HuggingFace for GGUF repos.
   if (!raw.includes('/')) {
     await searchHf({ search: raw }, `"${raw}"`);

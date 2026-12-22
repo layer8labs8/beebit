@@ -9,7 +9,7 @@ license = "AGPL-3.0-only"
 readme = "README.md"
 repository = "https://github.com/layer8labs8/beebit"
 homepage = "https://github.com/layer8labs8/beebit"
-description = "Single-binary zero-dependency GGUF LLM inference engine in Rust (CPU AVX2/AVX-512 VNNI/ARM64 NEON/scalar + optional OpenCL GPU) with Desktop App, TUI, OpenAI/Ollama HTTP API, and MCP server"
+description = "Single-binary zero-dependency GGUF LLM inference engine in Rust (CPU AVX2/AVX-512 VNNI/ARM64 NEON/scalar + optional OpenCL GPU) with Desktop App, TUI, OpenAI-compatible HTTP API, and MCP server"
 
 [[bin]]
 name = "beebit"

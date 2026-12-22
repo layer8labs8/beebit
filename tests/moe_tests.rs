@@ -565,7 +565,11 @@ fn moe_batch_prefill_matches_decode() {
     }
 }
 
-/// Decode logits and batched NLLs, with routed experts in RAM (`budget_mb` None) or streamed.
+/// A budget that keeps a test model in RAM. Without one the plan looks at the free RAM, and streams
+/// the experts when other programs have used it up.
+const IN_RAM_MB: usize = 4096;
+
+/// Decode logits and batched NLLs, with routed experts in RAM ([`IN_RAM_MB`]) or streamed.
 fn engine_run(path: &Path, tokens: &[u32], budget_mb: Option<usize>) -> (Vec<Vec<f32>>, Vec<f64>, bool) {
     let gguf = GgufFile::open(path).unwrap();
     let pool = SubCorePool::new(4);
@@ -604,13 +608,13 @@ fn moe_streamed_experts_match_resident_bit_for_bit() {
         write_model(&c, &mut w, &path, None);
         let tokens = test_tokens(40, c.vocab);
 
-        let (dec_ram, nll_ram, s0) = engine_run(&path, &tokens, None);
+        let (dec_ram, nll_ram, s0) = engine_run(&path, &tokens, Some(IN_RAM_MB));
         // A 1 MB budget cannot hold the model: experts are streamed through the smallest
         // cache (a few experts), so the batch path also exercises eviction.
         let (dec_disk, nll_disk, s1) = engine_run(&path, &tokens, Some(1));
         let _ = std::fs::remove_file(&path);
 
-        assert!(!s0, "{tag}: a small model must stay in RAM without a budget");
+        assert!(!s0, "{tag}: a small model must stay in RAM");
         assert!(s1, "{tag}: a 1 MB budget must stream the experts");
         assert_eq!(dec_ram, dec_disk, "{tag}: streamed decode logits differ");
         assert_eq!(nll_ram, nll_disk, "{tag}: streamed batch NLLs differ");
@@ -644,7 +648,7 @@ fn moe_low_bit_experts() {
         let path = tmp_model_path(&tag);
         write_model(&c, &mut w, &path, None);
         let tokens = test_tokens(24, c.vocab);
-        let (dec_ram, nll_ram, s0) = engine_run(&path, &tokens, None);
+        let (dec_ram, nll_ram, s0) = engine_run(&path, &tokens, Some(IN_RAM_MB));
         let (dec_disk, nll_disk, s1) = engine_run(&path, &tokens, Some(1));
         let gguf = GgufFile::open(&path).unwrap();
         let pool = SubCorePool::new(4);

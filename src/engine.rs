@@ -1471,6 +1471,8 @@ pub struct DecodeScratch {
     gdn: crate::gdn::GdnScratch,
     gdn_xn: Vec<f32>,
     qgate: Vec<f32>,
+    /// Measured cost of steps over several tokens; kept from reply to reply.
+    pub step_cost: crate::speculative::StepCost,
 }
 
 /// RMSNorm weight of ones (Gemma 4 normalizes V heads without a weight).
@@ -1512,6 +1514,7 @@ impl DecodeScratch {
             gdn: Default::default(),
             gdn_xn: Vec::new(),
             qgate: Vec::new(),
+            step_cost: Default::default(),
         }
     }
 }

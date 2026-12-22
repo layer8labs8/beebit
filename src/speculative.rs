@@ -4,7 +4,9 @@
 //! is loaded):
 //! 1. **Tier 1 — Prompt-Lookup Suffix Matcher:**
 //!    Scans the prompt and generation history for matching 3..=4 token suffixes (code refactoring,
-//!    RAG context, JSON schemas, doc editing) and drafts up to `K = 6` tokens.
+//!    RAG context, JSON schemas, doc editing) and drafts up to [`LOOKUP_MAX`] tokens. How many is
+//!    decided at every step from what a larger step costs on this computer ([`StepCost`]) and how
+//!    often such copies have held in this reply ([`CopyOdds`]).
 //! 2. **Tier 2 — Dual-Model Adaptive Draft Engine (`--draft <small.gguf>`):**
 //!    Runs a smaller draft model with adaptive speculative horizon `K` (useful primarily when the
 //!    target model is much larger than the draft model, e.g. 0.6B -> 4B/8B/14B) and verifies all
@@ -29,41 +31,10 @@ pub struct SpeculativeStats {
     pub draft_proposed: usize,
     pub draft_accepted: usize,
     pub lookup_hits: usize,
-    /// Guesses copied from the text itself: how many next time, and how many steps to sit out.
-    lookup_k: usize,
-    lookup_skip: usize,
-    lookup_backoff: usize,
+    odds: CopyOdds,
 }
 
 impl SpeculativeStats {
-    /// How many tokens to copy from earlier text at this step (0 = sit this one out).
-    fn lookup_len(&mut self) -> usize {
-        if self.lookup_skip > 0 {
-            self.lookup_skip -= 1;
-            return 0;
-        }
-        if self.lookup_k == 0 {
-            self.lookup_k = LOOKUP_START;
-        }
-        self.lookup_k
-    }
-
-    /// Copies that hold get longer; copies that are mostly wrong pause for twice as long each time,
-    /// so text without repeats loses almost nothing.
-    fn lookup_outcome(&mut self, proposed: usize, matched: usize) {
-        if matched == proposed {
-            self.lookup_k = (self.lookup_k * 2).min(LOOKUP_MAX);
-            self.lookup_backoff = 0;
-        } else if matched * 2 >= proposed {
-            self.lookup_k = matched.max(2);
-            self.lookup_backoff = 0;
-        } else {
-            self.lookup_k = 2;
-            self.lookup_backoff = (self.lookup_backoff * 2).clamp(4, 64);
-            self.lookup_skip = self.lookup_backoff;
-        }
-    }
-
     pub fn tokens_per_step(&self) -> f64 {
         if self.verify_steps == 0 {
             1.0
@@ -81,8 +52,126 @@ impl SpeculativeStats {
     }
 }
 
-const LOOKUP_START: usize = 3;
-const LOOKUP_MAX: usize = 8;
+/// Most tokens copied from earlier text in one step.
+pub const LOOKUP_MAX: usize = 8;
+
+/// What a step over several tokens costs on this computer, measured while replies are generated.
+/// Where RAM is the slow part, the weights are read once for all tokens and extra ones are nearly
+/// free; where the cores are the slow part, each costs almost a full step.
+#[derive(Debug, Clone)]
+pub struct StepCost {
+    /// Seconds of a one-token step (0 = not measured yet).
+    one: f64,
+    ones: usize,
+    /// Larger steps since the last one-token step.
+    since_one: usize,
+    /// Cost of each token after the first in a step over `n` tokens, in one-token steps.
+    extra: [f64; LOOKUP_MAX + 2],
+    seen: [bool; LOOKUP_MAX + 2],
+}
+
+impl Default for StepCost {
+    fn default() -> Self {
+        Self {
+            one: 0.0,
+            ones: 0,
+            since_one: 0,
+            extra: [Self::EXTRA_GUESS; LOOKUP_MAX + 2],
+            seen: [false; LOOKUP_MAX + 2],
+        }
+    }
+}
+
+impl StepCost {
+    /// Assumed until measured.
+    const EXTRA_GUESS: f64 = 0.5;
+
+    /// Cost of a step over `n` tokens, in one-token steps.
+    fn of(&self, n: usize) -> f64 {
+        1.0 + n.saturating_sub(1) as f64 * self.extra[n.min(LOOKUP_MAX + 1)]
+    }
+
+    /// The one-token time grows with the context, so it is measured again now and then.
+    fn needs_one(&self) -> bool {
+        self.ones == 0 || self.since_one >= 48
+    }
+
+    fn record(&mut self, n: usize, secs: f64) {
+        if n == 1 {
+            self.ones += 1;
+            self.since_one = 0;
+            // The first steps may still be loading memory; later a stall counts at most double.
+            self.one = match self.ones {
+                1 => secs,
+                2 | 3 => self.one.min(secs),
+                _ => self.one + 0.15 * (secs.min(2.0 * self.one) - self.one),
+            };
+            // Slowly forget: a stall during a larger step must not rule such steps out for good.
+            for e in &mut self.extra {
+                *e += 0.004 * (Self::EXTRA_GUESS - *e);
+            }
+        } else if self.one > 0.0 && n < self.extra.len() {
+            self.since_one += 1;
+            let x = ((secs / self.one - 1.0) / (n - 1) as f64).clamp(0.0, 1.5);
+            self.seen[n] = true;
+            for (m, e) in self.extra.iter_mut().enumerate() {
+                if m == n || !self.seen[m] {
+                    *e += 0.3 * (x - *e);
+                }
+            }
+        }
+    }
+}
+
+/// How often the next token really was the one that followed the same words earlier, by how many
+/// tokens before it matched. Learned at every step, also when nothing was guessed.
+#[derive(Debug, Clone, Copy)]
+struct CopyOdds([(f64, f64); 4]);
+
+impl Default for CopyOdds {
+    fn default() -> Self {
+        // `(held, tried)`: a weak first opinion.
+        Self([(1.0, 4.0), (1.8, 4.0), (2.8, 4.0), (3.5, 4.0)])
+    }
+}
+
+impl CopyOdds {
+    fn class(matched: usize) -> usize {
+        match matched {
+            0..=3 => 0,
+            4..=5 => 1,
+            6..=9 => 2,
+            _ => 3,
+        }
+    }
+
+    fn of(&self, matched: usize) -> f64 {
+        let (held, tried) = self.0[Self::class(matched)];
+        held / tried
+    }
+
+    fn record(&mut self, matched: usize, held: bool) {
+        let c = &mut self.0[Self::class(matched)];
+        // Remembers about the last 30 tries.
+        *c = (c.0 * 0.97 + held as u8 as f64, c.1 * 0.97 + 1.0);
+    }
+}
+
+/// How many of `avail` copied tokens to run together with the current one: the number with the most
+/// tokens per second, 0 unless that beats plain decoding by a clear margin.
+fn guess_len(cost: &StepCost, odds: &CopyOdds, matched: usize, avail: usize) -> usize {
+    let (mut best, mut best_rate) = (0, 1.05);
+    let (mut p, mut tokens) = (1.0, 1.0);
+    for k in 1..=avail.min(LOOKUP_MAX) {
+        p *= odds.of(matched + k - 1);
+        tokens += p;
+        let rate = tokens / cost.of(k + 1);
+        if rate > best_rate {
+            (best, best_rate) = (k, rate);
+        }
+    }
+    best
+}
 
 /// Whether replies may be generated in speculative steps. On the CPU this needs no second model:
 /// guesses are copied from earlier text (`BEEBIT_LOOKUP=0` turns that off). `opted_in` is
@@ -100,11 +189,12 @@ pub fn can_speculate(engine: &Engine, is_greedy: bool, opted_in: bool) -> bool {
     opted_in || (lookup && engine.layers_in_memory())
 }
 
-/// Fast prompt + history suffix matcher (`< 10 us` per step).
-pub fn propose_prompt_lookup(history: &[u32], max_draft: usize) -> Vec<u32> {
+/// Fast prompt + history suffix matcher: the tokens that followed the latest earlier copy of the
+/// last words, and how many tokens before them match (counted up to 16).
+pub fn propose_prompt_lookup(history: &[u32], max_draft: usize) -> (Vec<u32>, usize) {
     let n = history.len();
     if n < 5 {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     // Prefer longer suffix matches (4 -> 3 tokens) scanning backwards for recency!
     // Two equal tokens are too common in plain prose to be worth a guess.
@@ -119,7 +209,8 @@ pub fn propose_prompt_lookup(history: &[u32], max_draft: usize) -> Vec<u32> {
                 let start = i + ngram;
                 let avail = (n - start).min(max_draft);
                 if avail > 0 {
-                    return history[start..start + avail].to_vec();
+                    let more = (0..i.min(16 - ngram)).take_while(|&j| history[i - 1 - j] == history[n - ngram - 1 - j]);
+                    return (history[start..start + avail].to_vec(), ngram + more.count());
                 }
             }
             if i == 0 {
@@ -128,7 +219,7 @@ pub fn propose_prompt_lookup(history: &[u32], max_draft: usize) -> Vec<u32> {
             i -= 1;
         }
     }
-    Vec::new()
+    (Vec::new(), 0)
 }
 
 /// State wrapper for an optional fast draft model paired with a large target model.
@@ -319,23 +410,26 @@ pub fn step_speculative(
     stats: &mut SpeculativeStats,
     sampler: Option<&mut Sampler>,
 ) -> Vec<u32> {
-    let max_fit = target.cfg.max_seq_len.saturating_sub(pos + 3);
-    let mut drafts = match stats.lookup_len() {
-        0 => Vec::new(),
-        k => propose_prompt_lookup(history, k),
+    let vocab = target.cfg.vocab_size as u32;
+    let usable = |d: &mut Vec<u32>| {
+        let known = d.iter().position(|&t| t >= vocab).unwrap_or(d.len());
+        d.truncate(target.cfg.max_seq_len.saturating_sub(pos + 3).min(known));
     };
+    let (mut copied, matched) = propose_prompt_lookup(history, LOOKUP_MAX);
+    usable(&mut copied);
+    let plain = target_scratch.step_cost.needs_one();
+    let k = if plain { 0 } else { guess_len(&target_scratch.step_cost, &stats.odds, matched, copied.len()) };
+    let mut drafts = copied[..k].to_vec();
     let mut used_draft_model = false;
-    let used_lookup = !drafts.is_empty();
-    if used_lookup {
+    if k > 0 {
         stats.lookup_hits += 1;
-    } else if let Some(ref mut dr) = draft_runner {
+    } else if let (Some(dr), false) = (draft_runner.as_mut(), plain) {
         drafts = dr.propose_from_draft(history, pool).to_vec();
+        usable(&mut drafts);
         used_draft_model = true;
     }
-    let vocab = target.cfg.vocab_size as u32;
-    let known = drafts.iter().position(|&t| t >= vocab).unwrap_or(drafts.len());
-    drafts.truncate(max_fit.min(known));
 
+    let t0 = std::time::Instant::now();
     let accepted = match sampler {
         Some(s) => target.speculative_verify_sampled(
             cur_tok, &drafts, pos, target_kv, target_scratch, pool, target_head, s, history,
@@ -343,15 +437,20 @@ pub fn step_speculative(
         None => target.speculative_verify_greedy(cur_tok, &drafts, pos, target_kv, target_scratch, pool, target_head),
     };
 
+    target_scratch.step_cost.record(1 + drafts.len(), t0.elapsed().as_secs_f64());
+    for (i, (got, copy)) in accepted.iter().zip(&copied).enumerate() {
+        stats.odds.record(matched + i, got == copy);
+        if got != copy {
+            break;
+        }
+    }
+
     stats.verify_steps += 1;
     stats.total_emitted += accepted.len();
     stats.draft_proposed += drafts.len();
     let matched_drafts = accepted.len().saturating_sub(1).min(drafts.len());
     stats.draft_accepted += matched_drafts;
 
-    if used_lookup && !drafts.is_empty() {
-        stats.lookup_outcome(drafts.len(), matched_drafts);
-    }
     if let (Some(dr), true) = (draft_runner, used_draft_model) {
         dr.notify_outcome(pos, drafts.len(), matched_drafts);
     }
@@ -362,31 +461,62 @@ pub fn step_speculative(
 mod lookup_tests {
     use super::*;
 
-    #[test]
-    fn copies_grow_when_right_and_pause_when_wrong() {
-        let mut s = SpeculativeStats::default();
-        assert_eq!(s.lookup_len(), 3);
-        s.lookup_outcome(3, 3);
-        s.lookup_outcome(6, 6);
-        assert_eq!(s.lookup_len(), LOOKUP_MAX);
-        // Always wrong: guesses soon become rare.
-        let tries = (0..400).filter(|_| match s.lookup_len() {
-            0 => false,
-            k => {
-                s.lookup_outcome(k, 0);
-                true
+    /// A computer whose step over `n` tokens takes `1 + (n - 1) * extra` one-token steps.
+    fn measured(extra: f64) -> StepCost {
+        let mut c = StepCost::default();
+        for _ in 0..20 {
+            c.record(1, 0.1);
+            for n in 2..=LOOKUP_MAX + 1 {
+                c.record(n, 0.1 * (1.0 + (n - 1) as f64 * extra));
             }
+        }
+        c
+    }
+
+    fn odds(held: bool) -> CopyOdds {
+        let mut o = CopyOdds::default();
+        for i in 0..200 {
+            o.record(3 + i % 12, held);
+        }
+        o
+    }
+
+    #[test]
+    fn guesses_only_where_they_pay() {
+        let (ram_bound, core_bound) = (measured(0.1), measured(0.97));
+        assert_eq!(guess_len(&ram_bound, &odds(true), 12, 8), 8, "nearly free and always right");
+        assert_eq!(guess_len(&ram_bound, &odds(false), 12, 8), 0, "always wrong");
+        assert_eq!(guess_len(&core_bound, &odds(true), 12, 8), 0, "a guess costs as much as a step");
+        assert_eq!(guess_len(&ram_bound, &odds(true), 12, 0), 0, "nothing to copy");
+        // Copies that hold half the time pay on the first computer and not at cost 0.6.
+        let mut half = CopyOdds::default();
+        for i in 0..400 {
+            half.record(3 + (i / 2) % 12, i % 2 == 0);
+        }
+        assert!((1..=4).contains(&guess_len(&ram_bound, &half, 12, 8)));
+        assert_eq!(guess_len(&measured(0.6), &half, 12, 8), 0);
+    }
+
+    #[test]
+    fn one_stall_does_not_stop_guessing_for_good() {
+        let mut c = measured(0.1);
+        for n in 2..=LOOKUP_MAX + 1 {
+            for _ in 0..10 {
+                c.record(n, 60.0);
+            }
+        }
+        assert_eq!(guess_len(&c, &odds(true), 12, 8), 0);
+        let steps = (0..2000).position(|_| {
+            c.record(1, 0.1);
+            guess_len(&c, &odds(true), 12, 8) > 0
         });
-        let tries = tries.count();
-        assert!((5..=12).contains(&tries), "{tries} wrong guesses in 400 steps");
-        while s.lookup_len() == 0 {}
-        s.lookup_outcome(2, 2);
-        assert_eq!(s.lookup_len(), 4, "one good copy brings it back");
+        assert!(steps.is_some_and(|s| s < 400), "{steps:?}");
     }
 
     #[test]
     fn lookup_finds_the_latest_repeat() {
-        assert_eq!(propose_prompt_lookup(&[1, 2, 3, 9, 1, 2, 3, 7, 8, 1, 2, 3], 2), vec![7, 8]);
-        assert!(propose_prompt_lookup(&[5, 6, 1, 4, 5, 6], 4).is_empty(), "two tokens are not enough");
+        assert_eq!(propose_prompt_lookup(&[1, 2, 3, 9, 1, 2, 3, 7, 8, 1, 2, 3], 2), (vec![7, 8], 3));
+        assert_eq!(propose_prompt_lookup(&[1, 2, 3, 4, 5, 6, 8, 1, 2, 3, 4, 5, 6], 1), (vec![8], 6));
+        assert!(propose_prompt_lookup(&[5, 6, 1, 4, 5, 6], 4).0.is_empty(), "two tokens are not enough");
     }
 }

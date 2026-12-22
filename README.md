@@ -22,7 +22,7 @@ Run local LLMs on a plain CPU, from 0.6B up to 35B mixture-of-experts models, 1.
 
 <img src="assets/beebit_app_preview.png" width="880" alt="BeeBit Desktop App running Qwen3-1.7B offline on CPU AVX2" />
 
-<sub><i><code>beebit app</code> running <code>Qwen3-1.7B-Q4_K_M</code> completely offline on laptop CPU AVX2 — live prefill/decode tok/s, real OS process RSS, native <code>.gguf</code> picker, HuggingFace pull, and 1-click CPU/GPU switch.</i></sub>
+<sub><i><code>beebit app</code> running <code>Qwen3-1.7B-Q4_K_M</code> completely offline on laptop CPU AVX2 — chat tabs, file attachments, and the speed, waiting time and RAM of every reply.</i></sub>
 
 </div>
 

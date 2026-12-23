@@ -144,7 +144,7 @@ pub(super) unsafe fn q5_hi_bit_at_4_avx2<const S: usize>(hb: __m256i, mask_10: _
 }
 
 /// Block-major batched GEMM for tiles of 8 x 32-value sub-blocks with one f16 scale each and
-/// `Q8_0` activations (`IQ4_NL`, `Q8_0`): the weights of a tile are unpacked once for all tokens,
+/// `Q8_0` activations (`IQ4_NL`): the weights of a tile are unpacked once for all tokens,
 /// and each token gets the integer sums and float order of the matching GEMV (decode bits).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]

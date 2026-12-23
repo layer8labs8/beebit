@@ -862,9 +862,7 @@ impl TiledMatrix {
                     let blk = &raw[o..o + 136];
                     tile.d_f16[r_local] = u16::from_le_bytes([blk[0], blk[1]]);
                     tile.sc[r_local] = crate::gguf::unpack_iq4xs_scales(&blk[2..8]);
-                    for c in 0..8 {
-                        iq4_pack_sub_block(&blk[8 + c * 16..24 + c * 16], &mut tile.qs[r_local][c / 2 * 32..c / 2 * 32 + 32], c % 2);
-                    }
+                    iq4xs_pack_row(&blk[8..136], &mut tile.qs[r_local]);
                 }
             }
         }
@@ -964,8 +962,10 @@ impl TiledMatrix {
                         let o = r * row_raw_bytes + g * 34;
                         let blk = &raw[o..o + 34];
                         tile.d_f16[s][r_local] = u16::from_le_bytes([blk[0], blk[1]]);
-                        for j in 0..32 {
-                            tile.qs[s][r_local][j] = blk[2 + j] as i8;
+                        let qs = tile.qs.as_flattened_mut().as_flattened_mut();
+                        for j in (0..32).step_by(4) {
+                            let at = Tile4x256Q8_0::place(s, r_local, j);
+                            qs[at..at + 4].copy_from_slice(&[blk[2 + j] as i8, blk[3 + j] as i8, blk[4 + j] as i8, blk[5 + j] as i8]);
                         }
                     }
                 }

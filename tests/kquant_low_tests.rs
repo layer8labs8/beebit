@@ -3,8 +3,13 @@
 
 use beebit::gguf::{dequantize_row_slice, f16_to_f32, f32_to_f16, GgmlType};
 use beebit::simd::{
-    gemm_tile4_q6_batch_flat, gemv_tile4_q6, iq_unpacked_tile_bytes, quantize_f32_to_q8k, tiles_from_bytes, Q8KBlock, Tile4x256Q6, TiledMatrix,
+    gemm_tile4_q6_batch_flat, gemm_tile4_q8_0_batch_flat, gemv_tile4_q6, gemv_tile4_q8_0, gemv_tile4_q8_0_scalar,
+    iq_unpacked_tile_bytes, quantize_f32_to_q8_0, quantize_f32_to_q8k, tiles_from_bytes, Q8KBlock, Q8_0SuperBlock, Tile4x256Q6,
+    Tile4x256Q8_0, TiledMatrix,
 };
+
+/// One test switches SIMD off for the whole program: it takes `write`, the others `read`.
+static SIMD: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// Deterministic pseudo-random bytes.
 fn bytes(n: usize, seed: u64) -> Vec<u8> {
@@ -118,55 +123,64 @@ fn check_matrix(m: &TiledMatrix, dtype: GgmlType, raw: &[u8]) -> Vec<u32> {
 
 #[test]
 fn q3_k_exact() {
+    let _simd = SIMD.read().unwrap_or_else(|e| e.into_inner());
     check(GgmlType::Q3K);
 }
 
 #[test]
 fn q2_k_exact() {
+    let _simd = SIMD.read().unwrap_or_else(|e| e.into_inner());
     check(GgmlType::Q2K);
 }
 
 #[test]
 fn iq4_xs_exact() {
+    let _simd = SIMD.read().unwrap_or_else(|e| e.into_inner());
     check(GgmlType::IQ4XS);
 }
 
 #[test]
 fn iq3_xxs_exact() {
+    let _simd = SIMD.read().unwrap_or_else(|e| e.into_inner());
     check(GgmlType::IQ3XXS);
 }
 
 #[test]
 fn iq3_s_exact() {
+    let _simd = SIMD.read().unwrap_or_else(|e| e.into_inner());
     check(GgmlType::IQ3S);
 }
 
 #[test]
 fn iq2_xxs_exact() {
+    let _simd = SIMD.read().unwrap_or_else(|e| e.into_inner());
     check(GgmlType::IQ2XXS);
 }
 
 #[test]
 fn iq2_xs_exact() {
+    let _simd = SIMD.read().unwrap_or_else(|e| e.into_inner());
     check(GgmlType::IQ2XS);
 }
 
 #[test]
 fn iq2_s_exact() {
+    let _simd = SIMD.read().unwrap_or_else(|e| e.into_inner());
     check(GgmlType::IQ2S);
 }
 
 /// The SIMD rearranging of a file's rows gives the same tiles as the plain one.
 #[test]
 fn packing_is_the_same_without_simd() {
-    for dtype in [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q6K, GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S, GgmlType::IQ3XXS, GgmlType::IQ3S] {
+    let _simd = SIMD.write().unwrap_or_else(|e| e.into_inner());
+    for dtype in [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q6K, GgmlType::IQ4XS, GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S, GgmlType::IQ3XXS, GgmlType::IQ3S] {
         let raw = rows_raw(dtype, 12, 1024);
         let fast = TiledMatrix::from_gguf_raw(&raw, dtype, 12, 1024, false);
         beebit::simd::set_force_scalar(true);
         let plain = TiledMatrix::from_gguf_raw(&raw, dtype, 12, 1024, false);
-        beebit::simd::set_force_scalar(false);
+        beebit::simd::set_force_scalar(std::env::var_os("BEEBIT_SCALAR").is_some());
         let bytes = |m: &TiledMatrix| match m {
-            TiledMatrix::Q2K { data, .. } | TiledMatrix::Q3K { data, .. } | TiledMatrix::Q6 { data, .. } | TiledMatrix::IQ2U { data, .. } | TiledMatrix::IQ3XXSU { data, .. } | TiledMatrix::IQ3SU { data, .. } => data.as_slice().to_vec(),
+            TiledMatrix::Q2K { data, .. } | TiledMatrix::Q3K { data, .. } | TiledMatrix::Q6 { data, .. } | TiledMatrix::IQ4XS { data, .. } | TiledMatrix::IQ2U { data, .. } | TiledMatrix::IQ3XXSU { data, .. } | TiledMatrix::IQ3SU { data, .. } => data.as_slice().to_vec(),
             _ => panic!("{dtype:?}: another layout"),
         };
         assert!(bytes(&fast) == bytes(&plain), "{dtype:?}");
@@ -177,6 +191,7 @@ fn packing_is_the_same_without_simd() {
 /// 16-bit lanes can hold; and the copy for the GPU has the order its kernels read.
 #[test]
 fn q6_k_exact() {
+    let _simd = SIMD.read().unwrap_or_else(|e| e.into_inner());
     let (rows, cols, bpr, b) = (8usize, 1024usize, 4usize, 18usize);
     let mut raw = rows_raw(GgmlType::Q6K, rows, cols);
     for (i, blk) in raw.chunks_exact_mut(210).enumerate() {
@@ -241,6 +256,60 @@ fn q6_k_exact() {
                 let (c, j) = (e / 32, e % 32);
                 let q = (g.ql[c / 2][r][j] >> (4 * (c % 2))) & 15 | ((g.qh[c / 4][r][j] >> (2 * (c % 4))) & 3) << 4;
                 assert_eq!((q, g.sc[e / 16][r]), (tile.q(e / 16, r, e % 16), tile.scale(e / 16, r)));
+            }
+        }
+    }
+}
+
+/// `Q8_0`: the tiles keep the file's weights, SIMD gives the bits of the scalar code, batch those of decode.
+/// Also a width that does not fill the last block, weights of -128 and a silent sub-block.
+#[test]
+fn q8_0_exact() {
+    let _simd = SIMD.read().unwrap_or_else(|e| e.into_inner());
+    for cols in [1024usize, 1056] {
+        let (rows, bpr, b) = (7usize, cols.div_ceil(256), 19usize);
+        let mut raw = bytes(rows * cols / 32 * 34, 11);
+        for (i, blk) in raw.chunks_exact_mut(34).enumerate() {
+            blk[0..2].copy_from_slice(&f32_to_f16(0.002 + (i % 13) as f32 * 0.0005).to_le_bytes());
+            if i % 5 == 0 {
+                blk[2..34].fill(0x80);
+            }
+        }
+        let m = TiledMatrix::from_gguf_raw(&raw, GgmlType::Q8_0, rows, cols, false);
+        let TiledMatrix::Q8_0 { data, .. } = &m else { panic!("expected Q8_0 tiles") };
+        let tiles = tiles_from_bytes::<Tile4x256Q8_0>(data);
+        for row in 0..rows {
+            for i in 0..cols {
+                let q = tiles[row / 4 * bpr + i / 256].q(i % 256 / 32, row % 4, i % 32);
+                assert_eq!(q, raw[(row * cols / 32 + i / 32) * 34 + 2 + i % 32] as i8, "row {row} value {i}");
+            }
+        }
+        let acts: Vec<Vec<Q8_0SuperBlock>> = (0..b)
+            .map(|t| {
+                let x: Vec<f32> = (0..cols)
+                    .map(|i| match (t, i / 32) {
+                        (0, _) => 1.0,
+                        (1, _) => -1.0,
+                        (_, 3) => 0.0,
+                        _ => ((i * 7919 + t * 104729) % 1000) as f32 / 500.0 - 1.0,
+                    })
+                    .collect();
+                let mut q = vec![Q8_0SuperBlock::default(); bpr];
+                quantize_f32_to_q8_0(&x, &mut q);
+                q
+            })
+            .collect();
+        let flat: Vec<Q8_0SuperBlock> = (0..bpr).flat_map(|k| acts.iter().map(move |a| a[k])).collect();
+        let n_rg = rows.div_ceil(4);
+        let mut out = vec![[0.0f32; 4]; n_rg * b];
+        gemm_tile4_q8_0_batch_flat(tiles, bpr, b, &flat, &mut out);
+        let bits = |v: [f32; 4]| v.map(f32::to_bits);
+        for rg in 0..n_rg {
+            let row = &tiles[rg * bpr..(rg + 1) * bpr];
+            for (t, a) in acts.iter().enumerate() {
+                let v = gemv_tile4_q8_0(row, a);
+                assert_eq!(bits(v), bits(gemv_tile4_q8_0_scalar(row, a)), "cols {cols} rows {rg} token {t}: SIMD differs");
+                assert_eq!(bits(v), bits(out[rg * b + t]), "cols {cols} rows {rg} token {t}: batch differs");
             }
         }
     }

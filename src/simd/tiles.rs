@@ -135,17 +135,16 @@ pub type Tile4x256IQ3XXS = Tile4x256IQ3<false>;
 /// `IQ3_S` tile.
 pub type Tile4x256IQ3S = Tile4x256IQ3<true>;
 
-/// Native exact-repack 4-row x 256-col GGUF `IQ4_XS` super-tile (576 bytes): the original 4-bit
+/// Native exact-repack 4-row x 256-col GGUF `IQ4_XS` super-tile (552 bytes): the original 4-bit
 /// grid indices, sub-block scales (as `scale - 32`) and FP16 `d` of 4 rows.
-/// `w = d * sc[c] * KVALUES_IQ4NL[idx]`; value `e` of 32-value sub-block `c` is nibble `c % 2` of
-/// `qs[c / 2 * 32 + e]`, so one 32-byte load covers two sub-blocks.
-#[repr(C, align(32))]
+/// `w = d * sc[c] * KVALUES_IQ4NL[idx]`; on ARM value `e` of 32-value sub-block `c` is nibble `c % 2` of
+/// `qs[c / 2 * 32 + e]`, on x86 it is where `lanes::nibble_at` says.
+#[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub struct Tile4x256IQ4XS {
     pub qs: [[u8; 128]; 4],
     pub sc: [[i8; 8]; 4],
     pub d_f16: [u16; 4],
-    _pad: [u8; 24],
 }
 
 /// Native exact-repack 4-row x 256-col GGUF `Q2_K` super-tile (336 bytes, as in the file).
@@ -177,8 +176,27 @@ pub struct Tile4x256IQ4NL {
 pub struct Tile4x256Q8_0 {
     /// Original GGUF `Q8_0` FP16 scales `[sub-block s in 0..8][row r in 0..4]` (64 bytes).
     pub d_f16: [[u16; 4]; 8],
-    /// Weights `[sub-block s in 0..8][row in 0..4][32]` (1024 bytes).
+    /// Weights (1024 bytes), `[sub-block s in 0..8][row in 0..4][32]` on ARM. On x86 every 32-bit lane belongs
+    /// to one row, so no sums across a vector are needed: `[s / 4][e / 4][s % 4][row][e % 4]`.
     pub qs: [[[i8; 32]; 4]; 8],
+}
+
+impl Tile4x256Q8_0 {
+    /// Place in the 1024 weights of value `e` (0..32) of sub-block `s` of row `r`.
+    #[inline(always)]
+    pub(super) fn place(s: usize, r: usize, e: usize) -> usize {
+        if BY_LANE {
+            512 * (s / 4) + 64 * (e / 4) + 16 * (s % 4) + 4 * r + e % 4
+        } else {
+            128 * s + 32 * r + e
+        }
+    }
+
+    /// Weight `e` (0..32) of sub-block `s` of row `r`.
+    #[inline(always)]
+    pub fn q(&self, s: usize, r: usize, e: usize) -> i8 {
+        self.qs.as_flattened().as_flattened()[Self::place(s, r, e)]
+    }
 }
 
 /// Native exact-repack 4-row x 256-col `Q5_K` super-tile (720 bytes = 5.625 bits/weight).

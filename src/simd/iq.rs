@@ -642,8 +642,8 @@ pub fn gemv_tile4_iq4xs_scalar(tiles: &[Tile4x256IQ4XS], act: &[Q8KBlock]) -> [f
             for ib in 0..8 {
                 let mut dot = 0i32;
                 for j in 0..32 {
-                    let b = tile.qs[r][ib / 2 * 32 + j] >> (4 * (ib % 2));
-                    dot += kv[(b & 0x0F) as usize] as i32 * a.qs[ib * 32 + j] as i32;
+                    let (at, shift) = if BY_LANE { nibble_at(2 * ib + j / 16, j % 16) } else { (ib / 2 * 32 + j, 4 * (ib % 2)) };
+                    dot += kv[((tile.qs[r][at] >> shift) & 0x0F) as usize] as i32 * a.qs[ib * 32 + j] as i32;
                 }
                 isum += tile.sc[r][ib] as i32 * dot;
             }
@@ -659,6 +659,10 @@ pub fn gemv_tile4_iq4xs(tiles: &[Tile4x256IQ4XS], act: &[Q8KBlock]) -> [f32; 4] 
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2_fma_f16c() {
+            assert!(act.len() >= tiles.len());
+            if has_avx512_vnni() {
+                return unsafe { gemv_tile4_iq4xs_vnni(tiles, act) };
+            }
             return unsafe { gemv_tile4_iq4xs_avx2(tiles, act) };
         }
     }
@@ -669,25 +673,6 @@ pub fn gemv_tile4_iq4xs(tiles: &[Tile4x256IQ4XS], act: &[Q8KBlock]) -> [f32; 4] 
     gemv_tile4_iq4xs_scalar(tiles, act)
 }
 
-/// Grid values (i8) of 32-value sub-block `ib` of one `IQ4_XS` row: low nibbles first.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-pub(super) unsafe fn iq4_values(qs: &[u8; 128], ib: usize, table: __m256i) -> __m256i {
-    let raw = _mm256_loadu_si256(qs.as_ptr().add(ib / 2 * 32) as *const __m256i);
-    let idx = if ib % 2 == 0 { raw } else { _mm256_srli_epi16::<4>(raw) };
-    _mm256_shuffle_epi8(table, _mm256_and_si256(idx, _mm256_set1_epi8(0x0F)))
-}
-
-/// The 8 `IQ4_XS` sub-block scales of a row as i32 lanes `(s, s)` (two i16 each).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-pub(super) unsafe fn iq4_scales_dup(sc: &[i8; 8]) -> __m256i {
-    let a = _mm256_cvtepi8_epi32(_mm_loadl_epi64(sc.as_ptr() as *const __m128i));
-    _mm256_or_si256(_mm256_and_si256(a, _mm256_set1_epi32(0xFFFF)), _mm256_slli_epi32(a, 16))
-}
-
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -696,51 +681,140 @@ pub(super) unsafe fn iq4_table() -> __m256i {
     _mm256_set_m128i(t, t)
 }
 
+/// Packs the 256 nibbles of a GGUF `IQ4_XS` row.
+pub(super) fn iq4xs_pack_row(src: &[u8], out: &mut [u8; 128]) {
+    if !BY_LANE {
+        for (c, src) in src.chunks_exact(16).enumerate() {
+            iq4_pack_sub_block(src, &mut out[c / 2 * 32..c / 2 * 32 + 32], c % 2);
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: AVX2 checked, the length is checked inside.
+        return unsafe { iq4_by_lane_avx2(src, out) };
+    }
+    out.fill(0);
+    for (i, b) in src.iter().enumerate() {
+        for hi in 0..2 {
+            let (at, shift) = nibble_at(i / 16 * 2 + hi, i % 16);
+            out[at] |= ((b >> (4 * hi)) & 0x0F) << shift;
+        }
+    }
+}
+
+/// The grid values of half `h` of one row by lanes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn gemv_tile4_iq4xs_avx2(tiles: &[Tile4x256IQ4XS], act: &[Q8KBlock]) -> [f32; 4] {
+#[inline]
+unsafe fn iq4xs_values_avx2(qs: &[u8; 128], h: usize, table: __m256i) -> [__m256i; 4] {
+    let m = _mm256_set1_epi8(0x0F);
+    let p = qs.as_ptr().add(32 * h);
+    let (a, b) = (_mm256_loadu_si256(p as *const __m256i), _mm256_loadu_si256(p.add(64) as *const __m256i));
+    let v = |n: __m256i| _mm256_shuffle_epi8(table, _mm256_and_si256(n, m));
+    [v(a), v(_mm256_srli_epi16::<4>(a)), v(b), v(_mm256_srli_epi16::<4>(b))]
+}
+
+/// The scales of half `h` of one row, twice as i16 in every 32-bit lane.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn iq4xs_scales_avx2(sc: &[i8; 8], h: usize) -> __m256i {
+    // Lanes 0..4 and 4..8 belong to the two halves of the same four sub-blocks.
+    let s = _mm_cvtepi8_epi16(_mm_loadl_epi64(sc.as_ptr() as *const __m128i));
+    let s = if h == 0 { _mm_unpacklo_epi16(s, s) } else { _mm_unpackhi_epi16(s, s) };
+    _mm256_broadcastsi128_si256(s)
+}
+
+/// `isum + scaled products` of one vector, `aabs = |a|`. The grid and the activations are within +-127,
+/// so `a * b = |a| * (b with the sign of a)` without overflow, whichever of them is `a`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn iq4xs_add_avx2(isum: __m256i, b: __m256i, a: __m256i, aabs: __m256i, scale: __m256i) -> __m256i {
+    _mm256_add_epi32(isum, _mm256_madd_epi16(_mm256_maddubs_epi16(aabs, _mm256_sign_epi8(b, a)), scale))
+}
+
+/// `(d * a) * isum` of the four rows.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn iq4xs_value4(tile: &Tile4x256IQ4XS, ad: f32, isum: __m128i) -> __m128 {
+    let d4 = _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16.as_ptr() as *const __m128i));
+    _mm_mul_ps(_mm_mul_ps(d4, _mm_set1_ps(ad)), _mm_cvtepi32_ps(isum))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn gemv_tile4_iq4xs_avx2(tiles: &[Tile4x256IQ4XS], act: &[Q8KBlock]) -> [f32; 4] {
     let table = iq4_table();
-    let m0f = _mm256_set1_epi8(0x0F);
-    let mut acc_f32 = _mm_setzero_ps();
-    let n = tiles.len();
-    for b in 0..n {
-        if b + 1 < n {
-            let next_ptr = tiles.as_ptr().add(b + 1) as *const i8;
-            for o in (0..std::mem::size_of::<Tile4x256IQ4XS>()).step_by(64) {
-                _mm_prefetch(next_ptr.add(o), _MM_HINT_T0);
-            }
-        }
-        let tile = &tiles[b];
-        let a = &act[b];
+    let mut acc = _mm_setzero_ps();
+    for (tile, a) in tiles.iter().zip(act) {
+        prefetch_next_tile(tile);
         let mut isum = [_mm256_setzero_si256(); 4];
-        let mut dup = [_mm256_setzero_si256(); 4];
-        for r in 0..4 {
-            dup[r] = iq4_scales_dup(&tile.sc[r]);
-        }
-        for h in 0..4 {
-            let x0 = _mm256_loadu_si256(a.qs.as_ptr().add(h * 64) as *const __m256i);
-            let x1 = _mm256_loadu_si256(a.qs.as_ptr().add(h * 64 + 32) as *const __m256i);
-            // The grid is within +-127, so w * x = |x| * (w with the sign of x) without overflow.
-            let (ax0, ax1) = (_mm256_abs_epi8(x0), _mm256_abs_epi8(x1));
-            let k0 = _mm256_set1_epi32(2 * h as i32);
-            let k1 = _mm256_set1_epi32(2 * h as i32 + 1);
+        for h in 0..2 {
+            let p = a.qs.as_ptr().add(128 * h) as *const __m256i;
+            let x = |c: usize| _mm256_loadu_si256(p.add(c));
+            let x = transpose4_avx2([x(0), x(1), x(2), x(3)]);
+            let ax = [_mm256_abs_epi8(x[0]), _mm256_abs_epi8(x[1]), _mm256_abs_epi8(x[2]), _mm256_abs_epi8(x[3])];
             for r in 0..4 {
-                let raw = _mm256_loadu_si256(tile.qs[r].as_ptr().add(h * 32) as *const __m256i);
-                let w0 = _mm256_shuffle_epi8(table, _mm256_and_si256(raw, m0f));
-                let w1 = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srli_epi16::<4>(raw), m0f));
-                let p0 = _mm256_maddubs_epi16(ax0, _mm256_sign_epi8(w0, x0));
-                let p1 = _mm256_maddubs_epi16(ax1, _mm256_sign_epi8(w1, x1));
-                let p0 = _mm256_madd_epi16(p0, _mm256_permutevar8x32_epi32(dup[r], k0));
-                let p1 = _mm256_madd_epi16(p1, _mm256_permutevar8x32_epi32(dup[r], k1));
-                isum[r] = _mm256_add_epi32(isum[r], _mm256_add_epi32(p0, p1));
+                let w = iq4xs_values_avx2(&tile.qs[r], h, table);
+                let scale = iq4xs_scales_avx2(&tile.sc[r], h);
+                for j in 0..4 {
+                    isum[r] = iq4xs_add_avx2(isum[r], w[j], x[j], ax[j], scale);
+                }
             }
         }
-        let i4 = hsum4_epi32_avx2(isum[0], isum[1], isum[2], isum[3]);
-        let d = _mm_mul_ps(_mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16.as_ptr() as *const __m128i)), _mm_set1_ps(a.d));
-        acc_f32 = _mm_add_ps(acc_f32, _mm_mul_ps(d, _mm_cvtepi32_ps(i4)));
+        acc = _mm_add_ps(acc, iq4xs_value4(tile, a.d, hsum4_epi32_avx2(isum[0], isum[1], isum[2], isum[3])));
     }
     let mut out = [0.0f32; 4];
-    _mm_storeu_ps(out.as_mut_ptr(), acc_f32);
+    _mm_storeu_ps(out.as_mut_ptr(), acc);
+    out
+}
+
+/// What the `IQ4_XS` VNNI kernels add to the grid values to make them unsigned.
+#[cfg(target_arch = "x86_64")]
+const IQ4_OFF: i16 = 127;
+
+/// `value + IQ4_OFF` of one row by lanes, and its scales as i32.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
+#[inline]
+unsafe fn iq4xs_row_vnni(tile: &Tile4x256IQ4XS, r: usize, table: __m512i) -> ([__m512i; 4], __m512i) {
+    let m = _mm512_set1_epi8(0x0F);
+    let p = tile.qs[r].as_ptr() as *const __m512i;
+    let (a, b) = (_mm512_loadu_si512(p), _mm512_loadu_si512(p.add(1)));
+    let v = |n: __m512i| _mm512_shuffle_epi8(table, _mm512_and_si512(n, m));
+    let u = [v(a), v(_mm512_srli_epi16::<4>(a)), v(b), v(_mm512_srli_epi16::<4>(b))];
+    let sc = _mm_loadl_epi64(tile.sc[r].as_ptr() as *const __m128i);
+    (u, _mm512_cvtepi8_epi32(_mm_shuffle_epi32::<0b01_01_00_00>(sc)))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
+#[inline]
+unsafe fn iq4_table_vnni() -> __m512i {
+    _mm512_add_epi8(_mm512_broadcast_i64x4(iq4_table()), _mm512_set1_epi8(IQ4_OFF as i8))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
+unsafe fn gemv_tile4_iq4xs_vnni(tiles: &[Tile4x256IQ4XS], act: &[Q8KBlock]) -> [f32; 4] {
+    let table = iq4_table_vnni();
+    let mut acc = _mm_setzero_ps();
+    for (tile, a) in tiles.iter().zip(act) {
+        prefetch_next_tile(tile);
+        let (x, sums) = lane_acts_vnni(a);
+        let neg = _mm512_mullo_epi32(sums, _mm512_set1_epi32(-(IQ4_OFF as i32)));
+        let mut isum = [neg; 4];
+        for r in 0..4 {
+            let (u, scale) = iq4xs_row_vnni(tile, r, table);
+            isum[r] = lane_dot_vnni(&u, &x, neg, scale);
+        }
+        acc = _mm_add_ps(acc, iq4xs_value4(tile, a.d, hsum4_epi32_avx512(&isum)));
+    }
+    let mut out = [0.0f32; 4];
+    _mm_storeu_ps(out.as_mut_ptr(), acc);
     out
 }
 
@@ -759,8 +833,10 @@ pub fn gemm_tile4_iq4xs_batch_flat(
             let n_rg = tiles.len() / bpr;
             assert!(n_rg * bpr == tiles.len() && out_batch.len() >= n_rg * b_cnt);
             assert!(acts_flat.len() >= bpr * b_cnt);
-            unsafe { gemm_tile4_iq4xs_batch_flat_avx2(tiles, bpr, b_cnt, acts_flat, out_batch) };
-            return;
+            if has_avx512_vnni() {
+                return unsafe { gemm_tile4_iq4xs_batch_flat_vnni(tiles, bpr, b_cnt, acts_flat, out_batch) };
+            }
+            return unsafe { gemm_tile4_iq4xs_batch_flat_avx2(tiles, bpr, b_cnt, acts_flat, out_batch) };
         }
     }
     #[cfg(target_arch = "aarch64")]
@@ -772,48 +848,67 @@ pub fn gemm_tile4_iq4xs_batch_flat(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn gemm_tile4_iq4xs_batch_flat_avx2(
+unsafe fn gemm_tile4_iq4xs_batch_flat_avx2(
     tiles: &[Tile4x256IQ4XS],
     bpr: usize,
     b_cnt: usize,
     acts_flat: &[Q8KBlock],
     out_batch: &mut [[f32; 4]],
 ) {
-    let n_rg = tiles.len() / bpr;
-    let table = iq4_table();
-    let mut wabs = [[_mm256_setzero_si256(); 8]; 4];
-    let mut wsgn = [[_mm256_setzero_si256(); 8]; 4];
-    let mut sc = [[_mm256_setzero_si256(); 8]; 4];
-    for j in 0..n_rg {
-        let out = &mut out_batch[j * b_cnt..(j + 1) * b_cnt];
-        out.fill([0.0; 4]);
-        for b in 0..bpr {
-            let tile = &tiles[j * bpr + b];
+    let (table, z) = (iq4_table(), _mm256_setzero_si256());
+    lane_batch!(0, tiles, bpr, b_cnt, acts_flat, out_batch, |tile, acts, out| {
+        let (mut w, mut wabs, mut scale) = ([[[z; 4]; 4]; 2], [[[z; 4]; 4]; 2], [[z; 4]; 2]);
+        for h in 0..2 {
             for r in 0..4 {
-                let dup = iq4_scales_dup(&tile.sc[r]);
-                for ib in 0..8 {
-                    let w = iq4_values(&tile.qs[r], ib, table);
-                    wabs[r][ib] = _mm256_abs_epi8(w);
-                    wsgn[r][ib] = w;
-                    sc[r][ib] = _mm256_permutevar8x32_epi32(dup, _mm256_set1_epi32(ib as i32));
+                w[h][r] = iq4xs_values_avx2(&tile.qs[r], h, table);
+                scale[h][r] = iq4xs_scales_avx2(&tile.sc[r], h);
+                for j in 0..4 {
+                    wabs[h][r][j] = _mm256_abs_epi8(w[h][r][j]);
                 }
-            }
-            let d4 = _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16.as_ptr() as *const __m128i));
-            let acts = &acts_flat[b * b_cnt..(b + 1) * b_cnt];
-            for (bi, a) in acts.iter().enumerate() {
-                let mut isum = [_mm256_setzero_si256(); 4];
-                for ib in 0..8 {
-                    let x = _mm256_loadu_si256(a.qs.as_ptr().add(ib * 32) as *const __m256i);
-                    for r in 0..4 {
-                        let p = _mm256_maddubs_epi16(wabs[r][ib], _mm256_sign_epi8(x, wsgn[r][ib]));
-                        isum[r] = _mm256_add_epi32(isum[r], _mm256_madd_epi16(p, sc[r][ib]));
-                    }
-                }
-                let i4 = hsum4_epi32_avx2(isum[0], isum[1], isum[2], isum[3]);
-                let d = _mm_mul_ps(d4, _mm_set1_ps(a.d));
-                let o = out.as_mut_ptr().add(bi) as *mut f32;
-                _mm_storeu_ps(o, _mm_add_ps(_mm_loadu_ps(o), _mm_mul_ps(d, _mm_cvtepi32_ps(i4))));
             }
         }
-    }
+        for (a, o) in acts.iter().zip(out) {
+            let (mut s0, mut s1, mut s2, mut s3) = (z, z, z, z);
+            for h in 0..2 {
+                let x = a.half(h);
+                let (w, wabs, sc) = (&w[h], &wabs[h], &scale[h]);
+                for j in 0..4 {
+                    let x = x[j];
+                    s0 = iq4xs_add_avx2(s0, x, w[0][j], wabs[0][j], sc[0]);
+                    s1 = iq4xs_add_avx2(s1, x, w[1][j], wabs[1][j], sc[1]);
+                    s2 = iq4xs_add_avx2(s2, x, w[2][j], wabs[2][j], sc[2]);
+                    s3 = iq4xs_add_avx2(s3, x, w[3][j], wabs[3][j], sc[3]);
+                }
+            }
+            let v = iq4xs_value4(tile, a.d, hsum4_epi32_avx2(s0, s1, s2, s3));
+            _mm_storeu_ps(o.as_mut_ptr(), _mm_add_ps(_mm_loadu_ps(o.as_ptr()), v));
+        }
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
+unsafe fn gemm_tile4_iq4xs_batch_flat_vnni(
+    tiles: &[Tile4x256IQ4XS],
+    bpr: usize,
+    b_cnt: usize,
+    acts_flat: &[Q8KBlock],
+    out_batch: &mut [[f32; 4]],
+) {
+    let (table, z) = (iq4_table_vnni(), _mm512_setzero_si512());
+    lane_batch!(IQ4_OFF, tiles, bpr, b_cnt, acts_flat, out_batch, |tile, acts, out| {
+        let mut rows = [([z; 4], z); 4];
+        for r in 0..4 {
+            rows[r] = iq4xs_row_vnni(tile, r, table);
+        }
+        for (a, o) in acts.iter().zip(out) {
+            let (x, neg) = (a.both(), _mm512_load_si512(a.neg.as_ptr() as *const __m512i));
+            let mut isum = [z; 4];
+            for r in 0..4 {
+                isum[r] = lane_dot_vnni(&rows[r].0, &x, neg, rows[r].1);
+            }
+            let v = iq4xs_value4(tile, a.d, hsum4_epi32_avx512(&isum));
+            _mm_storeu_ps(o.as_mut_ptr(), _mm_add_ps(_mm_loadu_ps(o.as_ptr()), v));
+        }
+    });
 }

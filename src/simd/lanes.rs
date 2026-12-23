@@ -1,6 +1,6 @@
-//! The weight order of the x86 `Q2_K`, `Q3_K`, `Q6_K` and unpacked `IQ2` and `IQ3` kernels.
+//! The weight order of the x86 `Q2_K`, `Q3_K`, `Q6_K`, `IQ4_XS` and unpacked `IQ2` and `IQ3` kernels.
 //!
-//! These formats have one scale per 16 values (`IQ3`: 32, two neighbours with the same one). Their tiles are rearranged so that a sub-block stays in
+//! These formats have one scale per 16 values (`IQ3`, `IQ4_XS`: 32, two neighbours with the same one). Their tiles are rearranged so that a sub-block stays in
 //! one 32-bit lane: values `4j .. 4j + 4` of sub-block `s` are the lane `4 (s % 2) + s % 8 / 2` of vector
 //! `[s / 8][j]`, and the activations are put in the same order. A lane sums 16 products before its one
 //! multiplication by the scale. The scales are stored even sub-blocks first (`Q6_K`: lane by lane). ARM keeps the file's order.
@@ -101,7 +101,31 @@ pub(crate) fn nibble_at(s: usize, e: usize) -> (usize, usize) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn nibbles_by_lane_avx2(codes: &[u64; 32], out: &mut [u8; 128]) {
-    let v = codes_by_lane_avx2(codes);
+    store4_avx2(&codes_by_lane_avx2(codes), out);
+}
+
+/// The nibbles of a GGUF `IQ4_XS` row (16 bytes per 32 values, low nibbles first) where [`nibble_at`] says.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn iq4_by_lane_avx2(src: &[u8], out: &mut [u8; 128]) {
+    assert_eq!(src.len(), 128);
+    let m = _mm_set1_epi8(0x0F);
+    let at = |c: usize| {
+        let b = _mm_loadu_si128(src.as_ptr().add(16 * c) as *const __m128i);
+        _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16::<4>(b), m), _mm_and_si128(b, m))
+    };
+    let v = [
+        transpose4_avx2([at(0), at(1), at(2), at(3)]),
+        transpose4_avx2([at(4), at(5), at(6), at(7)]),
+    ];
+    store4_avx2(&v, out);
+}
+
+/// Stores the vectors `[h][j]` of 4-bit codes where [`nibble_at`] says.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn store4_avx2(v: &[[__m256i; 4]; 2], out: &mut [u8; 128]) {
     for (h, v) in v.iter().enumerate() {
         for k in 0..2 {
             let w = _mm256_or_si256(v[2 * k], _mm256_slli_epi32::<4>(v[2 * k + 1]));

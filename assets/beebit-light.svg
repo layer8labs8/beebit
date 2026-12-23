@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <!-- BeeBit — Sliced Speed Bee (100% original geometric mark) -->
+  <path d="M25 25C24 14 33 9 43 11C42 20 35 26 25 25Z" fill="#24272e"/>
+  <path d="M12.5 42.5L21.5 29H31.5L22.5 42.5H12.5Z" fill="#24272e"/>
+  <path d="M26 42.5L35 29H43L34 42.5H26Z" fill="#d49b2a"/>
+  <path d="M37.5 42.5L46.5 29H51C53.7 29 55 32 53.3 34.2L47.3 42.5H37.5Z" fill="#24272e"/>
+  <polygon points="8.5,49.5 11.4,45.1 19.2,45.1" fill="#24272e"/>
+</svg>

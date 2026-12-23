@@ -20,3 +20,6 @@ kaggle api.txt
 
 # Local regression snapshot (machine-specific outputs)
 .beebit_regress/
+
+# Reports written by scripts/compare.ps1
+/bench_results/

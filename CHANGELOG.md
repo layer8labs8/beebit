@@ -62,7 +62,7 @@ Speeds are from one kind of machine: Kaggle, Intel Xeon @ 2.20 GHz, 4 vCPUs, AVX
 
 ### Added
 - **Context length control:** `-c` on every command, a context picker in the web UI (shows KV RAM per size), and `num_ctx` in `/api/chat` and `/api/generate` (reloads the model). The context is capped at the model's trained length and at 60% of free RAM, with a clear message.
-- **q8 KV cache (`--kv-type q8`):** 8-bit K/V with one scale per 32 values, 44% less KV RAM than f16. Off by default. WikiText-2 PPL change vs f16: +0.07% to +2.6% (Llama, BitNet near zero), decode speed equal or faster at long context ([kaggle_v0.9.2_check.md](bench_results/kaggle_v0.9.2_check.md)).
+- **q8 KV cache (`--kv-type q8`):** 8-bit K/V with one scale per 32 values, 44% less KV RAM than f16. Off by default. WikiText-2 PPL change vs f16: +0.07% to +2.6% (Llama, BitNet near zero), decode speed equal or faster at long context.
 - **Embeddings API:** `/v1/embeddings`, `/api/embed`, `/api/embeddings`.
 - **Tool calling and JSON mode** for the `/v1/*` and `/api/*` APIs.
 - **End-to-end tests** (`tests/e2e.rs`) for CLI, HTTP API, MCP, C API, first run on a clean PC, and deterministic output.
@@ -76,7 +76,7 @@ Speeds are from one kind of machine: Kaggle, Intel Xeon @ 2.20 GHz, 4 vCPUs, AVX
 - Streaming `/v1/completions`, `finish_reason: length`, 404 in `/api/show`, JSON mode for R1, MCP batch requests, long chats drop the oldest messages instead of failing.
 
 ### Verified
-- f16 WikiText-2 PPL bit-identical to v0.9.1 on Qwen3-0.6B, Llama-3.2-1B, DeepSeek-R1-1.5B and BitNet-2B; speed equal to v0.9.1 on the same Kaggle machine, all four models within noise ([kaggle_v0.9.2_speed_ab.md](bench_results/kaggle_v0.9.2_speed_ab.md)).
+- f16 WikiText-2 PPL bit-identical to v0.9.1 on Qwen3-0.6B, Llama-3.2-1B, DeepSeek-R1-1.5B and BitNet-2B; speed equal to v0.9.1 on the same Kaggle machine, all four models within noise.
 
 ## [0.9.1] - 2026-12-16
 
@@ -93,7 +93,7 @@ Speeds are from one kind of machine: Kaggle, Intel Xeon @ 2.20 GHz, 4 vCPUs, AVX
 
 ### Added
 - **Double-click desktop experience on Windows:** Launching `beebit.exe` from Explorer automatically starts the Desktop App, offers to download the small `qwen3-0.6b` starter model when no local `.gguf` exists, keeps the console open on errors, and opens the chat window immediately (`~1.3 s`) with a live loading screen while weights load.
-- **Standard project governance docs:** Added `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, honest macOS notes (`xattr` quarantine removal & CPU-only NEON status), and reproducible benchmark script `scripts/kaggle_bench_v091.py`.
+- **Standard project governance docs:** Added `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, honest macOS notes (`xattr` quarantine removal & CPU-only NEON status), and a reproducible benchmark script.
 - **Public GitHub Build Provenance:** Signed `v0.9.1` release archives verifiable via `gh attestation verify`.
 
 ## [0.9.0] - 2026-12-15

@@ -1037,39 +1037,7 @@ impl TiledMatrix {
             let (rg, r_local) = (r / 4, r % 4);
             for b in 0..blocks_per_row {
                 let blk = &raw[r * row_bytes + b * 210..r * row_bytes + (b + 1) * 210];
-                let (ql, qh, sc) = (&blk[0..128], &blk[128..192], &blk[192..208]);
-                // Decode the GGUF block into q[e] in 0..64 (see dequantize_row_slice for Q6K).
-                let mut q = [0u8; 256];
-                for half in 0..2 {
-                    let (qlp, qhp) = (&ql[half * 64..], &qh[half * 32..]);
-                    for l in 0..32 {
-                        let base = half * 128 + l;
-                        q[base] = (qlp[l] & 0x0F) | ((qhp[l] & 0x03) << 4);
-                        q[base + 32] = (qlp[l + 32] & 0x0F) | (((qhp[l] >> 2) & 0x03) << 4);
-                        q[base + 64] = (qlp[l] >> 4) | (((qhp[l] >> 4) & 0x03) << 4);
-                        q[base + 96] = (qlp[l + 32] >> 4) | (((qhp[l] >> 6) & 0x03) << 4);
-                    }
-                }
-                let tile = &mut tiles[rg * blocks_per_row + b];
-                tile.d_f16[r_local] = u16::from_le_bytes([blk[208], blk[209]]);
-                for s in 0..16 {
-                    tile.sc[s][r_local] = sc[s] as i8;
-                }
-                for p in 0..4 {
-                    for j in 0..32 {
-                        tile.ql[p][r_local][j] =
-                            (q[64 * p + j] & 0x0F) | ((q[64 * p + 32 + j] & 0x0F) << 4);
-                    }
-                }
-                for g in 0..2 {
-                    for j in 0..32 {
-                        let mut v = 0u8;
-                        for k in 0..4 {
-                            v |= ((q[(4 * g + k) * 32 + j] >> 4) & 0x03) << (2 * k);
-                        }
-                        tile.qh[g][r_local][j] = v;
-                    }
-                }
+                q6k_pack_row(blk, &mut tiles[rg * blocks_per_row + b], r_local);
             }
         }
         Self::Q6 {

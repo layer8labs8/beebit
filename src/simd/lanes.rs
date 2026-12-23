@@ -1,9 +1,9 @@
-//! The weight order of the x86 `Q2_K`, `Q3_K` and unpacked `IQ2` kernels.
+//! The weight order of the x86 `Q2_K`, `Q3_K`, `Q6_K` and unpacked `IQ2` and `IQ3` kernels.
 //!
-//! These formats have one scale per 16 values. Their tiles are rearranged so that a sub-block stays in
+//! These formats have one scale per 16 values (`IQ3`: 32, two neighbours with the same one). Their tiles are rearranged so that a sub-block stays in
 //! one 32-bit lane: values `4j .. 4j + 4` of sub-block `s` are the lane `4 (s % 2) + s % 8 / 2` of vector
 //! `[s / 8][j]`, and the activations are put in the same order. A lane sums 16 products before its one
-//! multiplication by the scale. The scales are stored even sub-blocks first. ARM keeps the file's order.
+//! multiplication by the scale. The scales are stored even sub-blocks first (`Q6_K`: lane by lane). ARM keeps the file's order.
 
 #[cfg(target_arch = "x86_64")]
 use super::*;
@@ -90,25 +90,59 @@ pub(crate) unsafe fn q3k_codes_by_lane_avx2(hm: &[u8], qs: &[u8], out: &mut [u8;
     store3_avx2(&v, out, hi);
 }
 
+/// Byte and shift of the 4-bit code `e` of sub-block `s`: vector `[h][j]` is nibble `j % 2` of the 32 bytes
+/// at `64 * (j / 2) + 32 * h`.
+#[inline(always)]
+pub(crate) fn nibble_at(s: usize, e: usize) -> (usize, usize) {
+    (64 * (e / 8) + 32 * (s / 8) + lane_byte(s, e), 4 * (e / 4 % 2))
+}
+
+/// Stores 4-bit codes, given as bytes, 16 per sub-block, where [`nibble_at`] says.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn nibbles_by_lane_avx2(codes: &[u64; 32], out: &mut [u8; 128]) {
+    let v = codes_by_lane_avx2(codes);
+    for (h, v) in v.iter().enumerate() {
+        for k in 0..2 {
+            let w = _mm256_or_si256(v[2 * k], _mm256_slli_epi32::<4>(v[2 * k + 1]));
+            _mm256_storeu_si256(out.as_mut_ptr().add(64 * k + 32 * h) as *mut __m256i, w);
+        }
+    }
+}
+
 /// [`codes3_by_lane`] of codes given as bytes, 16 per sub-block.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn bytes_by_lane_avx2(codes: &[u64; 32], out: &mut [u8; 64], hi: &mut [u8; 32]) {
+    store3_avx2(&codes_by_lane_avx2(codes), out, hi);
+}
+
+/// The vectors `[h][j]` of codes given as bytes, 16 per sub-block.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn codes_by_lane_avx2(codes: &[u64; 32]) -> [[__m256i; 4]; 2] {
     let mut v = [[_mm256_setzero_si256(); 4]; 2];
     for (h, v) in v.iter_mut().enumerate() {
         // Sub-blocks `8h + 2k` and `8h + 2k + 1` side by side: a 4 x 4 transpose in each half.
         let at = |k: usize| _mm256_loadu_si256(codes.as_ptr().add(16 * h + 4 * k) as *const __m256i);
-        let (a, b, c, d) = (at(0), at(1), at(2), at(3));
-        let (ab, cd) = (_mm256_unpacklo_epi32(a, b), _mm256_unpacklo_epi32(c, d));
-        let (ab2, cd2) = (_mm256_unpackhi_epi32(a, b), _mm256_unpackhi_epi32(c, d));
-        *v = [
-            _mm256_unpacklo_epi64(ab, cd),
-            _mm256_unpackhi_epi64(ab, cd),
-            _mm256_unpacklo_epi64(ab2, cd2),
-            _mm256_unpackhi_epi64(ab2, cd2),
-        ];
+        *v = transpose4_avx2([at(0), at(1), at(2), at(3)]);
     }
-    store3_avx2(&v, out, hi);
+    v
+}
+
+/// A 4 x 4 transpose of 32-bit lanes in each half.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) unsafe fn transpose4_avx2(v: [__m256i; 4]) -> [__m256i; 4] {
+    let (ab, cd) = (_mm256_unpacklo_epi32(v[0], v[1]), _mm256_unpacklo_epi32(v[2], v[3]));
+    let (ab2, cd2) = (_mm256_unpackhi_epi32(v[0], v[1]), _mm256_unpackhi_epi32(v[2], v[3]));
+    [
+        _mm256_unpacklo_epi64(ab, cd),
+        _mm256_unpackhi_epi64(ab, cd),
+        _mm256_unpacklo_epi64(ab2, cd2),
+        _mm256_unpackhi_epi64(ab2, cd2),
+    ]
 }
 
 /// Packs the vectors `[h][j]` of codes the way [`codes3_by_lane`] does.
@@ -376,6 +410,18 @@ pub(crate) unsafe fn lane_acts_vnni(a: &Q8KBlock) -> ([__m512i; 4], __m512i) {
         sums = _mm512_dpbusd_epi32(sums, _mm512_set1_epi8(1), x);
     }
     (x, sums)
+}
+
+/// Scaled sums of one row; `neg` is minus the offset of the values x the sums of the lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
+#[inline]
+pub(crate) unsafe fn lane_dot_vnni(u: &[__m512i; 4], x: &[__m512i; 4], neg: __m512i, scale: __m512i) -> __m512i {
+    let mut s = _mm512_dpbusd_epi32(neg, u[0], x[0]);
+    s = _mm512_dpbusd_epi32(s, u[1], x[1]);
+    s = _mm512_dpbusd_epi32(s, u[2], x[2]);
+    s = _mm512_dpbusd_epi32(s, u[3], x[3]);
+    _mm512_mullo_epi32(s, scale)
 }
 
 /// Sums of all lanes of four vectors.

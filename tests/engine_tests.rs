@@ -775,8 +775,8 @@ fn test_q6_tiles_lossless_and_kernels_exact() {
         for b in 0..bpr {
             let t = &tiles[(r / 4) * bpr + b];
             for e in 0..256 {
-                let q = t.q(e / 32, r % 4, e % 32) as i32 - 32;
-                let v = f16_to_f32(t.d_f16[r % 4]) * (t.sc[e / 16][r % 4] as f32) * q as f32;
+                let q = t.q(e / 16, r % 4, e % 16) as i32 - 32;
+                let v = f16_to_f32(t.d_f16[r % 4]) * (t.scale(e / 16, r % 4) as f32) * q as f32;
                 assert_eq!(v.to_bits(), w[r * cols + b * 256 + e].to_bits(), "row {r} block {b} elem {e}");
             }
         }

@@ -9,7 +9,7 @@
 
 use crate::engine::{KvCache, ModelConfig, RopeTables};
 use crate::simd::{
-    gemv_tile4_q4, quantize_f32_to_q8k, Q8KBlock, RowFormat, RowMatrixQ8, Tile4x256Q4,
+    gemv_tile4_q4, quantize_f32_to_q8k, tiles_from_bytes, Q8KBlock, RowFormat, RowMatrixQ8, Tile4x256Q4,
     Tile4x256Q4_0, Tile4x256Q4_1, Tile4x256Q5K, Tile4x256Q5_0, Tile4x256Q6, Tile4x256Q8,
     TiledMatrix,
 };
@@ -1981,7 +1981,10 @@ fn upload_tiled_matrix(
             data,
             ..
         } => {
-            let buf = alloc_copy_bytes(api, ctx, data.as_slice(), used)?;
+            let tiles: Vec<Tile4x256Q6> = tiles_from_bytes::<Tile4x256Q6>(data).iter().map(Tile4x256Q6::for_gpu).collect();
+            // SAFETY: the tile is plain bytes without padding.
+            let bytes = unsafe { std::slice::from_raw_parts(tiles.as_ptr() as *const u8, std::mem::size_of_val(&tiles[..])) };
+            let buf = alloc_copy_bytes(api, ctx, bytes, used)?;
             Ok(GpuMatrix {
                 kind: GpuMatKind::Q6,
                 rows: *rows,

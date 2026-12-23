@@ -230,8 +230,11 @@ pub struct Tile4x256Q8 {
 /// 4-Row x 256-Column interleaved 6-bit tile (840 bytes = 6.5625 bits/weight, same as GGUF
 /// `Q6_K`, exact repack). Weight law for row `r`, element `e`:
 ///   `w = d[r] * sc[e / 16][r] * (q - 32)`, `q in 0..64`.
-/// Chunk `c` = elements `32c .. 32c + 32` (sub-blocks `2c`, `2c + 1`).
-#[repr(C, align(16))]
+/// The order below is that of ARM and the GPU, chunk `c` = elements `32c .. 32c + 32` (sub-blocks `2c`,
+/// `2c + 1`). On x86 `place` and `scale_place` give the lane order of `lanes`: `sc[8h + lane][row]`, vectors
+/// `[h][2k]` and `[h][2k + 1]` of a row in the nibbles of `ql[row][2k + h]`, and bit pair `j` of the 32 bytes
+/// `2 * row + h` of `qh` for vector `[h][j]`.
+#[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub struct Tile4x256Q6 {
     pub d_f16: [u16; 4],
@@ -244,12 +247,63 @@ pub struct Tile4x256Q6 {
 }
 
 impl Tile4x256Q6 {
-    /// 6-bit value `q` (0..64) of chunk `c`, row `r`, element `j` (scalar reference).
+    /// Where element `e` (0..16) of sub-block `s` of row `r` is: `ql[a][b][j]` with its shift, and `qh[c][d][j]`
+    /// with its shift.
+    #[inline(always)]
+    pub(super) fn place(s: usize, r: usize, e: usize) -> ([usize; 4], [usize; 3]) {
+        if BY_LANE {
+            let (h, v) = (s / 8, e / 4);
+            ([r, v / 2 * 2 + h, lane_byte(s, e), 4 * (v % 2)], [(2 * r + h) / 4, (2 * r + h) % 4, 2 * v])
+        } else {
+            let c = s / 2;
+            ([c / 2, r, s % 2 * 16 + e, 4 * (c % 2)], [c / 4, r, 2 * (c % 4)])
+        }
+    }
+
+    /// Index in `sc` of the scales of sub-block `s`.
+    #[inline(always)]
+    pub(super) fn scale_place(s: usize) -> usize {
+        if BY_LANE { s / 8 * 8 + lane_byte(s, 0) / 4 } else { s }
+    }
+
+    /// 6-bit value (0..64) of element `e` (0..16) of sub-block `s` of row `r`.
     #[inline]
-    pub fn q(&self, c: usize, r: usize, j: usize) -> u8 {
-        let lo = (self.ql[c / 2][r][j] >> (4 * (c % 2))) & 0x0F;
-        let hi = (self.qh[c / 4][r][j] >> (2 * (c % 4))) & 0x03;
-        lo | (hi << 4)
+    pub fn q(&self, s: usize, r: usize, e: usize) -> u8 {
+        let ([a, b, j, lo], [c, d, hi]) = Self::place(s, r, e);
+        (self.ql[a][b][j] >> lo) & 0x0F | ((self.qh[c][d][j] >> hi) & 0x03) << 4
+    }
+
+    /// Scale of sub-block `s` of row `r`.
+    #[inline]
+    pub fn scale(&self, s: usize, r: usize) -> i8 {
+        self.sc[Self::scale_place(s)][r]
+    }
+
+    /// The tile in the order the GPU kernels read.
+    pub fn for_gpu(&self) -> Self {
+        if !BY_LANE {
+            return *self;
+        }
+        let mut t = Self { d_f16: self.d_f16, sc: [[0; 4]; 16], ql: [[[0; 32]; 4]; 4], qh: [[[0; 32]; 4]; 2] };
+        for s in 0..16 {
+            t.sc[s] = self.sc[Self::scale_place(s)];
+        }
+        // Values `4v .. 4v + 4` of a sub-block stay together in both orders.
+        let word = |b: &[u8; 32], j: usize| u32::from_le_bytes([b[j], b[j + 1], b[j + 2], b[j + 3]]);
+        for r in 0..4 {
+            for i in 0..64 {
+                let (s, v) = (i / 4, i % 4);
+                let ([a, b, j, lo], [c, d, hi]) = Self::place(s, r, 4 * v);
+                let l = (word(&self.ql[a][b], j) >> lo & 0x0F0F_0F0F) << (4 * (s / 2 % 2));
+                let h = (word(&self.qh[c][d], j) >> hi & 0x0303_0303) << (2 * (s / 2 % 4));
+                for (k, (l, h)) in l.to_le_bytes().into_iter().zip(h.to_le_bytes()).enumerate() {
+                    let j = s % 2 * 16 + 4 * v + k;
+                    t.ql[s / 4][r][j] |= l;
+                    t.qh[s / 8][r][j] |= h;
+                }
+            }
+        }
+        t
     }
 }
 

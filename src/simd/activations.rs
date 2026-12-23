@@ -198,35 +198,6 @@ pub(super) unsafe fn quantize_f32_to_q8k_avx2(src: &[f32], dst: &mut [Q8KBlock])
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-pub(super) unsafe fn q8k_bsums16_avx2(a: &Q8KBlock) -> __m256i {
-    let ones_u8 = _mm256_set1_epi8(1);
-    let qp = a.qs.as_ptr();
-    let p0 = _mm256_maddubs_epi16(ones_u8, _mm256_loadu_si256(qp as *const __m256i));
-    let p1 = _mm256_maddubs_epi16(ones_u8, _mm256_loadu_si256(qp.add(32) as *const __m256i));
-    let p2 = _mm256_maddubs_epi16(ones_u8, _mm256_loadu_si256(qp.add(64) as *const __m256i));
-    let p3 = _mm256_maddubs_epi16(ones_u8, _mm256_loadu_si256(qp.add(96) as *const __m256i));
-    let s01 = _mm_hadd_epi16(_mm256_castsi256_si128(p0), _mm256_extracti128_si256(p0, 1));
-    let s23 = _mm_hadd_epi16(_mm256_castsi256_si128(p1), _mm256_extracti128_si256(p1, 1));
-    let s45 = _mm_hadd_epi16(_mm256_castsi256_si128(p2), _mm256_extracti128_si256(p2, 1));
-    let s67 = _mm_hadd_epi16(_mm256_castsi256_si128(p3), _mm256_extracti128_si256(p3, 1));
-    let lo_half = _mm_hadd_epi16(_mm_hadd_epi16(s01, s23), _mm_hadd_epi16(s45, s67));
-
-    let p4 = _mm256_maddubs_epi16(ones_u8, _mm256_loadu_si256(qp.add(128) as *const __m256i));
-    let p5 = _mm256_maddubs_epi16(ones_u8, _mm256_loadu_si256(qp.add(160) as *const __m256i));
-    let p6 = _mm256_maddubs_epi16(ones_u8, _mm256_loadu_si256(qp.add(192) as *const __m256i));
-    let p7 = _mm256_maddubs_epi16(ones_u8, _mm256_loadu_si256(qp.add(224) as *const __m256i));
-    let s89 = _mm_hadd_epi16(_mm256_castsi256_si128(p4), _mm256_extracti128_si256(p4, 1));
-    let sab = _mm_hadd_epi16(_mm256_castsi256_si128(p5), _mm256_extracti128_si256(p5, 1));
-    let scd = _mm_hadd_epi16(_mm256_castsi256_si128(p6), _mm256_extracti128_si256(p6, 1));
-    let sef = _mm_hadd_epi16(_mm256_castsi256_si128(p7), _mm256_extracti128_si256(p7, 1));
-    let hi_half = _mm_hadd_epi16(_mm_hadd_epi16(s89, sab), _mm_hadd_epi16(scd, sef));
-
-    _mm256_set_m128i(hi_half, lo_half)
-}
-
 #[inline]
 pub fn q8k_to_q8_0(a: &Q8KBlock) -> Q8_0SuperBlock {
     Q8_0SuperBlock {

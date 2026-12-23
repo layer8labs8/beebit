@@ -14,6 +14,7 @@
 use beebit::fast_head::LmHeadStrategy;
 use beebit::gguf::GgufFile;
 use beebit::gpu::{list_gpu_devices, GpuLayersMode};
+use beebit::latency::Spread;
 use beebit::mcp::{run_mcp_stdio, McpConfig};
 use beebit::pull::{
     default_models_dir, discover_local_models, list_hf_repo_ggufs, lookup_catalog, print_catalog,
@@ -393,6 +394,8 @@ struct CliOpts {
     prompt: String,
     prompt_file: Option<String>,
     n_predict: usize,
+    /// `bench --pauses`: real text, cold and warm, instead of the speed table.
+    pauses: bool,
     n_prompt_bench: usize,
     reps: usize,
     /// 0: found by the pool while writing.
@@ -454,6 +457,7 @@ impl CliOpts {
             prompt: "The capital of France is".to_string(),
             prompt_file: None,
             n_predict: 128,
+            pauses: false,
             n_prompt_bench: 64,
             reps: 3,
             threads: 0,
@@ -642,6 +646,9 @@ impl CliOpts {
                 }
                 "--pg" => {
                     opts.combined_pg = true;
+                }
+                "--pauses" => {
+                    opts.pauses = true;
                 }
                 other if !other.starts_with('-') && raw_model_spec.is_none() => {
                     raw_model_spec = Some(other.to_string());
@@ -1275,6 +1282,9 @@ fn run_generation_turn(
 fn cmd_bench(args: &[String]) {
     let opts = CliOpts::parse(args);
     let (engine_mode, head_strategy) = opts.engine_and_head_mode();
+    if opts.pauses {
+        measure_disk(&opts);
+    }
 
     let t0 = Instant::now();
     let gguf = open_gguf_or_die(&opts.model_path);
@@ -1293,6 +1303,9 @@ fn cmd_bench(args: &[String]) {
     );
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
     eprintln!("[BeeBit Bench] Backend: {}", format_backend_label(&engine));
+    if opts.pauses {
+        return bench_pauses(&opts, &gguf, &engine, &pool);
+    }
 
     let mut kv = engine.new_kv_cache();
     let mut scratch = engine.new_scratch(&pool);
@@ -1320,6 +1333,7 @@ fn cmd_bench(args: &[String]) {
 
     let mut pp_rates = Vec::with_capacity(opts.reps);
     let mut tg_rates = Vec::with_capacity(opts.reps);
+    let mut token_ms = Vec::with_capacity(opts.reps * opts.n_predict);
     let start_tg_pos = if opts.combined_pg {
         opts.n_prompt_bench
     } else {
@@ -1348,6 +1362,7 @@ fn cmd_bench(args: &[String]) {
         let t_tg = Instant::now();
         for step in 0..opts.n_predict {
             let synth_tok = ((step * 257 + 42) % vmax) as u32;
+            let t_tok = Instant::now();
             let _ = engine.forward_token_greedy(
                 synth_tok,
                 start_tg_pos + step,
@@ -1357,6 +1372,7 @@ fn cmd_bench(args: &[String]) {
                 engine_mode,
                 head_strategy,
             );
+            token_ms.push(t_tok.elapsed().as_secs_f64() * 1e3);
         }
         let dt_tg = t_tg.elapsed().as_secs_f64();
         tg_rates.push(opts.n_predict as f64 / dt_tg);
@@ -1402,6 +1418,83 @@ fn cmd_bench(args: &[String]) {
         tg_mean,
         tg_std
     );
+    if let Some(s) = Spread::of(&token_ms) {
+        println!("\nOne token: median {:.1} ms, p95 {:.1} ms, longest {:.1} ms", s.median, s.p95, s.longest);
+    }
+}
+
+/// `bench --pauses`, before the model is loaded: random reads of its disk, then the system forgets the
+/// file. Windows does that only while no program has the file open.
+fn measure_disk(opts: &CliOpts) {
+    let path = std::path::Path::new(&opts.model_path);
+    for (name, block, n) in [("4 KiB", 4 << 10, 200), ("1 MiB", 1 << 20, 100)] {
+        match beebit::latency::random_reads(path, block, n).map(|t| Spread::of(&t)) {
+            Ok(Some(s)) => println!(
+                "Disk, random reads of {name}, one at a time: median {:.2} ms, p95 {:.2} ms, longest {:.2} ms",
+                s.median, s.p95, s.longest
+            ),
+            Ok(None) => {}
+            Err(e) => println!("Disk, random reads of {name}: not measured ({e})"),
+        }
+    }
+    if !beebit::latency::forget_file(path) {
+        println!("The system cannot be asked to forget the model file: \"cold\" may be too fast");
+    }
+}
+
+/// `bench --pauses`: the time of every token of two greedy texts. The first one starts with no expert
+/// cached; the second one is about something else and finds what the first one left.
+fn bench_pauses(opts: &CliOpts, gguf: &GgufFile, engine: &Engine, pool: &SubCorePool) {
+    const TEXTS: [&str; 2] = [
+        "A bicycle stays upright because the rider steers it. When it begins to lean to one side, the front wheel is \
+         turned to the same side, and the wheels move back under the weight. The faster it goes,",
+        "The bakery on the corner opened at six every morning. Anna carried the first trays to the window while her \
+         brother counted the coins in the drawer. That day the first customer was a man who",
+    ];
+    let tokenizer = or_die(BpeTokenizer::from_gguf(gguf), "Failed to load BPE tokenizer");
+    let (mode, head) = opts.engine_and_head_mode();
+    let store = engine.moe_store.as_ref();
+    match store {
+        Some(s) => println!("Experts are read from the disk, {:.1} GB of them fit in RAM", s.budget_bytes() as f64 / 1e9),
+        None => println!("The whole model is in RAM: tokens do not wait for the disk"),
+    }
+    let mut scratch = engine.new_scratch(pool);
+    if !engine.is_full_gpu() {
+        pool.enter_burst();
+    }
+    println!("\n| run  | first token (s) | median (ms) | p95 (ms) | longest (ms) |   t/s | tokens that read the disk | read (GB) |");
+    println!("| ---- | --------------: | ----------: | -------: | -----------: | ----: | ------------------------: | --------: |");
+    let read = || store.map_or(0, |s| s.disk_bytes());
+    for (run, text) in ["cold", "warm"].into_iter().zip(TEXTS) {
+        let ids = encode_prompt_for_model(&tokenizer, text, false);
+        let mut kv = engine.new_kv_cache();
+        let (before, t) = (read(), Instant::now());
+        let (mut token, _) = engine.prefill_tokens_greedy(&ids, 0, &mut kv, &mut scratch, pool, mode, head);
+        let first = t.elapsed().as_secs_f64();
+        let (mut ms, mut waited) = (Vec::with_capacity(opts.n_predict), 0usize);
+        for i in 0..opts.n_predict {
+            let (seen, t) = (read(), Instant::now());
+            token = engine.forward_token_greedy(token, ids.len() + i, &mut kv, &mut scratch, pool, mode, head).0;
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+            waited += (read() > seen) as usize;
+        }
+        let Some(s) = Spread::of(&ms) else { continue };
+        println!(
+            "| {run} | {first:>15.2} | {:>11.1} | {:>8.1} | {:>12.1} | {:>5.2} | {:>24.0}% | {:>9.2} |",
+            s.median,
+            s.p95,
+            s.longest,
+            1e3 * ms.len() as f64 / ms.iter().sum::<f64>(),
+            100.0 * waited as f64 / ms.len() as f64,
+            (read() - before) as f64 / 1e9
+        );
+        if std::env::var("BEEBIT_PROFILE").is_ok_and(|v| v == "1") {
+            eprintln!("[BeeBit Profile] {run} ms: {}", ms.iter().map(|m| format!("{m:.0}")).collect::<Vec<_>>().join(" "));
+        }
+    }
+    if !engine.is_full_gpu() {
+        pool.exit_burst();
+    }
 }
 
 /// `beebit tokenize -m <model> (-f <file> | -p <text>)`: prints the token ids as
@@ -2082,7 +2175,7 @@ fn print_usage() {
            beebit mcp         [model] [--models-dir <dir>] [--preload] [-t 6]  (JSON-RPC 2.0 stdio)\n\
            beebit interactive <model> [--gpu-layers auto|all|0|N] [--temp 0.7] [-n 192]\n\
            beebit gui         <model> [--gpu-layers auto|all|0|N] [-n 96]\n\
-           beebit bench       <model> [--gpu-layers auto|all|0|N] [-p 512] [-n 128] [-t 6] [-r 3]\n\
+           beebit bench       <model> [--gpu-layers auto|all|0|N] [-p 512] [-n 128] [-t 6] [-r 3] [--pauses]\n\
            beebit ppl         <model> -f <text file> [-c 512] [--chunks N]\n\
            beebit gpu         (list OpenCL GPUs & VRAM budgets)\n\
            beebit info        <model>\n\

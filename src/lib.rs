@@ -6,6 +6,7 @@ pub mod gpu;
 pub mod gui;
 pub mod iq_fast;
 pub mod iq_tables;
+pub mod latency;
 pub mod mcp;
 pub mod memory;
 pub mod moe;

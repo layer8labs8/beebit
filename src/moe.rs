@@ -440,6 +440,11 @@ impl ExpertStore {
         (self.hits.load(Ordering::Relaxed), self.misses.load(Ordering::Relaxed) + staged)
     }
 
+    /// Bytes read from the disk since load.
+    pub fn disk_bytes(&self) -> u64 {
+        self.bytes_read.load(Ordering::Relaxed)
+    }
+
     /// One-line summary: hits, read-ahead, on-demand reads, bytes read from disk.
     pub fn summary(&self) -> String {
         let h = self.hits.load(Ordering::Relaxed);

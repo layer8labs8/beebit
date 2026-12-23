@@ -19,7 +19,7 @@ use beebit::pull::{
     default_models_dir, discover_local_models, list_hf_repo_ggufs, lookup_catalog, print_catalog,
     pull_model_with_opts, resolve_model_spec,
 };
-use beebit::engine::{EngineMode, Engine};
+use beebit::engine::{Engine, EngineMode, AUTO_CONTEXT};
 use beebit::radix_kv::RadixKvCache;
 use beebit::sampler::{Sampler, SamplingParams};
 use beebit::server::{
@@ -462,7 +462,7 @@ impl CliOpts {
             mode_str: "turbo-dense".to_string(),
             topk_head: 512,
             ram_budget_mb: None,
-            ctx_len: 2048,
+            ctx_len: AUTO_CONTEXT,
             chat: false,
             ignore_eos: false,
             combined_pg: false,
@@ -836,7 +836,7 @@ fn cmd_info(args: &[String]) {
 }
 
 fn cmd_run(args: &[String]) {
-    let opts = CliOpts::parse(args);
+    let mut opts = CliOpts::parse(args);
     let (engine_mode, head_strategy) = opts.engine_and_head_mode();
 
     let t_load_start = Instant::now();
@@ -856,6 +856,7 @@ fn cmd_run(args: &[String]) {
         "Failed to build engine",
     );
     let load_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
+    opts.ctx_len = engine.cfg.max_seq_len;
 
     let prompt_text = if let Some(ref pfile) = opts.prompt_file {
         or_die(std::fs::read_to_string(pfile), "Failed to read prompt file")
@@ -872,7 +873,7 @@ fn cmd_run(args: &[String]) {
         let t_d = Instant::now();
         let d_gguf = or_die(GgufFile::open(dp), "Failed to open draft GGUF");
         let d_eng = or_die(
-            Engine::load(&d_gguf, &pool, EngineMode::Turbo, opts.ctx_len, None),
+            Engine::load(&d_gguf, &pool, EngineMode::Turbo, engine.cfg.max_seq_len, None),
             "Failed to build draft engine",
         );
         eprintln!(
@@ -985,6 +986,7 @@ fn cmd_interactive(args: &[String]) {
         "Failed to build engine",
     );
     let load_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
+    opts.ctx_len = engine.cfg.max_seq_len;
     engine.preload_experts(&gguf.path, Some(&opts.kv_cache_dir.clone().unwrap_or_else(default_kv_cache_dir)));
 
     let mut kv = engine.new_kv_cache();
@@ -1636,7 +1638,7 @@ fn build_server_state(opts: CliOpts) -> (ServerState, String, u16) {
     let draft_runner = opts.draft_path.as_ref().map(|dp| {
         let d_gguf = or_die(GgufFile::open(dp), "Failed to open draft GGUF");
         let d_eng = or_die(
-            Engine::load(&d_gguf, &pool, EngineMode::Turbo, opts.ctx_len, None),
+            Engine::load(&d_gguf, &pool, EngineMode::Turbo, engine.cfg.max_seq_len, None),
             "Failed to load draft engine",
         );
         let d_tok = or_die(BpeTokenizer::from_gguf(&d_gguf), "Failed to load draft tokenizer");
@@ -2076,7 +2078,7 @@ fn print_usage() {
            beebit run         <model> [-p \"prompt\" | -f <file>] [--mode turbo-dense|dense|turbo-q4|speculative] [--thermal performance|balanced|cool] [--cool-ms N] [--temp 0.0] [--top-k 40] [--top-p 0.95] [--min-p 0.05] [--repeat-penalty 1.0] [--seed N] [--kv-cache] [-n 128] [--chat]\n\
            beebit app         [model] [--models-dir <dir>] [--phone] [--thermal performance|balanced|cool]  (Desktop app window)\n\
            beebit tui         [model] [--models-dir <dir>] [--thermal performance|balanced|cool]  (OpenCode-style TUI)\n\
-           beebit serve       [model] [--models-dir <dir>] [--phone] [--allow-origin <url>] [--api-key <key>] [--thermal performance|balanced|cool] [--gpu-layers auto|all|0|N] [--port 11434] [-t 6] [-c 2048] [--kv-type f16|q8]\n\
+           beebit serve       [model] [--models-dir <dir>] [--phone] [--allow-origin <url>] [--api-key <key>] [--thermal performance|balanced|cool] [--gpu-layers auto|all|0|N] [--port 11434] [-t 6] [-c <tokens>] [--kv-type f16|q8]\n\
            beebit mcp         [model] [--models-dir <dir>] [--preload] [-t 6]  (JSON-RPC 2.0 stdio)\n\
            beebit interactive <model> [--gpu-layers auto|all|0|N] [--temp 0.7] [-n 192]\n\
            beebit gui         <model> [--gpu-layers auto|all|0|N] [-n 96]\n\
@@ -2090,6 +2092,7 @@ fn print_usage() {
            turbo-q4 (opt-in):     requantizes Q6_K/Q8_0 layers to 4-bit (~1.5% higher PPL on Llama-3.2 Q4_K_M)\n\
            speculative:           native tiles + greedy n-gram speculative verification\n\
          Server defaults (when request omits temperature): /v1/* -> temp=1.0 (OpenAI), /api/* -> temp=0.8 (Ollama).\n\
+         Context (-c): without it the longest one that fits in the free RAM, 2048 to 32768 tokens.\n\
          Models accept either a catalog short name (e.g. `qwen3-0.6b`) or `-m <path.gguf>`.\n\
          Search order: exact path, BEEBIT_MODELS_DIR, D:\\models, .\\models.",
         env!("CARGO_PKG_VERSION")

@@ -18,7 +18,7 @@ use crate::pull::{
     name_matches_pattern, size_label_billions, PullProgress, MODEL_CATALOG, SUPPORTED_FAMILIES,
     UNSUPPORTED_FAMILIES,
 };
-use crate::engine::{DecodeScratch, EngineMode, KvCache, ModelConfig, Engine};
+use crate::engine::{DecodeScratch, Engine, EngineMode, KvCache, ModelConfig, AUTO_CONTEXT};
 use crate::radix_kv::RadixKvCache;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::speculative::{can_speculate, step_speculative, DraftModelRunner, SpeculativeStats};
@@ -373,16 +373,28 @@ impl ServerState {
             .map_err(|e| format!("Failed to open requested model '{}': {e}", target_path.display()))?;
         let tokenizer = BpeTokenizer::from_gguf(&gguf)
             .map_err(|e| format!("Failed to load tokenizer for '{}': {e}", target_path.display()))?;
-        let engine = Engine::load_with_gpu(
-            &gguf,
-            &self.pool,
-            self.mode,
-            dcfg.ctx_len,
-            dcfg.ram_budget_mb,
-            gpu_mode,
-            dcfg.gpu_device,
-        )
-        .map_err(|e| format!("Failed to load requested model '{}': {e}", target_path.display()))?;
+        let load = |st: &Self, gguf: &GgufFile, ctx: usize, gpu: GpuLayersMode| {
+            Engine::load_with_gpu(gguf, &st.pool, st.mode, ctx, dcfg.ram_budget_mb, gpu, dcfg.gpu_device)
+        };
+        // The loaded model makes room first, and comes back if the new one cannot be loaded.
+        let old = self.dynamic_models.as_ref().and_then(|d| GgufFile::open(&d.active_path).ok());
+        if old.is_some() {
+            self.engine.release();
+            self.kv = KvCache::new(&ModelConfig { max_seq_len: 1, ..self.engine.cfg.clone() });
+        }
+        let engine = match load(self, &gguf, dcfg.ctx_len, gpu_mode) {
+            Ok(e) => e,
+            Err(e) => {
+                if let Some(old) = old {
+                    self.engine = load(self, &old, self.engine.cfg.max_seq_len, dcfg.gpu_mode).unwrap_or_else(|e| {
+                        eprintln!("[BeeBit Serve] Cannot load '{}' again: {e}", old.path.display());
+                        std::process::exit(1);
+                    });
+                    self.kv = self.engine.new_kv_cache();
+                }
+                return Err(format!("Failed to load requested model '{}': {e}", target_path.display()));
+            }
+        };
 
         let new_name = target_path
             .file_name()
@@ -450,6 +462,25 @@ impl ServerState {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Longer context for a prompt that does not fit, when nobody chose the length: `fits` says whether
+    /// a length is enough, `partly` whether one that is still too short helps. Stays as it is when the RAM free now is too little for a longer one.
+    fn grow_context(&mut self, partly: bool, fits: impl Fn(usize) -> bool) {
+        let cfg = &self.engine.cfg;
+        let now = cfg.max_seq_len;
+        if fits(now) || self.dynamic_models.as_ref().is_none_or(|d| d.ctx_len != AUTO_CONTEXT) {
+            return;
+        }
+        let longer = cfg.longer_contexts();
+        let Some(n) = longer.iter().copied().find(|&n| fits(n)).or(longer.last().copied().filter(|_| partly)) else { return };
+        if let Err(e) = self.set_context_len(n) {
+            eprintln!("[BeeBit] The context stays at {now} tokens: {e}");
+        }
+        // Still nobody's choice: the next model gets a length of its own.
+        if let Some(d) = self.dynamic_models.as_mut() {
+            d.ctx_len = AUTO_CONTEXT;
+        }
     }
 
     /// Applies Ollama's `options.num_ctx` when a request carries one.
@@ -1970,7 +2001,7 @@ pub(crate) struct GenResult {
 }
 
 pub(crate) fn prepare_prompt_ids(
-    st: &ServerState,
+    st: &mut ServerState,
     formatted_prompt: &str,
     is_chat: bool,
 ) -> Result<Vec<u32>, String> {
@@ -1985,6 +2016,7 @@ pub(crate) fn prepare_prompt_ids(
     if prompt_ids.is_empty() {
         prompt_ids.push(st.tokenizer.bos_token_id.unwrap_or(1));
     }
+    st.grow_context(false, |n| prompt_ids.len() < n);
     if prompt_ids.len() >= st.engine.cfg.max_seq_len {
         return Err(format!(
             "Prompt length ({} tokens) exceeds context window ({} tokens)",
@@ -2052,16 +2084,14 @@ fn allow_reasoning(formatted: &mut String, arch: &str) {
 /// oldest non-system messages are dropped (system prompt and the latest message are kept),
 /// leaving room for up to `max_new` generated tokens (at most half the window).
 pub(crate) fn prepare_chat_prompt_ids(
-    st: &ServerState,
+    st: &mut ServerState,
     messages: &[(String, String)],
     max_new: usize,
     no_reasoning: bool,
     reasoning: bool,
 ) -> Result<Vec<u32>, String> {
-    let ctx = st.engine.cfg.max_seq_len;
-    let reserve = max_new.clamp(16, (ctx / 2).max(16));
-    let budget = ctx.saturating_sub(reserve).max(1);
-    let render = |msgs: &[(String, String)]| {
+    let budget = |ctx: usize| ctx.saturating_sub(max_new.clamp(16, (ctx / 2).max(16))).max(1);
+    let render = |st: &ServerState, msgs: &[(String, String)]| {
         let mut formatted = st.tokenizer.format_chat_messages(&st.engine.cfg.arch, msgs);
         if no_reasoning {
             skip_reasoning(&mut formatted);
@@ -2070,12 +2100,17 @@ pub(crate) fn prepare_chat_prompt_ids(
         }
         formatted
     };
+    let len = |st: &ServerState, msgs: &[(String, String)]| st.tokenizer.encode(&render(st, msgs)).len();
+    let full = len(st, messages);
+    st.grow_context(true, |n| full <= budget(n));
+    let ctx = st.engine.cfg.max_seq_len;
     let mut msgs: Vec<(String, String)> = messages.to_vec();
-    let dropped = drop_oldest_messages(&mut msgs, budget, |m| st.tokenizer.encode(&render(m)).len());
+    let dropped = drop_oldest_messages(&mut msgs, budget(ctx), |m| len(st, m));
     if dropped > 0 {
         eprintln!("[BeeBit] Conversation longer than context ({ctx} tokens): dropped {dropped} oldest message(s)");
     }
-    prepare_prompt_ids(st, &render(&msgs), true)
+    let formatted = render(st, &msgs);
+    prepare_prompt_ids(st, &formatted, true)
 }
 
 /// Drops the oldest non-system messages of a conversation longer than `budget` tokens (`len` counts
@@ -2528,7 +2563,7 @@ fn handle_openai_chat(
     let max_t = max_tokens.unwrap_or(st.default_max_tokens);
     let model_name = st.model_name.clone();
     let prompt_ids = match prepare_chat_prompt_ids(
-        &st,
+        &mut st,
         &messages,
         max_t,
         !tools.is_empty() || json_mode.is_some() || thinking_off(body),
@@ -2652,7 +2687,7 @@ fn handle_openai_completion(
         resolve_endpoint_sampling(body, &st.default_sampling, ApiEndpoint::OpenAi, st.temp_explicit);
     let max_t = max_tokens.unwrap_or(st.default_max_tokens);
     let model = json_escape(&st.model_name);
-    let prompt_ids = match prepare_prompt_ids(&st, &prompt, false) {
+    let prompt_ids = match prepare_prompt_ids(&mut st, &prompt, false) {
         Ok(ids) => ids,
         Err(msg) => return write_json_error(stream, "400 Bad Request", &msg, cors_origin),
     };
@@ -2740,7 +2775,7 @@ fn handle_ollama_chat(
     let max_t = json_get_usize(body, "num_predict").unwrap_or(st.default_max_tokens);
     let model_name = st.model_name.clone();
     let prompt_ids = match prepare_chat_prompt_ids(
-        &st,
+        &mut st,
         &messages,
         max_t,
         !tools.is_empty() || json_mode.is_some() || thinking_off(body),
@@ -2862,7 +2897,7 @@ fn handle_ollama_generate(
         }
         f
     };
-    let prompt_ids = match prepare_prompt_ids(&st, &formatted, !raw_mode) {
+    let prompt_ids = match prepare_prompt_ids(&mut st, &formatted, !raw_mode) {
         Ok(ids) => ids,
         Err(msg) => return write_json_error(stream, "400 Bad Request", &msg, cors_origin),
     };

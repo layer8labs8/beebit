@@ -887,7 +887,7 @@ pub fn run_tui(cfg: TuiConfig) -> io::Result<()> {
         history.push(("user".to_string(), input.to_string()));
         let mut prompt_ids = loop {
             let formatted = st.tokenizer.format_chat_messages(&st.engine.cfg.arch, &history);
-            match prepare_prompt_ids(&st, &formatted, true) {
+            match prepare_prompt_ids(&mut st, &formatted, true) {
                 Ok(ids) if ids.len() + 32 < st.engine.cfg.max_seq_len || history.len() <= 1 => {
                     break ids;
                 }

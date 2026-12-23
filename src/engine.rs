@@ -599,6 +599,22 @@ impl ModelConfig {
         self.layer_dims.iter().enumerate().filter(|(l, ld)| ld.kv_src == *l).map(|(_, ld)| ld.kv_dim()).sum()
     }
 
+    /// Longest context this model computes the same way at every length (0 = not known). Past its
+    /// original context a LongRoPE model uses other factors.
+    fn context_limit(&self) -> usize {
+        [self.train_ctx, self.rope_orig_ctx].into_iter().filter(|&n| n > 0).min().unwrap_or(0)
+    }
+
+    /// Longer contexts a loaded model could change to, with the RAM that is free now.
+    pub(crate) fn longer_contexts(&self) -> Vec<usize> {
+        let limit = self.context_limit();
+        let room = crate::memory::available_ram_bytes() as f64 * KV_MAX_SHARE_OF_FREE_RAM;
+        AUTO_CONTEXTS
+            .into_iter()
+            .filter(|&n| n > self.max_seq_len && (limit == 0 || n <= limit) && (n * self.kv_bytes_per_token()) as f64 <= room)
+            .collect()
+    }
+
     /// Shape of layer `l`.
     #[inline]
     pub fn ld(&self, l: usize) -> &LayerDims {
@@ -662,6 +678,65 @@ pub fn fit_context(requested: usize, train_ctx: usize, kv_bytes_per_token: usize
     ctx
 }
 
+/// Context length that lets the engine choose (see [`auto_context`]); the default of the programs.
+pub const AUTO_CONTEXT: usize = 0;
+/// The smallest context `AUTO_CONTEXT` gives, and the default before it existed.
+const MIN_AUTO_CONTEXT: usize = 2048;
+/// The longer ones.
+const AUTO_CONTEXTS: [usize; 4] = [4096, 8192, 16384, 32768];
+
+/// RAM the model may use: `--ram-budget-mb`, or what is free minus a reserve. `None` = unknown.
+fn ram_budget(ram_budget_mb: Option<usize>) -> Option<u64> {
+    match ram_budget_mb {
+        Some(mb) => Some((mb as u64) << 20),
+        None => match crate::memory::available_ram_bytes() {
+            0 => None,
+            free => Some(free.saturating_sub((free / 10).max(1 << 30))),
+        },
+    }
+}
+
+/// Bytes the weights take in RAM, with the `IQ2`/`IQ3` ones unpacked or as they are in the file.
+fn resident_bytes(gguf: &GgufFile, unpacked: bool) -> u64 {
+    gguf.tensors
+        .values()
+        .map(|t| {
+            let tile = if unpacked { crate::simd::iq_unpacked_tile_bytes(t.ggml_type) as u64 } else { 0 };
+            // The embedding / head rows become Q8_0 rows plus the 2-bit head sketch.
+            let head = matches!(t.name.as_str(), "token_embd.weight" | "output.weight");
+            match (head, tile) {
+                (true, _) => t.n_elements() as u64 * 11 / 8,
+                (_, 0) => t.byte_len as u64,
+                _ => t.n_elements() as u64 / 1024 * tile,
+            }
+        })
+        .sum()
+}
+
+/// The longest context whose KV cache fits next to the weights: `left` bytes, `kv` bytes per token,
+/// at most `limit` tokens (0 = no limit). A longer one than 2048 never takes RAM the weights need, so
+/// it changes neither the speed nor what is kept in RAM.
+fn auto_context(left: u64, kv: u64, limit: usize) -> usize {
+    let limit = if limit == 0 { usize::MAX } else { limit };
+    AUTO_CONTEXTS
+        .into_iter()
+        .rev()
+        .find(|&n| n <= limit && n as u64 * kv <= left)
+        .unwrap_or(MIN_AUTO_CONTEXT.min(limit))
+}
+
+#[cfg(test)]
+#[test]
+fn auto_context_fits_beside_the_weights() {
+    const GB: u64 = 1 << 30;
+    assert_eq!(auto_context(4 * GB, 100 << 10, 0), 32768);
+    assert_eq!(auto_context(GB, 100 << 10, 131072), 8192);
+    // No room or not known: the old default. Never longer than the model allows.
+    assert_eq!(auto_context(0, 100 << 10, 131072), 2048);
+    assert_eq!(auto_context(100 * GB, 100 << 10, 4096), 4096);
+    assert_eq!(auto_context(100 * GB, 100 << 10, 1024), 1024);
+}
+
 /// Whether the `IQ2`/`IQ3` weights can be kept unpacked (see [`crate::simd::set_iq_unpack`]): the
 /// model, its KV cache and the unpacked growth must fit the RAM budget. `BEEBIT_IQ_PACKED=1` keeps
 /// the packed layout.
@@ -673,28 +748,7 @@ fn iq_unpack_fits(gguf: &GgufFile, kv_bytes: u64, ram_budget_mb: Option<usize>) 
     if std::env::var("BEEBIT_MOE_STREAM").is_ok_and(|v| v == "1") || MOE_CACHE_FRACTION.with(|c| c.get()).is_some() {
         return false;
     }
-    let budget = match ram_budget_mb {
-        Some(mb) => (mb as u64) << 20,
-        None => match crate::memory::available_ram_bytes() {
-            0 => return true,
-            free => free.saturating_sub((free / 10).max(1 << 30)),
-        },
-    };
-    let need: u64 = gguf
-        .tensors
-        .values()
-        .map(|t| {
-            let tile = crate::simd::iq_unpacked_tile_bytes(t.ggml_type) as u64;
-            // The embedding / head rows become Q8_0 rows plus the 2-bit head sketch.
-            let head = matches!(t.name.as_str(), "token_embd.weight" | "output.weight");
-            match (head, tile) {
-                (true, _) => t.n_elements() as u64 * 11 / 8,
-                (_, 0) => t.byte_len as u64,
-                _ => t.n_elements() as u64 / 1024 * tile,
-            }
-        })
-        .sum();
-    need + kv_bytes <= budget
+    ram_budget(ram_budget_mb).is_none_or(|budget| resident_bytes(gguf, true) + kv_bytes <= budget)
 }
 
 /// The sketched LM head, or no sketch for models where it picks wrong tokens: on Phi-4-mini 37 of
@@ -1615,6 +1669,16 @@ impl Engine {
         )
     }
 
+    /// Frees the weights and the GPU before another model is loaded in this one's place: with both in
+    /// RAM the new one would find too little free. Must not be used for generation afterwards.
+    pub(crate) fn release(&mut self) {
+        self.layers = LayerBackend::InMemory(Vec::new());
+        self.gpu = None;
+        self.moe_store = None;
+        self.lm_head_q8 = None;
+        self.ple = None;
+    }
+
     /// Reads experts kept on disk into memory while the user is still typing (see
     /// [`ExpertStore::preload`]). The list of experts to begin with is a small file in `dir`.
     pub fn preload_experts(&self, model: &Path, dir: Option<&Path>) {
@@ -1636,11 +1700,20 @@ impl Engine {
         gpu_mode: GpuLayersMode,
         gpu_device: Option<usize>,
     ) -> io::Result<Self> {
-        let mut cfg = ModelConfig::from_gguf(gguf, max_seq_len)?;
+        let auto = max_seq_len == AUTO_CONTEXT;
+        let mut cfg = ModelConfig::from_gguf(gguf, if auto { MIN_AUTO_CONTEXT } else { max_seq_len })?;
         // q8 KV needs whole 32-value groups per head; the GPU path keeps f16.
         cfg.kv_q8 = kv_q8_requested()
             && cfg.head_dim % KV_Q8_GROUP == 0
             && matches!(gpu_mode, GpuLayersMode::CpuOnly | GpuLayersMode::Auto);
+        if auto {
+            let kv = cfg.kv_bytes_per_token() as u64;
+            let unpacked = iq_unpack_fits(gguf, kv * MIN_AUTO_CONTEXT as u64, ram_budget_mb);
+            let need = resident_bytes(gguf, unpacked);
+            // Repacking, scratch buffers and the prefix cache need some too.
+            let left = ram_budget(ram_budget_mb).map_or(0, |b| b.saturating_sub(need + need / 20 + (512 << 20)));
+            cfg.max_seq_len = auto_context(left, kv, cfg.context_limit());
+        }
         cfg.max_seq_len = fit_context(cfg.max_seq_len, cfg.train_ctx, cfg.kv_bytes_per_token());
         let max_seq_len = cfg.max_seq_len;
         let kv_bytes = (max_seq_len * cfg.kv_bytes_per_token()) as u64;
@@ -5134,17 +5207,7 @@ fn moe_expert_store(
     }
     head_extra += vocab_elems * 280 / 1024;
     let rest = total_bytes.saturating_sub(expert_bytes) + head_extra;
-    let budget = match ram_budget_mb {
-        Some(mb) => mb as u64 * MB,
-        None => {
-            let free = crate::memory::available_ram_bytes();
-            if free == 0 {
-                u64::MAX
-            } else {
-                free.saturating_sub((free / 10).max(1024 * MB))
-            }
-        }
-    };
+    let budget = ram_budget(ram_budget_mb).unwrap_or(u64::MAX);
     if let Some(f) = MOE_CACHE_FRACTION.with(|c| c.get()) {
         crate::memory::return_large_frees_to_os();
         let cache = ((expert_bytes as f64 * f) as u64).max(1);

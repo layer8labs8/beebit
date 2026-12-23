@@ -366,7 +366,7 @@ impl Default for McpConfig {
             default_model: None,
             models_dir: None,
             threads: 0,
-            ctx_len: 2048,
+            ctx_len: crate::engine::AUTO_CONTEXT,
             ram_budget_mb: None,
             mode: EngineMode::Turbo,
             head_strategy: LmHeadStrategy::SubspaceTopK(512),

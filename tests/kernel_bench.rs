@@ -46,20 +46,24 @@ fn bench_prefill_gemm_kernels() {
     let mut out = vec![[0.0f32; 4]; n_rg * b_cnt];
     let n = n_rg * bpr;
     let macs = (n_rg * 4 * bpr * 256 * b_cnt) as f64;
+    // Small shapes are repeated: one run of them is too short to time.
+    let reps = (2e8 / macs).ceil() as usize;
     // Best of 5 (the laptop throttles, the best run is the least disturbed one).
     let mut time = |name: &str, f: &mut dyn FnMut(&mut [[f32; 4]])| {
         let mut best = f64::MAX;
         for _ in 0..5 {
             let t = Instant::now();
-            f(&mut out);
-            best = best.min(t.elapsed().as_secs_f64());
+            for _ in 0..reps {
+                f(&mut out);
+            }
+            best = best.min(t.elapsed().as_secs_f64() / reps as f64);
         }
         println!("{name:8} {:6.1} GMAC/s", macs / best / 1e9);
     };
     let q4 = fill::<Tile4x256Q4>(n, 1, |t| { t.d_f16 = [H; 4]; t.dmin_f16 = [H; 4]; });
     time("Q4_K", &mut |o| gemm_tile4_q4_batch_flat(&q4, bpr, b_cnt, &acts, &acts, o));
     let q5 = fill::<Tile4x256Q5K>(n, 2, |t| { t.d_f16 = [H; 4]; t.dmin_f16 = [H; 4]; });
-    time("Q5_K", &mut |o| gemm_tile4_q5k_batch_flat(&q5, bpr, b_cnt, &acts, &acts, o));
+    time("Q5_K", &mut |o| gemm_tile4_q5k_batch_flat(&q5, bpr, b_cnt, &acts, o));
     let q6 = fill::<Tile4x256Q6>(n, 3, |t| t.d_f16 = [H; 4]);
     time("Q6_K", &mut |o| gemm_tile4_q6_batch_flat(&q6, bpr, b_cnt, &acts, o));
     let q3 = fill::<Tile4x256Q3K>(n, 4, |t| t.d_f16 = [H; 4]);

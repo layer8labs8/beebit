@@ -3,8 +3,9 @@
 
 use beebit::gguf::{dequantize_row_slice, f16_to_f32, f32_to_f16, GgmlType};
 use beebit::simd::{
-    gemm_tile4_q6_batch_flat, gemm_tile4_q8_0_batch_flat, gemv_tile4_q6, gemv_tile4_q8_0, gemv_tile4_q8_0_scalar,
-    iq_unpacked_tile_bytes, quantize_f32_to_q8_0, quantize_f32_to_q8k, tiles_from_bytes, Q8KBlock, Q8_0SuperBlock, Tile4x256Q6,
+    gemm_tile4_q5k_batch_flat, gemm_tile4_q6_batch_flat, gemm_tile4_q8_0_batch_flat, gemv_tile4_q5k, gemv_tile4_q6, gemv_tile4_q8_0, gemv_tile4_q8_0_scalar,
+    iq_unpacked_tile_bytes, quantize_f32_to_q8_0, quantize_f32_to_q8k, tiles_from_bytes, Q8KBlock, Q8_0SuperBlock, Tile4x256Q5K,
+    Tile4x256Q6,
     Tile4x256Q8_0, TiledMatrix,
 };
 
@@ -81,7 +82,7 @@ fn check(dtype: GgmlType) {
 
 /// Checks `m` (8 x 768) against the reference and returns the decode output bits.
 fn check_matrix(m: &TiledMatrix, dtype: GgmlType, raw: &[u8]) -> Vec<u32> {
-    let (rows, cols, b) = (8usize, 768usize, 5usize);
+    let (rows, cols, b) = (8usize, 768usize, 70usize);
     let mut bits = Vec::new();
     let bpr = cols / 256;
     let row_bytes = raw.len() / rows;
@@ -173,14 +174,14 @@ fn iq2_s_exact() {
 #[test]
 fn packing_is_the_same_without_simd() {
     let _simd = SIMD.write().unwrap_or_else(|e| e.into_inner());
-    for dtype in [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q6K, GgmlType::IQ4XS, GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S, GgmlType::IQ3XXS, GgmlType::IQ3S] {
+    for dtype in [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::IQ4XS, GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S, GgmlType::IQ3XXS, GgmlType::IQ3S] {
         let raw = rows_raw(dtype, 12, 1024);
         let fast = TiledMatrix::from_gguf_raw(&raw, dtype, 12, 1024, false);
         beebit::simd::set_force_scalar(true);
         let plain = TiledMatrix::from_gguf_raw(&raw, dtype, 12, 1024, false);
         beebit::simd::set_force_scalar(std::env::var_os("BEEBIT_SCALAR").is_some());
         let bytes = |m: &TiledMatrix| match m {
-            TiledMatrix::Q2K { data, .. } | TiledMatrix::Q3K { data, .. } | TiledMatrix::Q6 { data, .. } | TiledMatrix::IQ4XS { data, .. } | TiledMatrix::IQ2U { data, .. } | TiledMatrix::IQ3XXSU { data, .. } | TiledMatrix::IQ3SU { data, .. } => data.as_slice().to_vec(),
+            TiledMatrix::Q2K { data, .. } | TiledMatrix::Q3K { data, .. } | TiledMatrix::Q5K { data, .. } | TiledMatrix::Q6 { data, .. } | TiledMatrix::IQ4XS { data, .. } | TiledMatrix::IQ2U { data, .. } | TiledMatrix::IQ3XXSU { data, .. } | TiledMatrix::IQ3SU { data, .. } => data.as_slice().to_vec(),
             _ => panic!("{dtype:?}: another layout"),
         };
         assert!(bytes(&fast) == bytes(&plain), "{dtype:?}");
@@ -192,7 +193,7 @@ fn packing_is_the_same_without_simd() {
 #[test]
 fn q6_k_exact() {
     let _simd = SIMD.read().unwrap_or_else(|e| e.into_inner());
-    let (rows, cols, bpr, b) = (8usize, 1024usize, 4usize, 18usize);
+    let (rows, cols, bpr, b) = (8usize, 1024usize, 4usize, 70usize);
     let mut raw = rows_raw(GgmlType::Q6K, rows, cols);
     for (i, blk) in raw.chunks_exact_mut(210).enumerate() {
         // Smallest and largest weights, scales of -128 and 127.
@@ -310,6 +311,85 @@ fn q8_0_exact() {
                 let v = gemv_tile4_q8_0(row, a);
                 assert_eq!(bits(v), bits(gemv_tile4_q8_0_scalar(row, a)), "cols {cols} rows {rg} token {t}: SIMD differs");
                 assert_eq!(bits(v), bits(out[rg * b + t]), "cols {cols} rows {rg} token {t}: batch differs");
+            }
+        }
+    }
+}
+
+/// `Q5_K`: the tiles keep the file's values, decode gives the exact integer sums (also the largest ones),
+/// batch the bits of decode; and the copy for the GPU has the order its kernels read.
+#[test]
+fn q5_k_exact() {
+    let _simd = SIMD.read().unwrap_or_else(|e| e.into_inner());
+    let (rows, cols, bpr, b) = (7usize, 1024usize, 4usize, 70usize);
+    let mut raw = bytes(rows * bpr * 176, 21);
+    for (i, blk) in raw.chunks_exact_mut(176).enumerate() {
+        blk[0..2].copy_from_slice(&f32_to_f16(0.002 + (i % 13) as f32 * 0.0005).to_le_bytes());
+        blk[2..4].copy_from_slice(&f32_to_f16(0.001 + (i % 7) as f32 * 0.0005).to_le_bytes());
+        match i % 5 {
+            0 => blk[4..].fill(0xFF),
+            1 => blk[16..].fill(0),
+            _ => {}
+        }
+    }
+    let m = TiledMatrix::from_gguf_raw(&raw, GgmlType::Q5K, rows, cols, false);
+    let TiledMatrix::Q5K { data, .. } = &m else { panic!("expected Q5_K tiles") };
+    let tiles = tiles_from_bytes::<Tile4x256Q5K>(data);
+    // Value `i` (0..256) of a block of the file.
+    let value = |blk: &[u8], i: usize| {
+        let (s, e) = (i / 32, i % 32);
+        (blk[48 + s / 2 * 32 + e] >> (4 * (s % 2))) & 15 | ((blk[16 + e] >> s) & 1) << 4
+    };
+    for row in 0..rows {
+        for k in 0..bpr {
+            let (tile, blk) = (&tiles[row / 4 * bpr + k], &raw[(row * bpr + k) * 176..][..176]);
+            let gpu = tile.for_gpu();
+            for i in 0..256 {
+                let (s, e) = (i / 32, i % 32);
+                assert_eq!(tile.q(s, row % 4, e), value(blk, i), "row {row} block {k} value {i}");
+                let g = (gpu.qs[s / 2][row % 4][e] >> (4 * (s % 2))) & 15 | ((gpu.qh[row % 4][e] >> s) & 1) << 4;
+                assert_eq!(g, value(blk, i), "GPU order: row {row} block {k} value {i}");
+            }
+        }
+    }
+
+    let mut flat = vec![Q8KBlock::default(); bpr * b];
+    for (i, a) in flat.iter_mut().enumerate() {
+        a.d = if i % b == 5 { 0.0 } else { 0.01 + i as f32 * 1e-4 };
+        for (e, q) in a.qs.iter_mut().enumerate() {
+            *q = match i % b {
+                0 => 127,
+                1 => -127,
+                5 => 0,
+                t => (((e * 7919 + i * 104729 + t) % 255) as i32 - 127) as i8,
+            };
+        }
+        for s in 0..8 {
+            a.bsums[s] = a.qs[32 * s..32 * s + 32].iter().map(|&v| v as i16).sum();
+        }
+    }
+    let n_rg = rows.div_ceil(4);
+    let mut out = vec![[0.0f32; 4]; n_rg * b];
+    gemm_tile4_q5k_batch_flat(tiles, bpr, b, &flat, &mut out);
+    for rg in 0..n_rg {
+        let row = &tiles[rg * bpr..(rg + 1) * bpr];
+        for t in 0..b {
+            let act: Vec<Q8KBlock> = (0..bpr).map(|k| flat[k * b + t]).collect();
+            let got = gemv_tile4_q5k(row, &act);
+            for r in 0..4 {
+                for (tile, a) in row.iter().zip(&act) {
+                    let dot = |s: usize| (0..32).map(|e| tile.q(s, r, e) as i32 * a.qs[32 * s + e] as i32).sum::<i32>();
+                    let isum: i32 = (0..8).map(|s| dot(s) * tile.sc[s][r] as i32).sum();
+                    let bias: i32 = (0..8).map(|s| a.bsums[s] as i32 * tile.mn[r][s] as i32).sum();
+                    // One tile with one of the scales 1 and the other 0 shows each integer sum itself.
+                    let (mut one, mut a1) = (*tile, *a);
+                    a1.d = 1.0;
+                    (one.d_f16, one.dmin_f16) = ([f32_to_f16(1.0); 4], [0; 4]);
+                    assert_eq!(gemv_tile4_q5k(&[one], &[a1])[r], isum as f32, "sum {rg} {t} {r}");
+                    (one.d_f16, one.dmin_f16) = ([0; 4], [f32_to_f16(1.0); 4]);
+                    assert_eq!(gemv_tile4_q5k(&[one], &[a1])[r], -bias as f32, "minimums {rg} {t} {r}");
+                }
+                assert_eq!(out[rg * b + t][r].to_bits(), got[r].to_bits(), "batch differs from decode: {rg} {t} {r}");
             }
         }
     }

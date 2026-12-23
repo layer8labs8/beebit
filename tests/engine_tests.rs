@@ -3253,7 +3253,7 @@ fn test_q5_0_and_q5_k_native_tiles_exactness() {
     use beebit::simd::{
         gemm_tile4_q5_0_batch_flat, gemm_tile4_q5k_batch_flat, gemv_tile4_q5_0,
         gemv_tile4_q5_0_scalar, gemv_tile4_q5k, gemv_tile4_q5k_scalar, quantize_f32_to_q8_0,
-        transpose_q8k_subblocks, Q8_0SuperBlock, Tile4x256Q5K, Tile4x256Q5_0,
+        Q8_0SuperBlock, Tile4x256Q5K, Tile4x256Q5_0,
     };
 
     assert_eq!(std::mem::size_of::<Tile4x256Q5_0>(), 704);
@@ -3440,7 +3440,7 @@ fn test_q5_0_and_q5_k_native_tiles_exactness() {
     let TiledMatrix::Q5K { data: ref data_k, .. } = mat_k else {
         panic!("expected TiledMatrix::Q5K");
     };
-    assert_eq!(mat_k.needs_transposed_q8k(), cfg!(target_arch = "x86_64"));
+    assert!(!mat_k.needs_transposed_q8k());
     let tiles_k = unsafe {
         std::slice::from_raw_parts(
             data_k.as_ptr() as *const Tile4x256Q5K,
@@ -3449,7 +3449,6 @@ fn test_q5_0_and_q5_k_native_tiles_exactness() {
     };
 
     let mut q8k_flat = vec![Q8KBlock::default(); bpr_k * b_cnt];
-    let mut q8k_t_flat = vec![Q8KBlock::default(); bpr_k * b_cnt];
     let mut xk_f32 = vec![vec![0.0f32; cols]; b_cnt];
     for bi in 0..b_cnt {
         xk_f32[bi] = if bi == 0 {
@@ -3461,7 +3460,6 @@ fn test_q5_0_and_q5_k_native_tiles_exactness() {
         quantize_f32_to_q8k(&xk_f32[bi], &mut tmp);
         for b in 0..bpr_k {
             q8k_flat[b * b_cnt + bi] = tmp[b];
-            transpose_q8k_subblocks(&tmp[b], &mut q8k_t_flat[b * b_cnt + bi]);
         }
     }
 
@@ -3471,7 +3469,6 @@ fn test_q5_0_and_q5_k_native_tiles_exactness() {
         bpr_k,
         b_cnt,
         &q8k_flat,
-        &q8k_t_flat,
         &mut out_k_batch,
     );
 

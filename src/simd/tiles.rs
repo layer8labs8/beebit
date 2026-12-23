@@ -209,10 +209,57 @@ pub struct Tile4x256Q5K {
     pub dmin_f16: [u16; 4],
     pub sc: [[u8; 4]; 8],
     pub mn: [[u8; 8]; 4],
-    /// Low 4 bits `[pair in 0..4][row in 0..4][byte in 0..32]` (512 bytes).
+    /// Low 4 bits (512 bytes), `[pair in 0..4][row in 0..4][byte in 0..32]` on ARM. On x86 every row has 128
+    /// bytes in the order of `lanes::nibble_at`.
     pub qs: [[[u8; 32]; 4]; 4],
-    /// High bit `[row in 0..4][byte in 0..32]` (128 bytes); bit `s` belongs to sub-block `s`.
+    /// High bit `[row in 0..4][byte in 0..32]` (128 bytes); on ARM bit `s` belongs to sub-block `s`, on x86
+    /// bit `h + 2j` to the vector `[h][j]` of `lanes`.
     pub qh: [[u8; 32]; 4],
+}
+
+impl Tile4x256Q5K {
+    /// Where value `e` (0..32) of sub-block `s` of row `r` is: byte of `qs` with its shift, and byte of `qh[r]`
+    /// with its bit.
+    #[inline(always)]
+    pub(super) fn place(s: usize, r: usize, e: usize) -> ([usize; 2], [usize; 2]) {
+        if BY_LANE {
+            let (c, e) = (2 * s + e / 16, e % 16);
+            let (at, shift) = nibble_at(c, e);
+            ([128 * r + at, shift], [at % 32, c / 8 + 2 * (e / 4)])
+        } else {
+            ([128 * (s / 2) + 32 * r + e, 4 * (s % 2)], [e, s])
+        }
+    }
+
+    /// 5-bit value `e` (0..32) of sub-block `s` of row `r`.
+    #[inline(always)]
+    pub fn q(&self, s: usize, r: usize, e: usize) -> u8 {
+        let ([at, lo], [j, hi]) = Self::place(s, r, e);
+        (self.qs.as_flattened().as_flattened()[at] >> lo) & 0x0F | ((self.qh[r][j] >> hi) & 1) << 4
+    }
+
+    /// The tile in the order the GPU kernels read.
+    pub fn for_gpu(&self) -> Self {
+        if !BY_LANE {
+            return *self;
+        }
+        let mut t = Self { qs: [[[0; 32]; 4]; 4], qh: [[0; 32]; 4], ..*self };
+        // Values `4v .. 4v + 4` of a sub-block stay together in both orders.
+        let word = |b: &[u8], j: usize| u32::from_le_bytes([b[j], b[j + 1], b[j + 2], b[j + 3]]);
+        for r in 0..4 {
+            for i in 0..64 {
+                let (s, e) = (i / 8, i % 8 * 4);
+                let ([at, lo], [j, hi]) = Self::place(s, r, e);
+                let l = (word(self.qs.as_flattened().as_flattened(), at) >> lo & 0x0F0F_0F0F) << (4 * (s % 2));
+                let h = (word(&self.qh[r], j) >> hi & 0x0101_0101) << s;
+                for (k, (l, h)) in l.to_le_bytes().into_iter().zip(h.to_le_bytes()).enumerate() {
+                    t.qs[s / 2][r][e + k] |= l;
+                    t.qh[r][e + k] |= h;
+                }
+            }
+        }
+        t
+    }
 }
 
 /// 4-Row x 256-Column interleaved 4-bit SIMD super-tile (592 bytes = 4.625 bits/weight).
@@ -981,8 +1028,6 @@ impl TileFormat for Tile4x256Q8_0 {
 }
 
 impl TileFormat for Tile4x256Q5K {
-    const NEEDS_TRANSPOSED_Q8K: bool = true;
-
     #[inline]
     fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
         gemv_tile4_q5k(tiles, act)
@@ -994,10 +1039,10 @@ impl TileFormat for Tile4x256Q5K {
         bpr: usize,
         b_cnt: usize,
         acts_flat: &[Q8KBlock],
-        acts_t_flat: &[Q8KBlock],
+        _acts_t_flat: &[Q8KBlock],
         out_batch: &mut [[f32; 4]],
     ) {
-        gemm_tile4_q5k_batch_flat(tiles, bpr, b_cnt, acts_flat, acts_t_flat, out_batch);
+        gemm_tile4_q5k_batch_flat(tiles, bpr, b_cnt, acts_flat, out_batch);
     }
 
     #[inline]
@@ -1005,19 +1050,11 @@ impl TileFormat for Tile4x256Q5K {
         tiles: &[Self],
         bpr: usize,
         batch_acts: &[&[Q8KBlock]],
-        batch_acts_t: &[&[Q8KBlock]],
+        _batch_acts_t: &[&[Q8KBlock]],
         out_batch: &mut [[f32; 4]],
     ) {
-        let b_cnt = batch_acts.len();
-        let mut flat = vec![Q8KBlock::default(); bpr * b_cnt];
-        let mut flat_t = vec![Q8KBlock::default(); bpr * b_cnt];
-        for bi in 0..b_cnt {
-            for b in 0..bpr {
-                flat[b * b_cnt + bi] = batch_acts[bi][b];
-                flat_t[b * b_cnt + bi] = batch_acts_t[bi][b];
-            }
-        }
-        gemm_tile4_q5k_batch_flat(tiles, bpr, b_cnt, &flat, &flat_t, out_batch);
+        let flat: Vec<Q8KBlock> = (0..bpr).flat_map(|b| batch_acts.iter().map(move |a| a[b])).collect();
+        gemm_tile4_q5k_batch_flat(tiles, bpr, batch_acts.len(), &flat, out_batch);
     }
 }
 

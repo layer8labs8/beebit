@@ -649,9 +649,13 @@ impl RowActs {
     }
 }
 
-/// Tokens that share one tile; their [`RowActs`] stay in the L1 cache.
+/// Tokens that share one tile; a [`RowActs`] has 1.2 KB. With AVX-512 they must stay in the half of the L1 cache
+/// that one of two threads has: 16 or 32 made whole models up to 30% slower on AMD, also where one thread alone was
+/// faster. The AVX2 kernel is slower than the L2 cache, there 32 are 4-6% faster than 8.
 #[cfg(target_arch = "x86_64")]
-const ROW_TOKENS: usize = 8;
+const ROW_TOKENS_AVX2: usize = 32;
+#[cfg(target_arch = "x86_64")]
+const ROW_TOKENS_VNNI: usize = 8;
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
@@ -665,16 +669,24 @@ unsafe fn gemm_tile4_q8_0_batch_flat_avx2(
     let n_rg = tiles.len() / bpr;
     let z = _mm256_setzero_si256();
     out_batch[..n_rg * b_cnt].fill([0.0; 4]);
-    let mut acts = [RowActs::ZERO; ROW_TOKENS];
+    // Clears only what is used: most batches of a MoE expert have a few tokens.
+    let mut acts = [const { std::mem::MaybeUninit::<RowActs>::uninit() }; ROW_TOKENS_AVX2];
+    let used = ROW_TOKENS_AVX2.min(b_cnt);
+    for a in &mut acts[..used] {
+        a.write(RowActs::ZERO);
+    }
+    // SAFETY: the first `used` were written above.
+    let acts = std::slice::from_raw_parts_mut(acts.as_mut_ptr() as *mut RowActs, used);
     let mut wabs = [z; 32];
-    for first in (0..b_cnt).step_by(ROW_TOKENS) {
-        let n = ROW_TOKENS.min(b_cnt - first);
+    for first in (0..b_cnt).step_by(ROW_TOKENS_AVX2) {
+        let n = ROW_TOKENS_AVX2.min(b_cnt - first);
         for b in 0..bpr {
             for (x, a) in acts.iter_mut().zip(&acts_flat[b * b_cnt + first..][..n]) {
                 x.set(a);
             }
             for j in 0..n_rg {
                 let tile = &tiles[j * bpr + b];
+                prefetch_tile(tiles.as_ptr().wrapping_add(if j + 1 < n_rg { (j + 1) * bpr + b } else { b + 1 }));
                 let w = tile.qs.as_ptr() as *const __m256i;
                 for (i, o) in wabs.iter_mut().enumerate() {
                     *o = _mm256_abs_epi8(_mm256_loadu_si256(w.add(i)));
@@ -709,15 +721,23 @@ unsafe fn gemm_tile4_q8_0_batch_flat_vnni(
 ) {
     let n_rg = tiles.len() / bpr;
     out_batch[..n_rg * b_cnt].fill([0.0; 4]);
-    let mut acts = [RowActs::ZERO; ROW_TOKENS];
-    for first in (0..b_cnt).step_by(ROW_TOKENS) {
-        let n = ROW_TOKENS.min(b_cnt - first);
+    // Clears only what is used: most batches of a MoE expert have a few tokens.
+    let mut acts = [const { std::mem::MaybeUninit::<RowActs>::uninit() }; ROW_TOKENS_VNNI];
+    let used = ROW_TOKENS_VNNI.min(b_cnt);
+    for a in &mut acts[..used] {
+        a.write(RowActs::ZERO);
+    }
+    // SAFETY: the first `used` were written above.
+    let acts = std::slice::from_raw_parts_mut(acts.as_mut_ptr() as *mut RowActs, used);
+    for first in (0..b_cnt).step_by(ROW_TOKENS_VNNI) {
+        let n = ROW_TOKENS_VNNI.min(b_cnt - first);
         for b in 0..bpr {
             for (x, a) in acts.iter_mut().zip(&acts_flat[b * b_cnt + first..][..n]) {
                 x.set_vnni(a);
             }
             for j in 0..n_rg {
                 let tile = &tiles[j * bpr + b];
+                prefetch_tile(tiles.as_ptr().wrapping_add(if j + 1 < n_rg { (j + 1) * bpr + b } else { b + 1 }));
                 let u = [q8_0_weights_vnni(tile, 0), q8_0_weights_vnni(tile, 1)];
                 for (a, o) in acts[..n].iter().zip(&mut out_batch[j * b_cnt + first..]) {
                     let mut sums = [_mm512_setzero_si512(); 2];

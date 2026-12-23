@@ -14,7 +14,7 @@ use crate::simd::{gemm_q8k_arm, gemv_q8k_arm, has_neon};
 #[cfg(target_arch = "x86_64")]
 use crate::simd::{
     has_avx2_fma_f16c, has_avx512_vnni, hsum4_epi32_avx2, hsum4_epi32_avx512, lane_acts_avx2, lane_acts_vnni, lane_batch,
-    lane_dot_vnni, lane_index_vnni, lane_scales_avx2, prefetch_next_tile, split3_avx2, split3_vnni, LaneActs, LANE_TOKENS,
+    lane_dot_vnni, lane_index_vnni, lane_scales_avx2, prefetch_next_tile, prefetch_tile, split3_avx2, split3_vnni, LaneActs, LANE_TOKENS,
 };
 use std::sync::OnceLock;
 

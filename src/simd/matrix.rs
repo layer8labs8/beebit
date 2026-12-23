@@ -330,7 +330,7 @@ impl TiledMatrix {
 
     #[inline]
     pub fn needs_transposed_q8k(&self) -> bool {
-        cfg!(target_arch = "x86_64") && matches!(self, Self::Q4 { .. } | Self::Q5K { .. })
+        cfg!(target_arch = "x86_64") && matches!(self, Self::Q4 { .. })
     }
 
     #[inline]
@@ -996,20 +996,7 @@ impl TiledMatrix {
                         continue;
                     }
                     let blk_off = r * row_raw_bytes + b * 176;
-                    let blk = &raw[blk_off..blk_off + 176];
-                    tile.d_f16[r_local] = u16::from_le_bytes([blk[0], blk[1]]);
-                    tile.dmin_f16[r_local] = u16::from_le_bytes([blk[2], blk[3]]);
-                    let (sc, mn) = unpack_q4k_scales(&blk[4..16]);
-                    for s in 0..8 {
-                        tile.sc[s][r_local] = sc[s];
-                        tile.mn[r_local][s] = mn[s];
-                    }
-                    tile.qh[r_local].copy_from_slice(&blk[16..48]);
-                    let qs_src = &blk[48..176];
-                    for pair in 0..4 {
-                        tile.qs[pair][r_local]
-                            .copy_from_slice(&qs_src[pair * 32..pair * 32 + 32]);
-                    }
+                    q5k_pack_row(&raw[blk_off..blk_off + 176], tile, r_local);
                 }
             }
         }

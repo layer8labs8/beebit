@@ -1,6 +1,6 @@
-//! The weight order of the x86 `Q2_K`, `Q3_K`, `Q6_K`, `IQ4_XS` and unpacked `IQ2` and `IQ3` kernels.
+//! The weight order of the x86 `Q2_K`, `Q3_K`, `Q5_K`, `Q6_K`, `IQ4_XS` and unpacked `IQ2` and `IQ3` kernels.
 //!
-//! These formats have one scale per 16 values (`IQ3`, `IQ4_XS`: 32, two neighbours with the same one). Their tiles are rearranged so that a sub-block stays in
+//! These formats have one scale per 16 values (`Q5_K`, `IQ3`, `IQ4_XS`: 32, two neighbours with the same one). Their tiles are rearranged so that a sub-block stays in
 //! one 32-bit lane: values `4j .. 4j + 4` of sub-block `s` are the lane `4 (s % 2) + s % 8 / 2` of vector
 //! `[s / 8][j]`, and the activations are put in the same order. A lane sums 16 products before its one
 //! multiplication by the scale. The scales are stored even sub-blocks first (`Q6_K`: lane by lane). ARM keeps the file's order.
@@ -125,7 +125,7 @@ pub(crate) unsafe fn iq4_by_lane_avx2(src: &[u8], out: &mut [u8; 128]) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn store4_avx2(v: &[[__m256i; 4]; 2], out: &mut [u8; 128]) {
+pub(crate) unsafe fn store4_avx2(v: &[[__m256i; 4]; 2], out: &mut [u8; 128]) {
     for (h, v) in v.iter().enumerate() {
         for k in 0..2 {
             let w = _mm256_or_si256(v[2 * k], _mm256_slli_epi32::<4>(v[2 * k + 1]));
@@ -354,9 +354,9 @@ impl LaneActs {
     }
 }
 
-/// Tokens that share one unpacked tile.
+/// Tokens that share one unpacked tile. With 16 the tile was fetched from memory too often: 5-12% slower.
 #[cfg(target_arch = "x86_64")]
-pub(crate) const LANE_TOKENS: usize = 16;
+pub(crate) const LANE_TOKENS: usize = 64;
 
 /// Runs `$body` for every tile `$t` and every group of up to [`LANE_TOKENS`] tokens `$x` with their outputs
 /// `$o`; the activations of a group are rearranged once per block. Blocks are added in decode order.
@@ -365,7 +365,14 @@ macro_rules! lane_batch {
     ($off:expr, $tiles:ident, $bpr:ident, $b_cnt:ident, $acts:ident, $out:ident, |$t:ident, $x:ident, $o:ident| $body:block) => {
         let n_rg = $tiles.len() / $bpr;
         $out[..n_rg * $b_cnt].fill([0.0; 4]);
-        let mut x = [LaneActs::ZERO; LANE_TOKENS];
+        // Clears only what is used: most batches of a MoE expert have a few tokens.
+        let mut x = [const { std::mem::MaybeUninit::<LaneActs>::uninit() }; LANE_TOKENS];
+        let used = LANE_TOKENS.min($b_cnt);
+        for x in &mut x[..used] {
+            x.write(LaneActs::ZERO);
+        }
+        // SAFETY: the first `used` were written above.
+        let x = std::slice::from_raw_parts_mut(x.as_mut_ptr() as *mut LaneActs, used);
         for first in (0..$b_cnt).step_by(LANE_TOKENS) {
             let n = LANE_TOKENS.min($b_cnt - first);
             for b in 0..$bpr {
@@ -374,6 +381,9 @@ macro_rules! lane_batch {
                 }
                 for j in 0..n_rg {
                     let $t = &$tiles[j * $bpr + b];
+                    // The next tile of this block column, or the first one of the next column.
+                    let next = if j + 1 < n_rg { (j + 1) * $bpr + b } else { b + 1 };
+                    prefetch_tile($tiles.as_ptr().wrapping_add(next));
                     let $o = &mut $out[j * $b_cnt + first..][..n];
                     let $x = &x[..n];
                     $body
@@ -474,8 +484,14 @@ pub(crate) unsafe fn lane_index_vnni() -> __m512i {
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) unsafe fn prefetch_next_tile<T>(t: *const T) {
-    let next = t.wrapping_add(1) as *const i8;
+    prefetch_tile(t.wrapping_add(1));
+}
+
+/// Fetches the tile `t`; any address is fine.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn prefetch_tile<T>(t: *const T) {
     for o in (0..std::mem::size_of::<T>()).step_by(64) {
-        _mm_prefetch(next.wrapping_add(o), _MM_HINT_T0);
+        _mm_prefetch((t as *const i8).wrapping_add(o), _MM_HINT_T0);
     }
 }

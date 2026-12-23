@@ -510,7 +510,7 @@ pub(super) unsafe fn relu2_mul_inplace_f32_avx2(g: &mut [f32], u: &[f32]) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-pub(super) unsafe fn hsum_ps_avx2(v: __m256) -> f32 {
+pub(crate) unsafe fn hsum_ps_avx2(v: __m256) -> f32 {
     let hi = _mm256_extractf128_ps(v, 1);
     let s128 = _mm_add_ps(_mm256_castps256_ps128(v), hi);
     let shuf = _mm_movehdup_ps(s128);

@@ -70,6 +70,10 @@ pub fn gemv_tile4_q3k(tiles: &[Tile4x256Q3K], act: &[Q8KBlock]) -> [f32; 4] {
             return unsafe { gemv_tile4_q3k_avx2(tiles, act) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemv_q8k_arm(tiles, act);
+    }
     gemv_tile4_q3k_scalar(tiles, act)
 }
 
@@ -81,6 +85,10 @@ pub fn gemv_tile4_q2k(tiles: &[Tile4x256Q2K], act: &[Q8KBlock]) -> [f32; 4] {
         if has_avx2_fma_f16c() {
             return unsafe { gemv_tile4_q2k_avx2(tiles, act) };
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemv_q8k_arm(tiles, act);
     }
     gemv_tile4_q2k_scalar(tiles, act)
 }
@@ -283,6 +291,10 @@ pub fn gemm_tile4_q3k_batch_flat(
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemm_q8k_arm(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
     gemm_tile4_q8k_by_gemv(tiles, bpr, b_cnt, acts_flat, out_batch, gemv_tile4_q3k);
 }
 
@@ -303,6 +315,10 @@ pub fn gemm_tile4_q2k_batch_flat(
             unsafe { gemm_tile4_q2k_batch_flat_avx2(tiles, bpr, b_cnt, acts_flat, out_batch) };
             return;
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemm_q8k_arm(tiles, bpr, b_cnt, acts_flat, out_batch);
     }
     gemm_tile4_q8k_by_gemv(tiles, bpr, b_cnt, acts_flat, out_batch, gemv_tile4_q2k);
 }

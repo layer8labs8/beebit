@@ -9,6 +9,8 @@
 use crate::gguf::f16_to_f32;
 use crate::iq_tables::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS};
 use crate::simd::{gemm_tile4_q8k_by_gemv, Q8KBlock, TileFormat};
+#[cfg(target_arch = "aarch64")]
+use crate::simd::{gemm_q8k_arm, gemv_q8k_arm, has_neon};
 #[cfg(target_arch = "x86_64")]
 use crate::simd::{has_avx2_fma_f16c, hsum4_epi32_avx2, kq_scale_for_chunk, kq_scales_dup};
 use std::sync::OnceLock;
@@ -43,10 +45,12 @@ pub struct Tile4x256IQ3U<const S: bool> {
 
 const IQ2_MAG: [i32; 3] = [8, 25, 43];
 /// Added to every value so that it becomes unsigned for `maddubs`.
+#[cfg(target_arch = "x86_64")]
 const IQ2_OFF: i32 = 43;
 
 const IQ3XXS_MAG: [i32; 8] = [4, 12, 20, 28, 36, 44, 52, 62];
 
+#[cfg(target_arch = "x86_64")]
 const fn iq3_off<const S: bool>() -> i32 {
     if S { 15 } else { 62 }
 }
@@ -65,6 +69,35 @@ const fn iq3_value<const S: bool>(n: usize) -> i32 {
 const fn iq3_d_mul<const S: bool>() -> f32 {
     if S { 1.0 } else { 0.25 }
 }
+
+/// Signed `IQ2` value by `magnitude code | sign << 2`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const IQ2_VALUES: [i8; 16] = {
+    let mut t = [0; 16];
+    let mut m = 0;
+    while m < 3 {
+        t[m] = IQ2_MAG[m] as i8;
+        t[m | 4] = -IQ2_MAG[m] as i8;
+        m += 1;
+    }
+    t
+};
+
+/// Signed `IQ3` value by 4-bit code.
+#[cfg(target_arch = "aarch64")]
+const fn iq3_values<const S: bool>() -> [i8; 16] {
+    let mut t = [0; 16];
+    let mut n = 0;
+    while n < 16 {
+        t[n] = iq3_value::<S>(n) as i8;
+        n += 1;
+    }
+    t
+}
+#[cfg(target_arch = "aarch64")]
+pub(crate) const IQ3XXS_VALUES: [i8; 16] = iq3_values::<false>();
+#[cfg(target_arch = "aarch64")]
+pub(crate) const IQ3S_VALUES: [i8; 16] = iq3_values::<true>();
 
 /// Grid entries as code bytes, and sign bytes spread to 8 bytes of 0/1.
 struct Codes {
@@ -211,6 +244,10 @@ pub fn gemv_iq2u(tiles: &[Tile4x256IQ2U], act: &[Q8KBlock]) -> [f32; 4] {
         assert!(act.len() >= tiles.len());
         return unsafe { gemv_iq2u_avx2(tiles, act) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemv_q8k_arm(tiles, act);
+    }
     gemv_iq2u_scalar(tiles, act)
 }
 
@@ -221,6 +258,10 @@ pub fn gemv_iq3u<const S: bool>(tiles: &[Tile4x256IQ3U<S>], act: &[Q8KBlock]) ->
     if has_avx2_fma_f16c() {
         assert!(act.len() >= tiles.len());
         return unsafe { gemv_iq3u_avx2(tiles, act) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemv_q8k_arm(tiles, act);
     }
     gemv_iq3u_scalar(tiles, act)
 }
@@ -434,6 +475,10 @@ pub fn gemm_iq2u_batch_flat(tiles: &[Tile4x256IQ2U], bpr: usize, b_cnt: usize, a
         assert!(n_rg * bpr == tiles.len() && out.len() >= n_rg * b_cnt && acts.len() >= bpr * b_cnt);
         return unsafe { gemm_iq2u_batch_flat_avx2(tiles, bpr, b_cnt, acts, out) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemm_q8k_arm(tiles, bpr, b_cnt, acts, out);
+    }
     gemm_tile4_q8k_by_gemv(tiles, bpr, b_cnt, acts, out, gemv_iq2u);
 }
 
@@ -450,6 +495,10 @@ pub fn gemm_iq3u_batch_flat<const S: bool>(
         let n_rg = tiles.len() / bpr;
         assert!(n_rg * bpr == tiles.len() && out.len() >= n_rg * b_cnt && acts.len() >= bpr * b_cnt);
         return unsafe { gemm_iq3u_batch_flat_avx2(tiles, bpr, b_cnt, acts, out) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemm_q8k_arm(tiles, bpr, b_cnt, acts, out);
     }
     gemm_tile4_q8k_by_gemv(tiles, bpr, b_cnt, acts, out, gemv_iq3u::<S>);
 }

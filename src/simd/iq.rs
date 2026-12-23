@@ -235,6 +235,10 @@ pub fn gemv_tile4_iq2<const F: u8, const N: usize>(tiles: &[Tile4x256IQ2<F, N>],
             return unsafe { gemv_tile4_iq2_avx2(tiles, act) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemv_q8k_arm(tiles, act);
+    }
     gemv_tile4_iq2_scalar(tiles, act)
 }
 
@@ -351,6 +355,10 @@ pub fn gemm_tile4_iq2_batch_flat<const F: u8, const N: usize>(
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemm_q8k_arm(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
     gemm_tile4_q8k_by_gemv(tiles, bpr, b_cnt, acts_flat, out_batch, gemv_tile4_iq2::<F, N>);
 }
 
@@ -463,6 +471,10 @@ pub fn gemv_tile4_iq3<const S: bool>(tiles: &[Tile4x256IQ3<S>], act: &[Q8KBlock]
             return unsafe { gemv_tile4_iq3_avx2::<S>(tiles, act) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemv_q8k_arm(tiles, act);
+    }
     gemv_tile4_iq3_scalar::<S>(tiles, act)
 }
 
@@ -549,6 +561,10 @@ pub fn gemm_tile4_iq3_batch_flat<const S: bool>(
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemm_q8k_arm(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
     gemm_tile4_q8k_by_gemv(tiles, bpr, b_cnt, acts_flat, out_batch, gemv_tile4_iq3::<S>);
 }
 
@@ -625,6 +641,10 @@ pub fn gemv_tile4_iq4xs(tiles: &[Tile4x256IQ4XS], act: &[Q8KBlock]) -> [f32; 4] 
         if has_avx2_fma_f16c() {
             return unsafe { gemv_tile4_iq4xs_avx2(tiles, act) };
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemv_q8k_arm(tiles, act);
     }
     gemv_tile4_iq4xs_scalar(tiles, act)
 }
@@ -722,6 +742,10 @@ pub fn gemm_tile4_iq4xs_batch_flat(
             unsafe { gemm_tile4_iq4xs_batch_flat_avx2(tiles, bpr, b_cnt, acts_flat, out_batch) };
             return;
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemm_q8k_arm(tiles, bpr, b_cnt, acts_flat, out_batch);
     }
     gemm_tile4_q8k_by_gemv(tiles, bpr, b_cnt, acts_flat, out_batch, gemv_tile4_iq4xs);
 }

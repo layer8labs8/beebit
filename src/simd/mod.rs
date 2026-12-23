@@ -34,7 +34,7 @@ mod vector;
 
 pub use activations::*;
 #[cfg(target_arch = "aarch64")]
-use arm::*;
+pub(crate) use arm::*;
 pub use attention::*;
 pub use iq::*;
 pub use matrix::*;

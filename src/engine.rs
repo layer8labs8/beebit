@@ -1677,6 +1677,7 @@ impl Engine {
         self.moe_store = None;
         self.lm_head_q8 = None;
         self.ple = None;
+        crate::memory::return_freed_to_os();
     }
 
     /// Reads experts kept on disk into memory while the user is still typing (see

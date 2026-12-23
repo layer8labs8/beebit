@@ -188,6 +188,21 @@ pub fn return_large_frees_to_os() {
     }
 }
 
+/// Gives freed memory back to the OS now. glibc keeps much of a closed model in its heaps otherwise
+/// (9 GB seen after switching between 30B, 14B and 4B models), and the next one finds less RAM free.
+pub fn return_freed_to_os() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: plain glibc call, thread-safe, touches only memory that is already free.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
 /// Transparent huge page size on x86-64 and most arm64 Linux systems.
 const HUGE_PAGE: usize = 2 << 20;
 

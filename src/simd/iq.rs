@@ -242,6 +242,26 @@ pub fn gemv_tile4_iq2<const F: u8, const N: usize>(tiles: &[Tile4x256IQ2<F, N>],
     gemv_tile4_iq2_scalar(tiles, act)
 }
 
+/// The 16 sub-block scales of a row as two vectors of i32 lanes `(s, s)` (two i16 each):
+/// `.0` holds `s0..s7`, `.1` holds `s8..s15`. [`kq_scale_for_chunk`] then picks chunk `c`'s pair.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn kq_scales_dup(sc16: __m128i) -> (__m256i, __m256i) {
+    let (a, b) = (_mm256_cvtepu8_epi32(sc16), _mm256_cvtepu8_epi32(_mm_srli_si128(sc16, 8)));
+    (_mm256_or_si256(a, _mm256_slli_epi32(a, 16)), _mm256_or_si256(b, _mm256_slli_epi32(b, 16)))
+}
+
+/// i16 scales of chunk `c` (`0..8`): sub-block `2c` in the low 128 bits, `2c + 1` in the high.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn kq_scale_for_chunk(dup: &(__m256i, __m256i), c: usize) -> __m256i {
+    let k = (2 * (c % 4)) as i32;
+    let idx = _mm256_setr_epi32(k, k, k, k, k + 1, k + 1, k + 1, k + 1);
+    _mm256_permutevar8x32_epi32(if c < 4 { dup.0 } else { dup.1 }, idx)
+}
+
 /// i16 scales of row `r` of an `IQ2_XS`/`IQ2_S` tile as in [`kq_scales_dup`] (value `2s + 1`
 /// for each 16-value half, in order). Unused for `IQ2_XXS` (one scale per 32 values).
 #[cfg(target_arch = "x86_64")]

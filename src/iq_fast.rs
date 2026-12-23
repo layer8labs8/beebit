@@ -172,6 +172,11 @@ pub fn unpack_iq2_block<const F: u8>(blk: &[u8], t: &mut Tile4x256IQ2U, r: usize
         };
     }
     if BY_LANE {
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd::has_avx2() {
+            // SAFETY: AVX2 checked.
+            return unsafe { crate::simd::bytes_by_lane_avx2(&lanes, &mut t.qs[r], &mut t.neg[r]) };
+        }
         let code = |s: usize, j: usize| (lanes[2 * s + j / 2] >> (32 * (j % 2))) as u32;
         return codes3_by_lane(code, &mut t.qs[r], &mut t.neg[r]);
     }

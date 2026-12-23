@@ -25,6 +25,11 @@ pub(crate) fn lane_scale(s: usize) -> usize {
 /// Moves the bit pairs of a row to their lanes: a 4 x 4 transpose in every 16 bytes, byte `4j + b`,
 /// pair `c` goes to byte `4c + b`, pair `j`.
 pub(crate) fn pairs_by_lane(qs: &[u8], out: &mut [u8; 64]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: AVX2 checked, the length is checked inside.
+        return unsafe { pairs_by_lane_avx2(qs, out) };
+    }
     for (src, dst) in qs.chunks_exact(16).zip(out.chunks_exact_mut(16)) {
         let mut o = [0u32; 4];
         for (j, w) in src.chunks_exact(4).enumerate() {
@@ -37,6 +42,91 @@ pub(crate) fn pairs_by_lane(qs: &[u8], out: &mut [u8; 64]) {
             d.copy_from_slice(&o.to_le_bytes());
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pairs_by_lane_avx2(qs: &[u8], out: &mut [u8; 64]) {
+    assert_eq!(qs.len(), 64);
+    let shift = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+    let low = _mm256_set1_epi8(3);
+    for h in 0..2 {
+        let q = _mm256_loadu_si256(qs.as_ptr().add(32 * h) as *const __m256i);
+        let part = |v: __m256i| _mm256_and_si256(_mm256_srlv_epi32(v, shift), low);
+        let a = part(_mm256_shuffle_epi32::<0x00>(q));
+        let b = _mm256_slli_epi32::<2>(part(_mm256_shuffle_epi32::<0x55>(q)));
+        let c = _mm256_slli_epi32::<4>(part(_mm256_shuffle_epi32::<0xAA>(q)));
+        let d = _mm256_slli_epi32::<6>(part(_mm256_shuffle_epi32::<0xFF>(q)));
+        let v = _mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, d));
+        _mm256_storeu_si256(out.as_mut_ptr().add(32 * h) as *mut __m256i, v);
+    }
+}
+
+/// [`codes3_by_lane`] of the codes of a GGUF `Q3_K` row: high bits `hm`, bit pairs `qs`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn q3k_codes_by_lane_avx2(hm: &[u8], qs: &[u8], out: &mut [u8; 64], hi: &mut [u8; 32]) {
+    assert!(hm.len() == 32 && qs.len() == 64);
+    let m = _mm256_loadu_si256(hm.as_ptr() as *const __m256i);
+    let pair = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+    let bit = _mm256_setr_epi32(0, 1, 2, 3, 0, 1, 2, 3);
+    let (low, one) = (_mm256_set1_epi8(3), _mm256_set1_epi8(1));
+    let mut v = [[_mm256_setzero_si256(); 4]; 2];
+    for (h, v) in v.iter_mut().enumerate() {
+        let q = _mm256_loadu_si256(qs.as_ptr().add(32 * h) as *const __m256i);
+        let bit = _mm256_add_epi32(bit, _mm256_set1_epi32(4 * h as i32));
+        let code = |q: __m256i, m: __m256i| {
+            let two = _mm256_and_si256(_mm256_srlv_epi32(q, pair), low);
+            let top = _mm256_and_si256(_mm256_srlv_epi32(m, bit), one);
+            _mm256_or_si256(two, _mm256_slli_epi32::<2>(top))
+        };
+        *v = [
+            code(_mm256_shuffle_epi32::<0x00>(q), _mm256_shuffle_epi32::<0x00>(m)),
+            code(_mm256_shuffle_epi32::<0x55>(q), _mm256_shuffle_epi32::<0x55>(m)),
+            code(_mm256_shuffle_epi32::<0xAA>(q), _mm256_shuffle_epi32::<0xAA>(m)),
+            code(_mm256_shuffle_epi32::<0xFF>(q), _mm256_shuffle_epi32::<0xFF>(m)),
+        ];
+    }
+    store3_avx2(&v, out, hi);
+}
+
+/// [`codes3_by_lane`] of codes given as bytes, 16 per sub-block.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn bytes_by_lane_avx2(codes: &[u64; 32], out: &mut [u8; 64], hi: &mut [u8; 32]) {
+    let mut v = [[_mm256_setzero_si256(); 4]; 2];
+    for (h, v) in v.iter_mut().enumerate() {
+        // Sub-blocks `8h + 2k` and `8h + 2k + 1` side by side: a 4 x 4 transpose in each half.
+        let at = |k: usize| _mm256_loadu_si256(codes.as_ptr().add(16 * h + 4 * k) as *const __m256i);
+        let (a, b, c, d) = (at(0), at(1), at(2), at(3));
+        let (ab, cd) = (_mm256_unpacklo_epi32(a, b), _mm256_unpacklo_epi32(c, d));
+        let (ab2, cd2) = (_mm256_unpackhi_epi32(a, b), _mm256_unpackhi_epi32(c, d));
+        *v = [
+            _mm256_unpacklo_epi64(ab, cd),
+            _mm256_unpackhi_epi64(ab, cd),
+            _mm256_unpacklo_epi64(ab2, cd2),
+            _mm256_unpackhi_epi64(ab2, cd2),
+        ];
+    }
+    store3_avx2(&v, out, hi);
+}
+
+/// Packs the vectors `[h][j]` of codes the way [`codes3_by_lane`] does.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn store3_avx2(v: &[[__m256i; 4]; 2], out: &mut [u8; 64], hi: &mut [u8; 32]) {
+    let low = _mm256_set1_epi8(3);
+    let or = |a, b| _mm256_or_si256(a, b);
+    for (h, v) in v.iter().enumerate() {
+        let w = or(or(v[0], _mm256_slli_epi32::<3>(v[1])), _mm256_slli_epi32::<6>(_mm256_and_si256(v[3], low)));
+        _mm256_storeu_si256(out.as_mut_ptr().add(32 * h) as *mut __m256i, w);
+    }
+    let top = |v: __m256i| _mm256_andnot_si256(low, v);
+    let w = or(
+        or(v[0][2], _mm256_slli_epi32::<3>(v[1][2])),
+        or(_mm256_slli_epi32::<4>(top(v[0][3])), _mm256_slli_epi32::<5>(top(v[1][3]))),
+    );
+    _mm256_storeu_si256(hi.as_mut_ptr() as *mut __m256i, w);
 }
 
 /// Stores 256 codes of 3 bits by lanes in 96 bytes: `code(s, j)` gives the codes `4j .. 4j + 4` of sub-block

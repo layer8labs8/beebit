@@ -567,35 +567,36 @@ impl ExpertStore {
         }
         if !mine.is_empty() {
             self.misses.fetch_add(mine.len() as u64, Ordering::Relaxed);
-            let loaded: Vec<Mutex<Option<io::Result<ExpertTiles>>>> = mine.iter().map(|_| Mutex::new(None)).collect();
-            let job = |m: usize| {
-                let r = self.load_one(src, wanted[mine[m]] as usize);
-                *loaded[m].lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
-            };
-            let io = io_threads().min(mine.len());
+            let loaded: Vec<Loading> = mine.iter().map(|&i| Loading::new(wanted[i] as usize)).collect();
+            // Every matrix is a job of its own: a disk gives the most with several requests at once, and
+            // most layers miss a single expert. Smaller pieces (256 KB) were slower.
+            let n_jobs = loaded.len() * 3;
+            let job = |j: usize| loaded[j / 3].read(src, &self.file, j % 3);
+            let io = io_threads().min(n_jobs);
             if io <= pool.num_threads() {
-                pool.parallel_for(mine.len(), |_tid, m| job(m));
+                pool.parallel_for(n_jobs, |_tid, j| job(j));
             } else {
                 let next = AtomicUsize::new(0);
                 std::thread::scope(|sc| {
                     for _ in 0..io {
                         sc.spawn(|| loop {
-                            let m = next.fetch_add(1, Ordering::Relaxed);
-                            if m >= mine.len() {
+                            let j = next.fetch_add(1, Ordering::Relaxed);
+                            if j >= n_jobs {
                                 break;
                             }
-                            job(m);
+                            job(j);
                         });
                     }
                 });
             }
             let mut g = self.lock();
             let mut err = None;
-            for (m, cell) in loaded.into_iter().enumerate() {
+            for (m, expert) in loaded.into_iter().enumerate() {
                 let key = (layer, wanted[mine[m]]);
                 g.loading.remove(&key);
-                match cell.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                match expert.done.into_inner().unwrap_or_else(|p| p.into_inner()) {
                     Some(Ok(t)) => {
+                        self.bytes_read.fetch_add(src.bytes() as u64, Ordering::Relaxed);
                         let t = Arc::new(t);
                         Self::insert(&mut g, key, t.clone(), tick, scan, self.budget);
                         out[mine[m]] = Some(t);
@@ -747,6 +748,37 @@ impl StreamSource {
         let u = self.up.read(file, e, self.prefer_q4)?;
         let d = self.down.read(file, e, self.prefer_q4)?;
         Ok(ExpertTiles::pack(g, u, d, self.n_ff))
+    }
+}
+
+/// One expert whose gate, up and down matrices are read by up to three threads. Whoever arranges the
+/// last matrix finishes the expert.
+struct Loading {
+    e: usize,
+    parts: [Mutex<Option<TiledMatrix>>; 3],
+    parts_left: AtomicUsize,
+    done: Mutex<Option<io::Result<ExpertTiles>>>,
+}
+
+impl Loading {
+    fn new(e: usize) -> Self {
+        Self { e, parts: Default::default(), parts_left: AtomicUsize::new(3), done: Mutex::new(None) }
+    }
+
+    /// Reads matrix `p` (`0..3`). Every matrix is read once.
+    fn read(&self, src: &StreamSource, file: &File, p: usize) {
+        let finish = |r| *self.done.lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
+        match [&src.gate, &src.up, &src.down][p].read(file, self.e, src.prefer_q4) {
+            Ok(m) => *self.parts[p].lock().unwrap_or_else(|p| p.into_inner()) = Some(m),
+            // `parts_left` stays above zero: nobody finishes an expert with a hole.
+            Err(err) => return finish(Err(err)),
+        }
+        if self.parts_left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let [g, u, d] = [0, 1, 2].map(|i| {
+                self.parts[i].lock().unwrap_or_else(|p| p.into_inner()).take().expect("every matrix is read")
+            });
+            finish(Ok(ExpertTiles::pack(g, u, d, src.n_ff)));
+        }
     }
 }
 

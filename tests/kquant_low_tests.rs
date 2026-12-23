@@ -151,3 +151,20 @@ fn iq2_xs_exact() {
 fn iq2_s_exact() {
     check(GgmlType::IQ2S);
 }
+
+/// The SIMD rearranging of a file's rows gives the same tiles as the plain one.
+#[test]
+fn packing_is_the_same_without_simd() {
+    for dtype in [GgmlType::Q2K, GgmlType::Q3K, GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S] {
+        let raw = rows_raw(dtype, 12, 1024);
+        let fast = TiledMatrix::from_gguf_raw(&raw, dtype, 12, 1024, false);
+        beebit::simd::set_force_scalar(true);
+        let plain = TiledMatrix::from_gguf_raw(&raw, dtype, 12, 1024, false);
+        beebit::simd::set_force_scalar(false);
+        let bytes = |m: &TiledMatrix| match m {
+            TiledMatrix::Q2K { data, .. } | TiledMatrix::Q3K { data, .. } | TiledMatrix::IQ2U { data, .. } => data.as_slice().to_vec(),
+            _ => panic!("{dtype:?}: another layout"),
+        };
+        assert!(bytes(&fast) == bytes(&plain), "{dtype:?}");
+    }
+}

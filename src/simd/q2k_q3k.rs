@@ -22,6 +22,11 @@ pub(super) fn q3k_pack_row(blk: &[u8], tile: &mut Tile4x256Q3K, r: usize) {
     for s in 0..16 {
         tile.sc[r][lane_scale(s)] = sc[s];
     }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: AVX2 checked, the lengths are checked inside.
+        return unsafe { q3k_codes_by_lane_avx2(hm, qs, &mut tile.qs[r], &mut tile.hm[r]) };
+    }
     let word = |v: &[u8], i: usize| u32::from_le_bytes([v[i], v[i + 1], v[i + 2], v[i + 3]]);
     let code = |s: usize, j: usize| {
         let (c, i) = (s / 2, 16 * (s % 2) + 4 * j);

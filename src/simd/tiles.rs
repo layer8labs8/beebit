@@ -47,17 +47,17 @@ pub struct Tile4x256Q5_0 {
     pub qh: [[u8; 32]; 4],
 }
 
-/// Native exact-repack 4-row x 256-col GGUF `Q3_K` super-tile (448 bytes): the original 2-bit
+/// Native exact-repack 4-row x 256-col GGUF `Q3_K` super-tile (456 bytes): the original 2-bit
 /// low parts, high-bit masks, sub-block scales (as `scale - 32`) and FP16 `d` of 4 rows.
-/// `w = d * sc[e / 16] * q`, `q = low2 - (high bit ? 0 : 4)`, element order as llama.cpp.
-#[repr(C, align(32))]
+/// `w = d * scale * q`, `q = low2 - (high bit ? 0 : 4)`, one scale per 16 values. The order of the values,
+/// high bits and scales is set by `q3k_pack_row`.
+#[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub struct Tile4x256Q3K {
     pub qs: [[u8; 64]; 4],
     pub hm: [[u8; 32]; 4],
     pub sc: [[i8; 16]; 4],
     pub d_f16: [u16; 4],
-    _pad: [u8; 24],
 }
 
 /// Native exact-repack 4-row x 256-col GGUF `IQ2_XXS` (`F = 0`, `N = 64`), `IQ2_XS` (`F = 1`,

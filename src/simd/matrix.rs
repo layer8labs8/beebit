@@ -710,9 +710,7 @@ impl TiledMatrix {
                     }
                     let o = (r * blocks_per_row + b) * 110;
                     let blk = &raw[o..o + 110];
-                    tile.hm[r_local].copy_from_slice(&blk[0..32]);
-                    tile.qs[r_local].copy_from_slice(&blk[32..96]);
-                    tile.sc[r_local] = crate::gguf::unpack_q3k_scales(&blk[96..108]);
+                    q3k_pack_row(blk, tile, r_local);
                     tile.d_f16[r_local] = u16::from_le_bytes([blk[108], blk[109]]);
                 }
             }

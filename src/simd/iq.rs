@@ -255,7 +255,7 @@ pub(super) unsafe fn iq2_scales_dup<const F: u8, const N: usize>(t: &Tile4x256IQ
     let raw = _mm_loadl_epi64(t.body[r].as_ptr().add(off) as *const __m128i);
     let m = _mm_set1_epi8(0x0F);
     let v = _mm_unpacklo_epi8(_mm_and_si128(raw, m), _mm_and_si128(_mm_srli_epi16(raw, 4), m));
-    kq_scales_dup(_mm_add_epi8(_mm_add_epi8(v, v), _mm_set1_epi8(1)), false)
+    kq_scales_dup(_mm_add_epi8(_mm_add_epi8(v, v), _mm_set1_epi8(1)))
 }
 
 /// Unsigned grid magnitudes, `+-1` signs and i16 scales of sub-block `ib` of row `r`

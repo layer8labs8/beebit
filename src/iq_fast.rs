@@ -380,7 +380,7 @@ unsafe fn gemv_iq2u_avx2(tiles: &[Tile4x256IQ2U], act: &[Q8KBlock]) -> [f32; 4] 
         let mut dup = [(_mm256_setzero_si256(), _mm256_setzero_si256()); 4];
         let scales = iq2_scales(t);
         for r in 0..4 {
-            dup[r] = kq_scales_dup(scales[r], false);
+            dup[r] = kq_scales_dup(scales[r]);
         }
         for h in 0..2 {
             let mut x = [_mm256_setzero_si256(); 4];
@@ -526,7 +526,7 @@ unsafe fn gemm_iq2u_batch_flat_avx2(
             let scales = iq2_scales(t);
             for r in 0..4 {
                 let neg = _mm256_loadu_si256(t.neg[r].as_ptr() as *const __m256i);
-                let dup = kq_scales_dup(scales[r], false);
+                let dup = kq_scales_dup(scales[r]);
                 for h in 0..2 {
                     let raw = _mm256_loadu_si256(t.qs[r].as_ptr().add(h * 32) as *const __m256i);
                     u[r][h * 4..h * 4 + 4].copy_from_slice(&iq2_decode4(raw, neg, h, tbl));

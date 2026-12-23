@@ -148,16 +148,16 @@ pub struct Tile4x256IQ4XS {
     _pad: [u8; 24],
 }
 
-/// Native exact-repack 4-row x 256-col GGUF `Q2_K` super-tile (352 bytes).
-/// `w = d * (sc[e / 16] & 15) * q - dmin * (sc[e / 16] >> 4)`, `q` 2-bit, element order as llama.cpp.
-#[repr(C, align(32))]
+/// Native exact-repack 4-row x 256-col GGUF `Q2_K` super-tile (336 bytes, as in the file).
+/// `w = d * (scale & 15) * q - dmin * (scale >> 4)`, `q` 2-bit, one scale byte per 16 values. The order of
+/// the values and scales is set by `q2k_pack_row`.
+#[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub struct Tile4x256Q2K {
     pub qs: [[u8; 64]; 4],
     pub sc: [[u8; 16]; 4],
     pub d_f16: [u16; 4],
     pub dmin_f16: [u16; 4],
-    _pad: [u8; 16],
 }
 
 /// Native exact-repack 4-row x 256-col GGUF `IQ4_NL` super-tile (576 bytes): per 32-value block

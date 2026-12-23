@@ -893,8 +893,7 @@ impl TiledMatrix {
                     }
                     let o = (r * blocks_per_row + b) * 84;
                     let blk = &raw[o..o + 84];
-                    tile.sc[r_local].copy_from_slice(&blk[0..16]);
-                    tile.qs[r_local].copy_from_slice(&blk[16..80]);
+                    q2k_pack_row(blk, tile, r_local);
                     tile.d_f16[r_local] = u16::from_le_bytes([blk[80], blk[81]]);
                     tile.dmin_f16[r_local] = u16::from_le_bytes([blk[82], blk[83]]);
                 }

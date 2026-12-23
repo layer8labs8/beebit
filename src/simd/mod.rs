@@ -3,7 +3,7 @@
 //!
 //! `tiles` has one weight layout per GGUF format and `matrix` the type the engine works with; `q4k`,
 //! `q4_0`, `q5`, `q6k`, `q8`, `q2k_q3k` and `iq` hold the kernels of each format, all SIMD versions of
-//! a kernel next to each other.
+//! a kernel next to each other; `arm` holds the ARM ones.
 
 use crate::gguf::{dequantize_row_slice, f16_to_f32, f32_to_f16, unpack_q4k_scales, GgmlType};
 use crate::iq_fast::{gemv_iq2u_scalar, gemv_iq3u_scalar, Tile4x256IQ2U, Tile4x256IQ3U};
@@ -15,6 +15,8 @@ use core::arch::aarch64::*;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 mod activations;
+#[cfg(target_arch = "aarch64")]
+mod arm;
 mod attention;
 mod iq;
 mod matrix;
@@ -31,6 +33,8 @@ mod util;
 mod vector;
 
 pub use activations::*;
+#[cfg(target_arch = "aarch64")]
+use arm::*;
 pub use attention::*;
 pub use iq::*;
 pub use matrix::*;

@@ -48,7 +48,7 @@ pub fn gemv_tile4_q8(tiles: &[Tile4x256Q8], act: &[Q8KBlock]) -> [f32; 4] {
     #[cfg(target_arch = "aarch64")]
     {
         if has_neon() {
-            return unsafe { gemv_tile4_q8_neon(tiles, act) };
+            return gemv_q8k_arm(tiles, act);
         }
     }
     gemv_tile4_q8_scalar(tiles, act)
@@ -197,6 +197,10 @@ pub fn gemm_tile4_q8_batch_flat(
 ) {
     let n_rg = tiles.len() / bpr;
     assert!(n_rg * bpr == tiles.len() && out_batch.len() >= n_rg * b_cnt);
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemm_q8k_arm(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2_fma_f16c() {
@@ -401,6 +405,10 @@ pub fn gemv_tile4_q8_0(tiles: &[Tile4x256Q8_0], act: &[Q8_0SuperBlock]) -> [f32;
             return unsafe { gemv_tile4_q8_0_avx2(tiles, act) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemv_q80_arm(tiles, act);
+    }
     gemv_tile4_q8_0_scalar(tiles, act)
 }
 
@@ -456,6 +464,10 @@ pub fn gemm_tile4_q8_0_batch_flat(
     let n_rg = tiles.len() / bpr;
     assert!(n_rg * bpr == tiles.len() && out_batch.len() >= n_rg * b_cnt);
     assert!(acts_flat.len() >= bpr * b_cnt);
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemm_q80_arm(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2_fma_f16c() {
@@ -510,30 +522,4 @@ pub(super) unsafe fn gemv_tile4_q8_vnni(tiles: &[Tile4x256Q8], act: &[Q8KBlock])
     let mut out = [0.0f32; 4];
     _mm_storeu_ps(out.as_mut_ptr(), acc_f32);
     out
-}
-
-#[cfg(target_arch = "aarch64")]
-pub(super) unsafe fn gemv_tile4_q8_neon(tiles: &[Tile4x256Q8], act: &[Q8KBlock]) -> [f32; 4] {
-    let mut sum = [0.0f32; 4];
-    for (tile, a) in tiles.iter().zip(act.iter()) {
-        if a.d == 0.0 {
-            continue;
-        }
-        let mut isum = [0i32; 4];
-        for chunk in 0..8 {
-            let xa = vld1q_s8(a.qs.as_ptr().add(chunk * 32));
-            let xb = vld1q_s8(a.qs.as_ptr().add(chunk * 32 + 16));
-            for r in 0..4 {
-                let wp = tile.qs[chunk][r].as_ptr();
-                let s_lo = neon_dot_i8_i8_16(vld1q_s8(wp), xa);
-                let s_hi = neon_dot_i8_i8_16(vld1q_s8(wp.add(16)), xb);
-                isum[r] += s_lo * (tile.sc[2 * chunk][r] as i32)
-                    + s_hi * (tile.sc[2 * chunk + 1][r] as i32);
-            }
-        }
-        for r in 0..4 {
-            sum[r] += f16_to_f32(tile.d_f16[r]) * a.d * (isum[r] as f32);
-        }
-    }
-    sum
 }

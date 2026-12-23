@@ -330,7 +330,7 @@ impl TiledMatrix {
 
     #[inline]
     pub fn needs_transposed_q8k(&self) -> bool {
-        matches!(self, Self::Q4 { .. } | Self::Q5K { .. })
+        cfg!(target_arch = "x86_64") && matches!(self, Self::Q4 { .. } | Self::Q5K { .. })
     }
 
     #[inline]

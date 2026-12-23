@@ -37,6 +37,10 @@ pub fn gemv_tile4_iq4nl(tiles: &[Tile4x256IQ4NL], act: &[Q8_0SuperBlock]) -> [f3
             return unsafe { gemv_tile4_iq4nl_avx2(tiles, act) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemv_q80_arm(tiles, act);
+    }
     gemv_tile4_iq4nl_scalar(tiles, act)
 }
 
@@ -97,6 +101,10 @@ pub fn gemm_tile4_iq4nl_batch_flat(
     let n_rg = tiles.len() / bpr;
     assert!(n_rg * bpr == tiles.len() && out_batch.len() >= n_rg * b_cnt);
     assert!(acts_flat.len() >= bpr * b_cnt);
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemm_q80_arm(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2_fma_f16c() {

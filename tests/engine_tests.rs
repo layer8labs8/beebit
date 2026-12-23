@@ -3440,7 +3440,7 @@ fn test_q5_0_and_q5_k_native_tiles_exactness() {
     let TiledMatrix::Q5K { data: ref data_k, .. } = mat_k else {
         panic!("expected TiledMatrix::Q5K");
     };
-    assert!(mat_k.needs_transposed_q8k());
+    assert_eq!(mat_k.needs_transposed_q8k(), cfg!(target_arch = "x86_64"));
     let tiles_k = unsafe {
         std::slice::from_raw_parts(
             data_k.as_ptr() as *const Tile4x256Q5K,

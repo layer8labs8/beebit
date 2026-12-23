@@ -110,7 +110,7 @@ pub fn gemv_tile4_q5_0(tiles: &[Tile4x256Q5_0], act: &[Q8_0SuperBlock]) -> [f32;
     }
     #[cfg(target_arch = "aarch64")]
     if has_neon() {
-        return unsafe { gemv_tile4_q5_0_neon(tiles, act) };
+        return gemv_q80_arm(tiles, act);
     }
     gemv_tile4_q5_0_scalar(tiles, act)
 }
@@ -200,6 +200,10 @@ pub fn gemm_tile4_q5_0_batch_flat(
     let n_rg = tiles.len() / bpr;
     assert!(n_rg * bpr == tiles.len() && out_batch.len() >= n_rg * b_cnt);
     assert!(acts_flat.len() >= bpr * b_cnt);
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemm_q80_arm(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2_fma_f16c() {
@@ -490,7 +494,7 @@ pub fn gemv_tile4_q5k(tiles: &[Tile4x256Q5K], act: &[Q8KBlock]) -> [f32; 4] {
     }
     #[cfg(target_arch = "aarch64")]
     if has_neon() {
-        return unsafe { gemv_tile4_q5k_neon(tiles, act) };
+        return gemv_q8k_arm(tiles, act);
     }
     gemv_tile4_q5k_scalar(tiles, act)
 }
@@ -597,6 +601,10 @@ pub fn gemm_tile4_q5k_batch_flat(
 ) {
     let n_rg = tiles.len() / bpr;
     assert!(n_rg * bpr == tiles.len() && out_batch.len() >= n_rg * b_cnt);
+    #[cfg(target_arch = "aarch64")]
+    if has_neon() {
+        return gemm_q8k_arm(tiles, bpr, b_cnt, acts_flat, out_batch);
+    }
     assert!(acts_t_flat.len() >= bpr * b_cnt);
     #[cfg(target_arch = "x86_64")]
     {
@@ -616,7 +624,7 @@ pub fn gemm_tile4_q5k_batch_flat(
             for b in 0..bpr {
                 tmp[b] = acts_flat[b * b_cnt + bi];
             }
-            out_batch[j * b_cnt + bi] = gemv_tile4_q5k_scalar(rt, &tmp);
+            out_batch[j * b_cnt + bi] = gemv_tile4_q5k(rt, &tmp);
         }
     }
 }
@@ -1106,117 +1114,4 @@ pub(super) unsafe fn gemm_tile4_q5k_batch_flat_vnni(
             }
         }
     }
-}
-
-#[cfg(target_arch = "aarch64")]
-pub(super) unsafe fn gemv_tile4_q5_0_neon(tiles: &[Tile4x256Q5_0], act: &[Q8_0SuperBlock]) -> [f32; 4] {
-    let m0f = vdupq_n_u8(0x0F);
-    let m10 = vdupq_n_u8(0x10);
-    let mut sum = [0.0f32; 4];
-    for (tile, a) in tiles.iter().zip(act.iter()) {
-        let ha = [
-            vld1q_u8(tile.qh[0].as_ptr()),
-            vld1q_u8(tile.qh[1].as_ptr()),
-            vld1q_u8(tile.qh[2].as_ptr()),
-            vld1q_u8(tile.qh[3].as_ptr()),
-        ];
-        let hb = [
-            vld1q_u8(tile.qh[0].as_ptr().add(16)),
-            vld1q_u8(tile.qh[1].as_ptr().add(16)),
-            vld1q_u8(tile.qh[2].as_ptr().add(16)),
-            vld1q_u8(tile.qh[3].as_ptr().add(16)),
-        ];
-        macro_rules! pair_q5_0_neon {
-            ($pair:expr, $s0:expr, $s1:expr) => {{
-                let (da0, da1) = (a.d[$s0], a.d[$s1]);
-                if da0 != 0.0 {
-                    let x0_a = vld1q_s8(a.qs.as_ptr().add($s0 * 32));
-                    let x0_b = vld1q_s8(a.qs.as_ptr().add($s0 * 32 + 16));
-                    let b0 = a.bsums[$s0] * 16;
-                    for r in 0..4 {
-                        let rp = tile.qs[$pair][r].as_ptr();
-                        let q_a = vorrq_u8(vandq_u8(vld1q_u8(rp), m0f), q5_hi_bit_at_4_neon::<$s0>(ha[r], m10));
-                        let q_b = vorrq_u8(vandq_u8(vld1q_u8(rp.add(16)), m0f), q5_hi_bit_at_4_neon::<$s0>(hb[r], m10));
-                        let dot = neon_dot_u8_i8_32(q_a, q_b, x0_a, x0_b);
-                        sum[r] += (f16_to_f32(tile.d_f16[$s0][r]) * da0) * ((dot - b0) as f32);
-                    }
-                }
-                if da1 != 0.0 {
-                    let x1_a = vld1q_s8(a.qs.as_ptr().add($s1 * 32));
-                    let x1_b = vld1q_s8(a.qs.as_ptr().add($s1 * 32 + 16));
-                    let b1 = a.bsums[$s1] * 16;
-                    for r in 0..4 {
-                        let rp = tile.qs[$pair][r].as_ptr();
-                        let q_a = vorrq_u8(vshrq_n_u8::<4>(vld1q_u8(rp)), q5_hi_bit_at_4_neon::<$s1>(ha[r], m10));
-                        let q_b = vorrq_u8(vshrq_n_u8::<4>(vld1q_u8(rp.add(16))), q5_hi_bit_at_4_neon::<$s1>(hb[r], m10));
-                        let dot = neon_dot_u8_i8_32(q_a, q_b, x1_a, x1_b);
-                        sum[r] += (f16_to_f32(tile.d_f16[$s1][r]) * da1) * ((dot - b1) as f32);
-                    }
-                }
-            }};
-        }
-        pair_q5_0_neon!(0, 0, 1);
-        pair_q5_0_neon!(1, 2, 3);
-        pair_q5_0_neon!(2, 4, 5);
-        pair_q5_0_neon!(3, 6, 7);
-    }
-    sum
-}
-
-#[cfg(target_arch = "aarch64")]
-pub(super) unsafe fn gemv_tile4_q5k_neon(tiles: &[Tile4x256Q5K], act: &[Q8KBlock]) -> [f32; 4] {
-    let m0f = vdupq_n_u8(0x0F);
-    let m10 = vdupq_n_u8(0x10);
-    let mut sum = [0.0f32; 4];
-    for (tile, a) in tiles.iter().zip(act.iter()) {
-        if a.d == 0.0 {
-            continue;
-        }
-        let ha = [
-            vld1q_u8(tile.qh[0].as_ptr()),
-            vld1q_u8(tile.qh[1].as_ptr()),
-            vld1q_u8(tile.qh[2].as_ptr()),
-            vld1q_u8(tile.qh[3].as_ptr()),
-        ];
-        let hb = [
-            vld1q_u8(tile.qh[0].as_ptr().add(16)),
-            vld1q_u8(tile.qh[1].as_ptr().add(16)),
-            vld1q_u8(tile.qh[2].as_ptr().add(16)),
-            vld1q_u8(tile.qh[3].as_ptr().add(16)),
-        ];
-        let mut isum = [0i32; 4];
-        let mut bsum = [0i32; 4];
-        macro_rules! pair_q5k_neon {
-            ($pair:expr, $s0:expr, $s1:expr) => {{
-                let x0_a = vld1q_s8(a.qs.as_ptr().add($s0 * 32));
-                let x0_b = vld1q_s8(a.qs.as_ptr().add($s0 * 32 + 16));
-                let x1_a = vld1q_s8(a.qs.as_ptr().add($s1 * 32));
-                let x1_b = vld1q_s8(a.qs.as_ptr().add($s1 * 32 + 16));
-                let (bs0, bs1) = (a.bsums[$s0] as i32, a.bsums[$s1] as i32);
-                for r in 0..4 {
-                    let rp = tile.qs[$pair][r].as_ptr();
-                    let raw_a = vld1q_u8(rp);
-                    let raw_b = vld1q_u8(rp.add(16));
-                    let q0_a = vorrq_u8(vandq_u8(raw_a, m0f), q5_hi_bit_at_4_neon::<$s0>(ha[r], m10));
-                    let q0_b = vorrq_u8(vandq_u8(raw_b, m0f), q5_hi_bit_at_4_neon::<$s0>(hb[r], m10));
-                    let q1_a = vorrq_u8(vshrq_n_u8::<4>(raw_a), q5_hi_bit_at_4_neon::<$s1>(ha[r], m10));
-                    let q1_b = vorrq_u8(vshrq_n_u8::<4>(raw_b), q5_hi_bit_at_4_neon::<$s1>(hb[r], m10));
-                    let d0 = neon_dot_u8_i8_32(q0_a, q0_b, x0_a, x0_b);
-                    let d1 = neon_dot_u8_i8_32(q1_a, q1_b, x1_a, x1_b);
-                    isum[r] += d0 * (tile.sc[$s0][r] as i32) + d1 * (tile.sc[$s1][r] as i32);
-                    bsum[r] += (tile.mn[r][$s0] as i32) * bs0 + (tile.mn[r][$s1] as i32) * bs1;
-                }
-            }};
-        }
-        pair_q5k_neon!(0, 0, 1);
-        pair_q5k_neon!(1, 2, 3);
-        pair_q5k_neon!(2, 4, 5);
-        pair_q5k_neon!(3, 6, 7);
-        for r in 0..4 {
-            let d = f16_to_f32(tile.d_f16[r]) * a.d;
-            let dmin = f16_to_f32(tile.dmin_f16[r]) * a.d;
-            sum[r] += d * (isum[r] as f32) - dmin * (bsum[r] as f32);
-        }
-    }
-    sum
 }

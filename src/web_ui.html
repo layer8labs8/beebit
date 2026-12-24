@@ -1680,6 +1680,12 @@ async function selectModelByName(name) {
       state.lastStats = null;
       updateStatusUI(await r.json());
       closeModelsModal();
+      showNote('');
+    } else {
+      const why = await r.json().catch(() => ({}));
+      const text = `${shortModelName(name)} did not open: ${String((why.error && why.error.message) || r.status).replace(/^Failed to open requested model '.*?': /, '')}`;
+      showNote(text);
+      setHfMsg(text, true);
     }
     await refreshServer();
   } catch (_) {

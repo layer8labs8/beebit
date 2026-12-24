@@ -911,6 +911,10 @@ pub fn list_hf_repo_ggufs(repo_input: &str) -> io::Result<(String, Vec<HfGgufFil
 }
 
 fn https_get_text(url: &str, max_bytes: usize) -> io::Result<String> {
+    https_get_text_raw(url, max_bytes).map_err(|e| io::Error::new(e.kind(), explain_network_error(&e.to_string())))
+}
+
+fn https_get_text_raw(url: &str, max_bytes: usize) -> io::Result<String> {
     #[cfg(windows)]
     {
         let bytes = winhttp_get_bytes(url, max_bytes)?;
@@ -966,7 +970,7 @@ pub fn pull_model_with_progress(
         .map_err(|e| io::Error::new(e.kind(), explain_network_error(&e.to_string())))
 }
 
-/// Adds a plain-language hint to common network failures (WinHTTP error codes on Windows).
+/// Adds a plain-language hint to common network failures (WinHTTP error codes on Windows, `curl` texts elsewhere).
 pub fn explain_network_error(msg: &str) -> String {
     let hint = [
         ("err=12007", "the server name could not be resolved: no internet connection or DNS problem"),
@@ -975,6 +979,15 @@ pub fn explain_network_error(msg: &str) -> String {
         ("err=12002", "the connection timed out: the network is slow or blocked"),
         ("err=12175", "secure (HTTPS) connection failed: check the PC's date and time"),
         ("err=12045", "the server's HTTPS certificate is not trusted: check the PC's date and time"),
+        ("Could not resolve host", "the server name could not be resolved: no internet connection or DNS problem"),
+        ("HTTP 401", "no such model page, or it is private"),
+        ("error: 401", "no such model page, or it is private"),
+        ("HTTP 403", "this model asks for a HuggingFace sign-in, which BeeBit does not do"),
+        ("error: 403", "this model asks for a HuggingFace sign-in, which BeeBit does not do"),
+        ("HTTP 404", "no such page or file: check the name"),
+        ("error: 404", "no such page or file: check the name"),
+        ("HTTP 429", "HuggingFace asks to wait: too many requests, try again in a few minutes"),
+        ("error: 429", "HuggingFace asks to wait: too many requests, try again in a few minutes"),
         ("No space left", "the disk is full: free some space and try again"),
         ("os error 112", "the disk is full: free some space and try again"),
     ]

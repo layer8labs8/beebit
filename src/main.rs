@@ -168,7 +168,7 @@ fn open_gguf_or_die(path: &str) -> GgufFile {
             let msg = e.to_string();
             let why = if msg.contains("magic") {
                 "this file is not a GGUF model (BeeBit runs .gguf files, e.g. from Hugging Face)"
-            } else if msg.contains("fill whole buffer") || msg.contains("unexpected end") || msg.contains("UnexpectedEof") {
+            } else if msg.contains("Truncated") || msg.contains("fill whole buffer") || msg.contains("unexpected end") || msg.contains("UnexpectedEof") {
                 "the file is incomplete or damaged (an interrupted download?). Delete it and download it again"
             } else if msg.contains("os error 2") || msg.contains("os error 3") {
                 "the file does not exist"

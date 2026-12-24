@@ -373,7 +373,7 @@ impl GgufFile {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "Truncated or corrupt GGUF: tensor '{}' exceeds file size ({} bytes)",
+                            "Truncated or corrupt GGUF (an interrupted download?): tensor '{}' exceeds file size ({} bytes)",
                             info.name, file_len
                         ),
                     ));

@@ -403,8 +403,15 @@ impl BpeTokenizer {
                 out.push_str("<｜Assistant｜>");
             }
             ChatTemplateFamily::Qwen3 => {
+                // An earlier reply keeps the empty think block it was written after: the chat so
+                // far is then the same text, and the next question does not read the reply again.
                 for (role, content) in messages {
-                    out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+                    let block = if role == "assistant" && !content.trim_start().starts_with("<think>") {
+                        "<think>\n\n</think>\n\n"
+                    } else {
+                        ""
+                    };
+                    out.push_str(&format!("<|im_start|>{role}\n{block}{content}<|im_end|>\n"));
                 }
                 out.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
             }

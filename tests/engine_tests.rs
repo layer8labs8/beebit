@@ -2612,6 +2612,15 @@ fn test_chat_templates_all_families() {
             formatted.ends_with(must_end),
             "Family {fam:?} output does not end with '{must_end}': {formatted:?}"
         );
+        if fam == ChatTemplateFamily::Qwen3 {
+            // The next question must repeat the chat so far word for word, or the model reads its
+            // own last reply again (minutes after a long one).
+            let turn = |r: &str, c: &str| (r.to_string(), c.to_string());
+            let next = tok.format_chat_messages(arch, &[msgs[0].clone(), turn("assistant", "Hi there."), turn("user", "More")]);
+            assert!(next.starts_with(&format!("{formatted}Hi there.<|im_end|>\n<|im_start|>user\nMore")), "{next:?}");
+            let thought = tok.format_chat_messages(arch, &[msgs[0].clone(), turn("assistant", "<think>\nhm\n</think>\n\nHi"), turn("user", "More")]);
+            assert_eq!(thought.matches("<think>").count(), 2, "a reply with its own thoughts gets no second block: {thought:?}");
+        }
         let _ = std::fs::remove_file(&p);
     }
 }

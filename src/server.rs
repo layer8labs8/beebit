@@ -23,7 +23,7 @@ use crate::radix_kv::RadixKvCache;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::speculative::{can_speculate, step_speculative, DraftModelRunner, SpeculativeStats};
 use crate::threadpool::{SubCorePool, ThermalProfile};
-use crate::tokenizer::{BpeTokenizer, Utf8Stream};
+use crate::tokenizer::{BpeTokenizer, ChatTemplateFamily, Utf8Stream};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, Shutdown, TcpListener, TcpStream};
@@ -2430,7 +2430,9 @@ where
     // Keep the reply too: the next turn repeats it in its prompt. Not when the template will render
     // it differently (a thinking block is left out of the history), which makes the blocks useless.
     let tail = &prompt_ids[prompt_ids.len().saturating_sub(8)..];
-    if !full_text.contains("</think>") && !st.tokenizer.decode(tail).contains("</think>") {
+    let same_again = st.tokenizer.detect_chat_family(&st.engine.cfg.arch) == ChatTemplateFamily::Qwen3
+        || !st.tokenizer.decode(tail).contains("</think>");
+    if same_again && !full_text.contains("</think>") {
         // `pos` tokens were fed to the model; the last sampled one was not.
         let fed = pos.min(history.len());
         st.engine.sync_kv_range_from_gpu(&mut st.kv, prompt_ids.len(), fed);

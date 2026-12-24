@@ -548,35 +548,31 @@ impl BpeTokenizer {
         if let Some(ref spm) = self.spm {
             return self.encode_spm(spm, text);
         }
+        // One pass over the text: only a byte that starts some special token is looked at closer.
+        // A search of the whole rest for every token made a long chat take time by its square.
+        let mut starts = [false; 256];
+        for (pat, _) in &self.special_tokens {
+            if let Some(&b) = pat.as_bytes().first() {
+                starts[b as usize] = true;
+            }
+        }
+        let bytes = text.as_bytes();
+        let special_at = |i: usize| {
+            if !starts[bytes[i] as usize] {
+                return None;
+            }
+            self.special_tokens.iter().find(|(pat, _)| !pat.is_empty() && bytes[i..].starts_with(pat.as_bytes()))
+        };
         let mut out = Vec::new();
         let mut cursor = 0usize;
         while cursor < text.len() {
-            let rest = &text[cursor..];
-            // Check special token at current position
-            let mut matched_special = false;
-            for (pat, id) in &self.special_tokens {
-                if rest.starts_with(pat) {
-                    out.push(*id);
-                    cursor += pat.len();
-                    matched_special = true;
-                    break;
-                }
-            }
-            if matched_special {
+            if let Some((pat, id)) = special_at(cursor) {
+                out.push(*id);
+                cursor += pat.len();
                 continue;
             }
-
-            // Find next special token occurrence to bound ordinary text segment
-            let mut next_special_off = rest.len();
-            for (pat, _) in &self.special_tokens {
-                if let Some(pos) = rest.find(pat.as_str()) {
-                    if pos < next_special_off {
-                        next_special_off = pos;
-                    }
-                }
-            }
-
-            let segment = &rest[..next_special_off];
+            let next = (cursor + 1..text.len()).find(|&i| special_at(i).is_some()).unwrap_or(text.len());
+            let segment = &text[cursor..next];
             let pieces = if matches!(self.pre, PreTokenizer::Gpt4o | PreTokenizer::Tekken) {
                 split_pretokens_o200k(segment, self.pre == PreTokenizer::Gpt4o, self.pre.max_digits())
             } else {
@@ -585,7 +581,7 @@ impl BpeTokenizer {
             for piece in pieces {
                 self.encode_piece(piece, &mut out);
             }
-            cursor += next_special_off;
+            cursor = next;
         }
         out
     }

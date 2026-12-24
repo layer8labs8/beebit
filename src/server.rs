@@ -2119,23 +2119,38 @@ pub(crate) fn prepare_chat_prompt_ids(
 /// them) and returns how many. The excess is rounded up to quarters of the budget: the cut then
 /// stays at the same message for many turns, so the prompt keeps its cached prefix. Dropping only
 /// what is needed would move the cut, and prefill the whole window again, on every turn.
+/// Each message is counted once: counting the whole chat again after every dropped message took
+/// longer than the reply itself after some hundred turns.
 fn drop_oldest_messages(msgs: &mut Vec<(String, String)>, budget: usize, len: impl Fn(&[(String, String)]) -> usize) -> usize {
     let full = len(msgs);
     if full <= budget {
         return 0;
     }
     let step = (budget / 4).max(1);
-    let target = full.saturating_sub((full - budget).div_ceil(step) * step);
+    let mut excess = (full - budget).div_ceil(step) * step;
     let before = msgs.len();
-    while len(msgs) > target {
+    let frame = len(&[]);
+    loop {
+        if excess == 0 {
+            // The parts may add up to a little less than the whole.
+            let now = len(msgs);
+            if now <= budget {
+                break;
+            }
+            excess = now - budget;
+        }
         // Oldest message that may be dropped: not a system prompt and not the latest turn.
         let Some(i) = msgs.iter().enumerate().position(|(i, (role, _))| role != "system" && i + 1 < msgs.len()) else {
             break;
         };
-        msgs.remove(i);
+        let mut drop = |msgs: &mut Vec<(String, String)>| {
+            let one = [msgs.remove(i)];
+            excess = excess.saturating_sub(len(&one).saturating_sub(frame).max(1));
+        };
+        drop(msgs);
         // Do not start the history with an orphan assistant reply.
         while i + 1 < msgs.len() && msgs[i].0 == "assistant" {
-            msgs.remove(i);
+            drop(msgs);
         }
     }
     before - msgs.len()
@@ -3826,6 +3841,25 @@ mod context_tests {
             chat.push(msg("assistant", 40 + turn % 11));
         }
         assert!(trimmed_turns > 40 && moves * 3 <= trimmed_turns, "{moves} cuts in {trimmed_turns} turns");
+    }
+
+    /// The text counted for a cut grows with the chat, not with its square.
+    #[test]
+    fn long_chat_cut_counts_each_message_once() {
+        let mut chat = vec![msg("system", 50)];
+        for _ in 0..500 {
+            chat.push(msg("user", 20));
+            chat.push(msg("assistant", 200));
+        }
+        chat.push(msg("user", 20));
+        let total = len(&chat);
+        let counted = std::cell::Cell::new(0);
+        let dropped = drop_oldest_messages(&mut chat, 1000, |m| {
+            counted.set(counted.get() + len(m));
+            len(m)
+        });
+        assert!(dropped > 900 && len(&chat) <= 1000);
+        assert!(counted.get() <= 3 * total, "{} counted for a chat of {total}", counted.get());
     }
 
     #[test]

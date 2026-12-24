@@ -4414,6 +4414,62 @@ fn test_hf_model_support_marks() {
     );
 }
 
+/// Tekken models (Nemo, Small 3, Ministral 3) name their control tokens `[INST]`, not `<...>`: each
+/// must become its one token. Ministral 3 answered with stray text when they were spelled out.
+#[test]
+fn bracket_control_tokens_are_one_token() {
+    let mut vocab: Vec<(String, i32)> = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "<SPECIAL_20>"]
+        .iter()
+        .map(|t| (t.to_string(), 3))
+        .collect();
+    vocab.extend("[]/INSTHi!YEMPRO_x".chars().map(|c| (c.to_string(), 1)));
+    vocab.push(("[x]".to_string(), 1)); // an ordinary piece is not a tag
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    b.extend(8u64.to_le_bytes());
+    let s = |b: &mut Vec<u8>, t: &str| {
+        b.extend((t.len() as u64).to_le_bytes());
+        b.extend(t.as_bytes());
+    };
+    for (k, v) in [
+        ("general.architecture", "mistral3"),
+        ("tokenizer.ggml.model", "gpt2"),
+        ("tokenizer.ggml.pre", "tekken"),
+        ("tokenizer.chat_template", "{{- '[SYSTEM_PROMPT]' -}}{{- '[INST]' + message['content'] + '[/INST]' }}"),
+    ] {
+        s(&mut b, k);
+        b.extend(8u32.to_le_bytes());
+        s(&mut b, v);
+    }
+    s(&mut b, "tokenizer.ggml.tokens");
+    b.extend(9u32.to_le_bytes());
+    b.extend(8u32.to_le_bytes());
+    b.extend((vocab.len() as u64).to_le_bytes());
+    vocab.iter().for_each(|(t, _)| s(&mut b, t));
+    s(&mut b, "tokenizer.ggml.token_type");
+    b.extend(9u32.to_le_bytes());
+    b.extend(5u32.to_le_bytes());
+    b.extend((vocab.len() as u64).to_le_bytes());
+    vocab.iter().for_each(|(_, t)| b.extend(t.to_le_bytes()));
+    s(&mut b, "tokenizer.ggml.merges");
+    b.extend(9u32.to_le_bytes());
+    b.extend(8u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    s(&mut b, "tokenizer.ggml.bos_token_id");
+    b.extend(4u32.to_le_bytes());
+    b.extend(1u32.to_le_bytes());
+    let p = std::env::temp_dir().join(format!("beebit_bracket_{}.gguf", std::process::id()));
+    std::fs::write(&p, &b).unwrap();
+    let tok = BpeTokenizer::from_gguf(&GgufFile::open(&p).unwrap()).unwrap();
+    let _ = std::fs::remove_file(&p);
+    let id = |t: &str| vocab.iter().position(|(v, _)| v == t).unwrap() as u32;
+    let msg = |r: &str, t: &str| (r.to_string(), t.to_string());
+    let text = tok.format_chat_messages("mistral3", &[msg("system", "x"), msg("user", "Hi!")]);
+    let want = [1, 5, id("x"), 6, 3, id("H"), id("i"), id("!"), 4];
+    assert_eq!(tok.encode(&text), want, "{text}");
+}
+
 /// YaRN RoPE (Ministral 3: factor 16, original context 16384, base 1e6, log multiplier 1) against
 /// values from a float32 port of ggml's `rope_yarn`; query temperature is 1.0 below 16384.
 #[test]

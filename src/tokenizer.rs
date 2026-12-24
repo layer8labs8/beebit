@@ -203,7 +203,8 @@ impl BpeTokenizer {
             for (id, &t) in types.iter().enumerate() {
                 if (t == 3 || t == 4) && id < id_to_token.len() {
                     let s = &id_to_token[id];
-                    if s.starts_with('<') && s.ends_with('>') && s.len() >= 3 {
+                    // Control tokens (3) have any shape: Mistral's are `[INST]`, `[SYSTEM_PROMPT]`, ...
+                    if s.len() >= 3 && (t == 3 || (s.starts_with('<') && s.ends_with('>'))) {
                         let pair = (s.clone(), id as u32);
                         if !special_tokens.contains(&pair) {
                             special_tokens.push(pair);

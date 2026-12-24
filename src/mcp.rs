@@ -848,7 +848,7 @@ fn run_mcp_generation(
         "CPU Scalar".to_string()
     };
     let stats = format!(
-        "[beebit] model={} | arch={} | backend={} | mode={} | prompt_tokens={} (cached={}) | completion_tokens={} | ttft={:.1} ms | speed={:.2} tok/s | layer_ram={:.1} MiB",
+        "[beebit] model={} | arch={} | backend={} | mode={} | prompt_tokens={} (cached={}) | completion_tokens={} | ttft={:.1} ms | speed={:.2} tok/s | layer_ram={:.1} MiB{}",
         st.model_name,
         st.engine.cfg.arch,
         backend,
@@ -858,7 +858,8 @@ fn run_mcp_generation(
         res.completion_tokens,
         res.ttft_ms,
         res.tok_s,
-        st.engine.resident_layer_bytes as f64 / (1024.0 * 1024.0)
+        st.engine.resident_layer_bytes as f64 / (1024.0 * 1024.0),
+        if res.complete { "" } else { " | the reply was cut at the token limit or the end of the context" }
     );
     Ok((res.text, stats))
 }

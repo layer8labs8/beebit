@@ -1998,6 +1998,8 @@ pub(crate) struct GenResult {
     pub tok_s: f64,
     pub rss_mb: f64,
     pub spec_stats: SpeculativeStats,
+    /// The model ended the reply itself, or a stop sequence did.
+    pub complete: bool,
 }
 
 pub(crate) fn prepare_prompt_ids(
@@ -2237,6 +2239,7 @@ where
     let mut pos = prompt_ids.len();
     let mut generated = 0usize;
     let mut stopped_by_seq = false;
+    let mut complete = false;
 
     let new_prompt_tokens = prompt_ids.len().saturating_sub(cached).max(1);
     let pp_tok_s = if ttft_ms > 0.0 {
@@ -2266,6 +2269,7 @@ where
                     tok_s: 0.0,
                     rss_mb,
                     spec_stats: SpeculativeStats::default(),
+                    complete: true,
                 });
             }
             on_piece(&piece)?;
@@ -2283,6 +2287,7 @@ where
             tok_s: 0.0,
             rss_mb,
             spec_stats: SpeculativeStats::default(),
+            complete: true,
         });
     }
 
@@ -2314,6 +2319,7 @@ where
                 decode_runs += 1;
                 next_tok = tok;
                 if st.tokenizer.is_stop_token(tok) {
+                    complete = true;
                     hit_stop = true;
                     break;
                 }
@@ -2367,6 +2373,7 @@ where
             generated += 1;
             decode_runs += 1;
             if st.tokenizer.is_stop_token(tok) {
+                complete = true;
                 break;
             }
             let piece = utf8_stream.push_tokens(&st.tokenizer, &[tok]);
@@ -2432,6 +2439,7 @@ where
         tok_s,
         rss_mb: rss_mb_end,
         spec_stats,
+        complete: complete || stopped_by_seq,
     })
 }
 
@@ -2578,7 +2586,7 @@ fn handle_openai_chat(
     if !tools.is_empty() || json_mode.is_some() {
         // Tool calls and JSON output are only known once the whole reply exists.
         let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
-        let finish = finish_reason(&res, max_t);
+        let finish = finish_reason(&res);
         let reply = shape_reply(&res.text, &tools, json_mode.is_some());
         let (finish, msg_fields) = if reply.tool_calls.is_empty() {
             (finish, format!("\"content\":\"{}\"", json_escape(&reply.content)))
@@ -2627,7 +2635,7 @@ fn handle_openai_chat(
             stream.write_all(chunk.as_bytes())?;
             stream.flush()
         })?;
-        let finish = finish_reason(&res, max_t);
+        let finish = finish_reason(&res);
         let final_chunk = format!(
             "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}],\"beebit_stats\":{{\"tok_s\":{:.2},\"pp_tok_s\":{:.2},\"ttft_ms\":{:.2},\"rss_mb\":{:.1},\"cached_tokens\":{},\"prompt_tokens\":{},\"completion_tokens\":{},\"tok_per_step\":{:.2}}}}}\n\ndata: [DONE]\n\n",
             json_escape(&model_name),
@@ -2644,7 +2652,7 @@ fn handle_openai_chat(
         stream.flush()
     } else {
         let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
-        let finish = finish_reason(&res, max_t);
+        let finish = finish_reason(&res);
         let json = format!(
             "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{finish}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"beebit_stats\":{{\"tok_s\":{:.2},\"pp_tok_s\":{:.2},\"ttft_ms\":{:.2},\"rss_mb\":{:.1},\"cached_tokens\":{},\"tok_per_step\":{:.2}}}}}",
             json_escape(&model_name),
@@ -2712,7 +2720,7 @@ fn handle_openai_completion(
             stream.write_all(chunk.as_bytes())?;
             stream.flush()
         })?;
-        let finish = finish_reason(&res, max_t);
+        let finish = finish_reason(&res);
         let tail = format!(
             "data: {{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{now},\"model\":\"{model}\",\"choices\":[{{\"text\":\"\",\"index\":0,\"finish_reason\":\"{finish}\"}}],\"usage\":{}}}\n\ndata: [DONE]\n\n",
             usage(&res)
@@ -2721,7 +2729,7 @@ fn handle_openai_completion(
         return stream.flush();
     }
     let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
-    let finish = finish_reason(&res, max_t);
+    let finish = finish_reason(&res);
     let json = format!(
         "{{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{now},\"model\":\"{model}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"finish_reason\":\"{finish}\"}}],\"usage\":{},\"beebit_stats\":{{\"tok_s\":{:.2},\"ttft_ms\":{:.2},\"cached_tokens\":{}}}}}",
         json_escape(&res.text),
@@ -2733,12 +2741,13 @@ fn handle_openai_completion(
     write_response(stream, "200 OK", "application/json", &json, cors_origin)
 }
 
-/// OpenAI `finish_reason` / Ollama `done_reason`: "length" when generation hit the token limit.
-fn finish_reason(res: &GenResult, max_t: usize) -> &'static str {
-    if max_t > 0 && res.completion_tokens >= max_t {
-        "length"
-    } else {
+/// OpenAI `finish_reason` / Ollama `done_reason`: "length" when the reply was cut at the token limit
+/// or at the end of the context.
+fn finish_reason(res: &GenResult) -> &'static str {
+    if res.complete {
         "stop"
+    } else {
+        "length"
     }
 }
 
@@ -2788,7 +2797,7 @@ fn handle_ollama_chat(
     if !tools.is_empty() || json_mode.is_some() {
         // Tool calls and JSON output are only known once the whole reply exists.
         let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
-        let finish = finish_reason(&res, max_t);
+        let finish = finish_reason(&res);
         let reply = shape_reply(&res.text, &tools, json_mode.is_some());
         let calls = if reply.tool_calls.is_empty() {
             String::new()
@@ -2825,7 +2834,7 @@ fn handle_ollama_chat(
             stream.write_all(line.as_bytes())?;
             stream.flush()
         })?;
-        let finish = finish_reason(&res, max_t);
+        let finish = finish_reason(&res);
         let end = format!(
             "{{\"model\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"\"}},\"done\":true,\"done_reason\":\"{finish}\",\"eval_count\":{},\"prompt_eval_count\":{},\"beebit_cached_tokens\":{},\"beebit_tok_s\":{:.2}}}\n",
             json_escape(&model_name),
@@ -2838,7 +2847,7 @@ fn handle_ollama_chat(
         stream.flush()
     } else {
         let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
-        let finish = finish_reason(&res, max_t);
+        let finish = finish_reason(&res);
         let json = format!(
             "{{\"model\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"done\":true,\"done_reason\":\"{finish}\",\"eval_count\":{},\"prompt_eval_count\":{},\"beebit_cached_tokens\":{},\"beebit_tok_s\":{:.2}}}",
             json_escape(&model_name),
@@ -2905,7 +2914,7 @@ fn handle_ollama_generate(
     if json_mode.is_some() {
         // JSON output is cleaned up once the whole reply exists.
         let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
-        let finish = finish_reason(&res, max_t);
+        let finish = finish_reason(&res);
         let text = extract_json_reply(&res.text).unwrap_or(res.text);
         let model = json_escape(&model_name);
         let stats = format!(
@@ -2939,7 +2948,7 @@ fn handle_ollama_generate(
             stream.write_all(line.as_bytes())?;
             stream.flush()
         })?;
-        let finish = finish_reason(&res, max_t);
+        let finish = finish_reason(&res);
         let end = format!(
             "{{\"model\":\"{}\",\"response\":\"\",\"done\":true,\"done_reason\":\"{finish}\",\"eval_count\":{},\"beebit_cached_tokens\":{},\"beebit_tok_s\":{:.2}}}\n",
             json_escape(&model_name),
@@ -2951,7 +2960,7 @@ fn handle_ollama_generate(
         stream.flush()
     } else {
         let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
-        let finish = finish_reason(&res, max_t);
+        let finish = finish_reason(&res);
         let json = format!(
             "{{\"model\":\"{}\",\"response\":\"{}\",\"done\":true,\"done_reason\":\"{finish}\",\"eval_count\":{},\"beebit_cached_tokens\":{},\"beebit_tok_s\":{:.2}}}",
             json_escape(&model_name),

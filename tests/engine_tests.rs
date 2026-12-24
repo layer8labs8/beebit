@@ -2397,6 +2397,15 @@ fn test_adversarial_corrupt_gguf_and_server_resilience() {
     let r_bad = send_http(&post_req("/v1/chat/completions", "{broken json!!"));
     assert!(r_bad.starts_with("HTTP/1.1 400"), "Expected 400 on bad JSON, got: {r_bad}");
 
+    // (a2) A reply that meets the end of the context was cut, it did not end by itself.
+    for (path, body) in [
+        ("/api/generate", r#"{"prompt":"hi","raw":true,"stream":false,"options":{"temperature":0,"num_predict":1000}}"#),
+        ("/v1/completions", r#"{"prompt":"hi","temperature":0,"max_tokens":1000}"#),
+    ] {
+        let r = send_http(&post_req(path, body));
+        assert!(r.contains(r#"_reason":"length""#), "{path}: {r}");
+    }
+
     // (b) Prompt exceeding max_seq_len (32) -> 400 Bad Request, server lives!
     let huge_prompt = "a b c d e f g h i j k l m n o p q r s t u v w x y z 1 2 3 4 5 6 7 8 9 0";
     let body_over = format!(

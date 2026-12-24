@@ -1293,6 +1293,7 @@ function formatStatsLine(s) {
   if (s.tok_s > 0) parts.push(`${s.tok_s.toFixed(1)} tok/s`);
   if (s.ttft_ms > 0) parts.push(`started in ${(s.ttft_ms / 1000).toFixed(1)} s`);
   if (s.rss_mb > 0) parts.push(`${fmtMem(s.rss_mb)} RAM`);
+  if (s.cut) parts.push(s.cut === 'limit' ? 'cut: max tokens reached' : 'cut: context is full');
   const tip = [];
   if (s.tok_s > 0) tip.push(`writing speed: ${s.tok_s.toFixed(1)} tokens/s`);
   if (s.ttft_ms > 0) tip.push(`time to first word: ${Math.round(s.ttft_ms)} ms`);
@@ -2266,6 +2267,9 @@ async function runReply(chat, old) {
               metaWrap.textContent = `${streamedTokens} tok · ~${liveRate.toFixed(1)} tok/s`;
             }
             if (obj.beebit_stats) {
+              if (obj.choices && obj.choices[0] && obj.choices[0].finish_reason === 'length') {
+                obj.beebit_stats.cut = obj.beebit_stats.completion_tokens >= reqBody.max_tokens ? 'limit' : 'context';
+              }
               assistantMsg.stats = obj.beebit_stats;
               state.lastStats = obj.beebit_stats;
               metaWrap.innerHTML = formatStatsLine(obj.beebit_stats);

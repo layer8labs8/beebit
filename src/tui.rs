@@ -957,6 +957,10 @@ pub fn run_tui(cfg: TuiConfig) -> io::Result<()> {
                     res.cached_tokens,
                 );
                 writeln!(out, "  {FG_DIM}{stats_line}{RESET}\n")?;
+                if !res.complete {
+                    let why = if res.completion_tokens >= max_tokens { "the token limit" } else { "the end of the context" };
+                    writeln!(out, "  {FG_AMBER}reply cut at {why}{RESET}\n")?;
+                }
                 out.flush()?;
                 history.push(("assistant".to_string(), res.text));
             }

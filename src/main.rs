@@ -1247,6 +1247,9 @@ fn run_generation_turn(
     let tg_secs = t_tg.elapsed().as_secs_f64();
 
     println!();
+    if generated < n_predict && pos + 1 >= ctx_len {
+        eprintln!("[BeeBit] The reply was cut: the context of {ctx_len} tokens is full. Pass a larger -c.");
+    }
     let cache_note = if cached_tokens > 0 {
         format!(" | RadixKV HIT: {cached_tokens}/{} tok ({disk_hits} SSD blks)", prompt_tokens.len())
     } else {

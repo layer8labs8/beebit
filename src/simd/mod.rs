@@ -6,7 +6,7 @@
 //! a kernel next to each other; `lanes` has the weight order some x86 kernels share, `arm` the ARM ones.
 
 use crate::gguf::{dequantize_row_slice, f16_to_f32, f32_to_f16, unpack_q4k_scales, GgmlType};
-use crate::iq_fast::{gemv_iq2u_scalar, gemv_iq3u_scalar, Tile4x256IQ2U, Tile4x256IQ3U};
+use crate::iq_fast::{gemv_iq2u_scalar, gemv_iq3u_scalar, Tile4x256IQ1U, Tile4x256IQ2U, Tile4x256IQ3U};
 use crate::memory::AlignedBytes;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;

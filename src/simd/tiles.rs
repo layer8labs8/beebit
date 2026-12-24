@@ -61,8 +61,8 @@ pub struct Tile4x256Q3K {
 }
 
 /// Native exact-repack 4-row x 256-col GGUF `IQ2_XXS` (`F = 0`, `N = 64`), `IQ2_XS` (`F = 1`,
-/// `N = 72`) or `IQ2_S` (`F = 2`, `N = 80`) super-tile: per row the block bytes after `d`,
-/// unchanged. `w = d * (2s + 1) / 8 * grid * sign`, one scale per 16 values.
+/// `N = 72`), `IQ2_S` (`F = 2`, `N = 80`), `IQ1_S` (`F = 3`, `N = 48`) or `IQ1_M` (`F = 4`, `N = 56`) super-tile:
+/// per row the block bytes after `d` (`IQ1_M`: the whole block, `d` is spread over it), unchanged. `w = d * (2s + 1) / 8 * grid * sign`, one scale per 16 values.
 #[repr(C, align(32))]
 #[derive(Clone, Copy)]
 pub struct Tile4x256IQ2<const F: u8, const N: usize> {
@@ -79,13 +79,15 @@ pub(super) fn iq4_pack_sub_block(src: &[u8], out: &mut [u8], half: usize) {
     }
 }
 
-pub(super) fn is_iq23(t: GgmlType) -> bool {
-    matches!(t, GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S)
+/// Whether the type stores codebook indices.
+pub(super) fn is_iq123(t: GgmlType) -> bool {
+    matches!(t, GgmlType::IQ1S | GgmlType::IQ1M | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ3XXS | GgmlType::IQ3S)
 }
 
-/// Bytes of an unpacked 4 x 256 tile of an `IQ2`/`IQ3` type, 0 for other types.
+/// Bytes of an unpacked 4 x 256 tile of an `IQ1`/`IQ2`/`IQ3` type, 0 for other types.
 pub fn iq_unpacked_tile_bytes(t: GgmlType) -> usize {
     match t {
+        GgmlType::IQ1S | GgmlType::IQ1M => std::mem::size_of::<Tile4x256IQ1U>(),
         GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S => std::mem::size_of::<Tile4x256IQ2U>(),
         GgmlType::IQ3XXS | GgmlType::IQ3S => std::mem::size_of::<Tile4x256IQ3U<true>>(),
         _ => 0,
@@ -94,8 +96,8 @@ pub fn iq_unpacked_tile_bytes(t: GgmlType) -> usize {
 
 pub(super) static IQ_UNPACK: AtomicU8 = AtomicU8::new(1);
 
-/// Chooses the layout of `IQ2`/`IQ3` matrices built from now on: unpacked (default, about twice
-/// the decode speed, 13-56% more RAM) or packed as in the file. Both give the same output bits.
+/// Chooses the layout of `IQ1`/`IQ2`/`IQ3` matrices built from now on: unpacked (default, about twice
+/// the decode speed, 13-56% more RAM, `IQ1` 86-108%) or packed as in the file. Both give the same output bits.
 pub fn set_iq_unpack(on: bool) {
     IQ_UNPACK.store(on as u8, Ordering::Relaxed);
 }
@@ -113,6 +115,12 @@ pub type Tile4x256IQ2XS = Tile4x256IQ2<1, 72>;
 
 /// `IQ2_S` tile.
 pub type Tile4x256IQ2S = Tile4x256IQ2<2, 80>;
+
+/// `IQ1_S` tile.
+pub type Tile4x256IQ1S = Tile4x256IQ2<3, 48>;
+
+/// `IQ1_M` tile.
+pub type Tile4x256IQ1M = Tile4x256IQ2<4, 56>;
 
 /// Native exact-repack 4-row x 256-col GGUF `IQ3_XXS` (`S = false`) or `IQ3_S` (`S = true`)
 /// super-tile (480 bytes). Per row and 32-value sub-block `ib`: 8 grid indices (`IQ3_S` adds bit

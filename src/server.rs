@@ -1111,8 +1111,8 @@ fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option
                 "{{\"families\":[{}],\"unsupported\":\"{}\",\"formats\":\"{}\",\"formats_unsupported\":\"{}\"}}",
                 fams.join(","),
                 json_escape(UNSUPPORTED_FAMILIES),
-                "Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K - Q6_K, IQ2_XXS - IQ4_XS, IQ4_NL, F16, BF16, F32, I2_S",
-                "IQ1_S, IQ1_M, TQ1_0, TQ2_0, MXFP4, Q4_0_4_4/4_8/8_8, split files (-00001-of-...)"
+                "Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K - Q6_K, IQ1_S - IQ4_XS, IQ4_NL, F16, BF16, F32, I2_S",
+                "TQ1_0, TQ2_0, MXFP4, Q4_0_4_4/4_8/8_8, split files (-00001-of-...)"
             );
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }

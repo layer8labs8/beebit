@@ -696,7 +696,7 @@ fn ram_budget(ram_budget_mb: Option<usize>) -> Option<u64> {
     }
 }
 
-/// Bytes the weights take in RAM, with the `IQ2`/`IQ3` ones unpacked or as they are in the file.
+/// Bytes the weights take in RAM, with the `IQ1`/`IQ2`/`IQ3` ones unpacked or as they are in the file.
 fn resident_bytes(gguf: &GgufFile, unpacked: bool) -> u64 {
     gguf.tensors
         .values()
@@ -737,7 +737,7 @@ fn auto_context_fits_beside_the_weights() {
     assert_eq!(auto_context(100 * GB, 100 << 10, 1024), 1024);
 }
 
-/// Whether the `IQ2`/`IQ3` weights can be kept unpacked (see [`crate::simd::set_iq_unpack`]): the
+/// Whether the `IQ1`/`IQ2`/`IQ3` weights can be kept unpacked (see [`crate::simd::set_iq_unpack`]): the
 /// model, its KV cache and the unpacked growth must fit the RAM budget. `BEEBIT_IQ_PACKED=1` keeps
 /// the packed layout.
 fn iq_unpack_fits(gguf: &GgufFile, kv_bytes: u64, ram_budget_mb: Option<usize>) -> bool {

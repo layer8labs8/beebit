@@ -1,6 +1,7 @@
-//! `IQ2`, `IQ3` and `IQ4` kernels.
+//! `IQ1`, `IQ2`, `IQ3` and `IQ4` kernels.
 
 use super::*;
+use crate::gguf::{iq1_index, iq1_scales};
 
 /// Scalar reference for [`gemv_tile4_iq4nl`] (same integer math, same float order).
 pub fn gemv_tile4_iq4nl_scalar(tiles: &[Tile4x256IQ4NL], act: &[Q8_0SuperBlock]) -> [f32; 4] {
@@ -175,6 +176,19 @@ pub(super) fn iq2_parts<const F: u8, const N: usize>(t: &Tile4x256IQ2<F, N>, r: 
             }
             sc = [2 * (b[64 + ib] & 15) + 1, 2 * (b[64 + ib] >> 4) + 1];
         }
+        3 | 4 => {
+            const ONES: u64 = 0x0101_0101_0101_0101;
+            // One byte 0 or 1 per bit.
+            let spread = |m: u8| (((ONES * m as u64) & 0x8040_2010_0804_0201) + 0x7f * ONES) >> 7 & ONES;
+            for l in 0..4 {
+                let (plus, minus, down) = iq1_bits::<F>(b, ib, l);
+                // 9/8 or 7/8 away from zero, 1/8 at zero.
+                let (far, near) = if down { (minus, plus) } else { (plus, minus) };
+                g[l] = ONES + 8 * spread(far) + 6 * spread(near);
+                mask |= (if down { !plus } else { minus } as u32) << (8 * l);
+            }
+            sc = iq1_odd_scales::<F>(b, ib);
+        }
         _ => {
             for l in 0..4 {
                 let idx = b[ib * 4 + l] as usize | ((((b[64 + ib] >> (2 * l)) & 3) as usize) << 8);
@@ -186,6 +200,21 @@ pub(super) fn iq2_parts<const F: u8, const N: usize>(t: &Tile4x256IQ2<F, N>, r: 
         }
     }
     (g, mask, sc)
+}
+
+/// Values `8l .. 8l + 8` of sub-block `ib` of an `IQ1_S` (`F = 3`) or `IQ1_M` (`F = 4`) row: which are 1, which
+/// are -1, and whether 1/8 is subtracted from all of them instead of added.
+#[inline(always)]
+fn iq1_bits<const F: u8>(b: &[u8], ib: usize, l: usize) -> (u8, u8, bool) {
+    let i = if F == 4 { iq1_index::<true>(b, ib, l) } else { iq1_index::<false>(b, ib, l) };
+    let [plus, minus] = crate::iq_tables::IQ1_BITS[i & 2047];
+    (plus, minus, i >> 11 != 0)
+}
+
+#[inline(always)]
+fn iq1_odd_scales<const F: u8>(b: &[u8], ib: usize) -> [u8; 2] {
+    let s = if F == 4 { iq1_scales::<true>(b, ib) } else { iq1_scales::<false>(b, ib) };
+    [2 * s[0] + 1, 2 * s[1] + 1]
 }
 
 /// Scalar reference for [`gemv_tile4_iq2`] (same integer math, same float order).
@@ -263,12 +292,12 @@ unsafe fn kq_scale_for_chunk(dup: &(__m256i, __m256i), c: usize) -> __m256i {
 }
 
 /// i16 scales of row `r` of an `IQ2_XS`/`IQ2_S` tile as in [`kq_scales_dup`] (value `2s + 1`
-/// for each 16-value half, in order). Unused for `IQ2_XXS` (one scale per 32 values).
+/// for each 16-value half, in order). Unused for `IQ2_XXS` (one scale per 32 values) and `IQ1`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
 pub(super) unsafe fn iq2_scales_dup<const F: u8, const N: usize>(t: &Tile4x256IQ2<F, N>, r: usize) -> (__m256i, __m256i) {
-    if F == 0 {
+    if matches!(F, 0 | 3 | 4) {
         return (_mm256_setzero_si256(), _mm256_setzero_si256());
     }
     let off = if F == 1 { 64 } else { 72 };
@@ -309,6 +338,30 @@ pub(super) unsafe fn iq2_decode<const F: u8, const N: usize>(
             let gv = _mm256_setr_epi64x(g(v0), g(v1), g(v2), g(v3));
             let neg = _mm256_setr_epi64x(k(v0), k(v1), k(v2), k(v3));
             (gv, _mm256_or_si256(neg, one), kq_scale_for_chunk(dup, ib))
+        }
+        3 | 4 => {
+            // The fields of `iq1_index` and `iq1_scales`, read at once.
+            let q = (p.add(4 * ib) as *const u32).read_unaligned() as usize;
+            let h = (p.add(32 + 2 * ib) as *const u16).read_unaligned();
+            let step = if F == 4 { 4 } else { 3 };
+            let g = |l: usize| {
+                let i = (q >> (8 * l)) & 255 | (h as usize >> (step * l) & 7) << 8;
+                *crate::iq_tables::IQ1_EIGHTHS.get_unchecked(i) as i64
+            };
+            let up = _mm256_setr_epi64x(g(0), g(1), g(2), g(3));
+            let odd = |s: u16| _mm_set1_epi16((2 * (s & 7) + 1) as i16);
+            // Where 1/8 is subtracted, not added: 2 eighths less.
+            let (down, sc) = if F == 4 {
+                let bit = _mm256_setr_epi64x(0x0008_0008_0008_0008, 0x0080_0080_0080_0080, 0x0800_0800_0800_0800, 0x8000_8000_8000_8000u64 as i64);
+                let set = _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_set1_epi16(h as i16), bit), bit);
+                let s = (p.add(48 + ib / 2 * 2) as *const u16).read_unaligned() >> (6 * (ib % 2));
+                (_mm256_and_si256(set, _mm256_set1_epi8(2)), _mm256_set_m128i(odd(s >> 3), odd(s)))
+            } else {
+                (_mm256_set1_epi8((h >> 15 << 1) as i8), _mm256_broadcastsi128_si256(odd(h >> 12)))
+            };
+            // No value is 0, so each is its own sign for `sign_epi8`.
+            let w = _mm256_sub_epi8(up, down);
+            (_mm256_abs_epi8(w), w, sc)
         }
         _ => {
             let lo = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((p.add(ib * 4) as *const i32).read_unaligned()));
@@ -514,18 +567,25 @@ pub(super) unsafe fn iq3_decode<const S: bool>(t: &Tile4x256IQ3<S>, r: usize, ib
     (g, iq_sign_pm1(t.signs[r][ib]), _mm256_set1_epi16(t.sc[r][ib] as i16))
 }
 
-/// i8 lanes `-1` where bit `v` of `mask` is set, `+1` elsewhere.
+/// i8 lanes `-1` where bit `v` of `mask` is set, 0 elsewhere.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-pub(super) unsafe fn iq_sign_pm1(mask: u32) -> __m256i {
+pub(super) unsafe fn iq_mask32(mask: u32) -> __m256i {
     let m = _mm256_set1_epi32(mask as i32);
     let shuf = _mm256_setr_epi8(
         0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
     );
     let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
-    let neg = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(m, shuf), bits), bits);
-    _mm256_or_si256(neg, _mm256_set1_epi8(1))
+    _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(m, shuf), bits), bits)
+}
+
+/// i8 lanes `-1` where bit `v` of `mask` is set, `+1` elsewhere.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(super) unsafe fn iq_sign_pm1(mask: u32) -> __m256i {
+    _mm256_or_si256(iq_mask32(mask), _mm256_set1_epi8(1))
 }
 
 #[cfg(target_arch = "x86_64")]

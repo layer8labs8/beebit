@@ -59,8 +59,8 @@ Names for `beebit pull`, checked with SHA-256 after the download:
 
 - **Dense families:** Qwen 2.5, Qwen3 (0.6B to 32B), Qwen3.5 (0.8B to 27B), Qwen3.8-27B, Ornith 1.5 9B, DeepSeek-R1-Distill, Llama 3.x, Gemma 3, Gemma 4 (E2B to 12B), Mistral 7B / Nemo / Small 3, Ministral 3, Phi-4-mini, BitNet b1.58.
 - **Mixture-of-experts:** Qwen3-30B-A3B, Qwen3.5-35B-A3B, Qwen3.6-35B-A3B, Ornith 1.5 35B-A3B, Gemma 4 26B-A4B, Qwen1.5-MoE-A2.7B.
-- **Formats in their original bits:** `Q2_K`, `Q3_K`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q5_1`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ2_XXS` to `IQ4_XS`, `IQ4_NL`, `I2_S`, and files that mix them. `F16`, `BF16` and `F32` are packed to 8 bits when loaded.
-- **Not supported yet:** Gemma 2, Phi-3, DeepSeek V2/V3, gpt-oss, Qwen4, Mamba, RWKV, vision files, GGUF files split into parts, `IQ1`, `TQ1_0`, `TQ2_0`.
+- **Formats in their original bits:** `Q2_K`, `Q3_K`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q5_1`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ1_S` to `IQ4_XS`, `IQ4_NL`, `I2_S`, and files that mix them. `F16`, `BF16` and `F32` are packed to 8 bits when loaded.
+- **Not supported yet:** Gemma 2, Phi-3, DeepSeek V2/V3, gpt-oss, Qwen4, Mamba, RWKV, vision files, GGUF files split into parts, `TQ1_0`, `TQ2_0`.
 
 **Where models are kept.** Downloads go to `~/.beebit/models` (`C:\Users\<you>\.beebit\models` on Windows). If there is a `models`
 folder next to the program, for example on a USB stick, that one is used. BeeBit looks for a model in this order: the given path,

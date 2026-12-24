@@ -1,4 +1,4 @@
-//! `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S` and the `IQ2` weights keep their GGUF bits and scales and take `Q8_K` activations, as
+//! `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, the `IQ2` and the `IQ1` weights keep their GGUF bits and scales and take `Q8_K` activations, as
 //! llama.cpp does. Checked against an f64 reference, scalar against SIMD, and batch against decode.
 
 use beebit::gguf::{dequantize_row_slice, f16_to_f32, f32_to_f16, GgmlType};
@@ -33,9 +33,14 @@ fn rows_raw(dtype: GgmlType, rows: usize, cols: usize) -> Vec<u8> {
         let d = f32_to_f16(0.002 + (i % 13) as f32 * 0.0005).to_le_bytes();
         if matches!(
             dtype,
-            GgmlType::IQ4XS | GgmlType::IQ3XXS | GgmlType::IQ3S | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S
+            GgmlType::IQ4XS | GgmlType::IQ3XXS | GgmlType::IQ3S | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S
         ) {
             blk[0..2].copy_from_slice(&d);
+        } else if dtype == GgmlType::IQ1M {
+            // Four bits of `d` at the top of each scale word.
+            for k in 0..4 {
+                blk[49 + 2 * k] = blk[49 + 2 * k] & 15 | (u16::from_le_bytes(d) >> (4 * k) & 15) as u8 * 16;
+            }
         } else if dtype == GgmlType::Q3K {
             blk[108..110].copy_from_slice(&d);
         } else if dtype == GgmlType::Q6K {
@@ -58,6 +63,8 @@ fn check(dtype: GgmlType) {
     let (rows, cols) = (8usize, 768usize);
     let raw = rows_raw(dtype, rows, cols);
     let packed = match dtype {
+        GgmlType::IQ1S => TiledMatrix::pack_iq2_tiles_from_raw::<3, 48>(&raw, rows, cols),
+        GgmlType::IQ1M => TiledMatrix::pack_iq2_tiles_from_raw::<4, 56>(&raw, rows, cols),
         GgmlType::IQ2XXS => TiledMatrix::pack_iq2_tiles_from_raw::<0, 64>(&raw, rows, cols),
         GgmlType::IQ2XS => TiledMatrix::pack_iq2_tiles_from_raw::<1, 72>(&raw, rows, cols),
         GgmlType::IQ2S => TiledMatrix::pack_iq2_tiles_from_raw::<2, 80>(&raw, rows, cols),
@@ -66,8 +73,10 @@ fn check(dtype: GgmlType) {
         _ => TiledMatrix::from_gguf_raw(&raw, dtype, rows, cols, false),
     };
     let want = check_matrix(&packed, dtype, &raw);
-    // The unpacked `IQ2`/`IQ3` layout must give the same output bits.
+    // The unpacked `IQ1`/`IQ2`/`IQ3` layout must give the same output bits.
     let unpacked = match dtype {
+        GgmlType::IQ1S => TiledMatrix::unpack_iq1_from_raw::<false>(&raw, rows, cols),
+        GgmlType::IQ1M => TiledMatrix::unpack_iq1_from_raw::<true>(&raw, rows, cols),
         GgmlType::IQ2XXS => TiledMatrix::unpack_iq2_from_raw::<0>(&raw, rows, cols),
         GgmlType::IQ2XS => TiledMatrix::unpack_iq2_from_raw::<1>(&raw, rows, cols),
         GgmlType::IQ2S => TiledMatrix::unpack_iq2_from_raw::<2>(&raw, rows, cols),
@@ -169,18 +178,80 @@ fn iq2_s_exact() {
     check(GgmlType::IQ2S);
 }
 
+#[test]
+fn iq1_s_exact() {
+    let _simd = SIMD.read().unwrap_or_else(|e| e.into_inner());
+    check(GgmlType::IQ1S);
+}
+
+#[test]
+fn iq1_m_exact() {
+    let _simd = SIMD.read().unwrap_or_else(|e| e.into_inner());
+    check(GgmlType::IQ1M);
+}
+
+/// Number, values and bytes per block of every format, as in llama.cpp (package `gguf`, `GGML_QUANT_SIZES`).
+#[test]
+fn format_numbers_are_those_of_llama_cpp() {
+    let table = [
+        (0, 1, 4), (1, 1, 2), (2, 32, 18), (3, 32, 20), (6, 32, 22), (7, 32, 24), (8, 32, 34), (10, 256, 84), (11, 256, 110),
+        (12, 256, 144), (13, 256, 176), (14, 256, 210), (15, 256, 292), (16, 256, 66), (17, 256, 74), (18, 256, 98), (19, 256, 50),
+        (20, 32, 18), (21, 256, 110), (22, 256, 82), (23, 256, 136), (29, 256, 56), (30, 1, 2),
+    ];
+    for (id, values, size) in table {
+        assert_eq!(GgmlType::from_u32(id).unwrap().block_geometry(), (values, size), "format {id}");
+    }
+    for (name, id) in [(GgmlType::IQ1S, 19), (GgmlType::IQ4NL, 20), (GgmlType::IQ1M, 29)] {
+        assert_eq!(name as u32, id);
+    }
+    assert!(GgmlType::from_u32(24).is_err(), "24 is a plain integer type");
+}
+
+/// All 2048 grid entries: the weights have the bits that llama.cpp's Python package `gguf` gives for the same blocks.
+#[test]
+fn iq1_reads_as_llama_cpp() {
+    for (dtype, want) in [(GgmlType::IQ1S, 0xd06f_2fee_36fb_11e5u64), (GgmlType::IQ1M, 0x121e_e5e4_ce2e_7dc5)] {
+        let bs = dtype.block_geometry().1;
+        let mut raw = bytes(64 * bs, 7 + bs as u64);
+        for (i, b) in raw.chunks_exact_mut(bs).enumerate() {
+            let d = 0x1234 + 37 * i as u16;
+            let m = dtype == GgmlType::IQ1M;
+            if m {
+                (0..4).for_each(|k| b[49 + 2 * k] = b[49 + 2 * k] & 15 | (d >> (4 * k) & 15) as u8 * 16);
+            } else {
+                b[..2].copy_from_slice(&d.to_le_bytes());
+            }
+            for k in 0..32 {
+                let n = i * 32 + k;
+                let (at, shift) = if m { (32 + k / 2, 4 * (k % 2)) } else { (34 + k / 4 * 2, 3 * (k % 4)) };
+                b[if m { k } else { 2 + k }] = n as u8;
+                if m {
+                    b[at] = b[at] & !(7 << shift) | ((n >> 8) << shift) as u8;
+                } else {
+                    let v = u16::from_le_bytes([b[at], b[at + 1]]) & !(7 << shift) | ((n >> 8) << shift) as u16;
+                    b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        let mut w = vec![0f32; 64 * 256];
+        dequantize_row_slice(&raw, dtype, &mut w);
+        let hash = w.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3));
+        assert_eq!(hash, want, "{dtype:?}");
+    }
+}
+
 /// The SIMD rearranging of a file's rows gives the same tiles as the plain one.
 #[test]
 fn packing_is_the_same_without_simd() {
     let _simd = SIMD.write().unwrap_or_else(|e| e.into_inner());
-    for dtype in [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::IQ4XS, GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S, GgmlType::IQ3XXS, GgmlType::IQ3S] {
+    for dtype in [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::IQ4XS, GgmlType::IQ1S, GgmlType::IQ1M, GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S, GgmlType::IQ3XXS, GgmlType::IQ3S] {
         let raw = rows_raw(dtype, 12, 1024);
         let fast = TiledMatrix::from_gguf_raw(&raw, dtype, 12, 1024, false);
         beebit::simd::set_force_scalar(true);
         let plain = TiledMatrix::from_gguf_raw(&raw, dtype, 12, 1024, false);
         beebit::simd::set_force_scalar(std::env::var_os("BEEBIT_SCALAR").is_some());
         let bytes = |m: &TiledMatrix| match m {
-            TiledMatrix::Q2K { data, .. } | TiledMatrix::Q3K { data, .. } | TiledMatrix::Q5K { data, .. } | TiledMatrix::Q6 { data, .. } | TiledMatrix::IQ4XS { data, .. } | TiledMatrix::IQ2U { data, .. } | TiledMatrix::IQ3XXSU { data, .. } | TiledMatrix::IQ3SU { data, .. } => data.as_slice().to_vec(),
+            TiledMatrix::Q2K { data, .. } | TiledMatrix::Q3K { data, .. } | TiledMatrix::Q5K { data, .. } | TiledMatrix::Q6 { data, .. } | TiledMatrix::IQ4XS { data, .. } | TiledMatrix::IQ1U { data, .. } | TiledMatrix::IQ2U { data, .. } | TiledMatrix::IQ3XXSU { data, .. } | TiledMatrix::IQ3SU { data, .. } => data.as_slice().to_vec(),
             _ => panic!("{dtype:?}: another layout"),
         };
         assert!(bytes(&fast) == bytes(&plain), "{dtype:?}");

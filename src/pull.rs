@@ -651,7 +651,7 @@ pub const UNSUPPORTED_FAMILIES: &str =
 const QUANT_NAMES: &[(&str, bool)] = &[
     ("Q4_0_4_4", false), ("Q4_0_4_8", false), ("Q4_0_8_8", false),
     ("IQ2_XXS", true), ("IQ3_XXS", true), ("IQ2_XS", true), ("IQ3_XS", true), ("IQ4_XS", true),
-    ("IQ4_NL", true), ("IQ1_S", false), ("IQ1_M", false), ("IQ2_S", true), ("IQ2_M", true),
+    ("IQ4_NL", true), ("IQ1_S", true), ("IQ1_M", true), ("IQ2_S", true), ("IQ2_M", true),
     ("IQ3_S", true), ("IQ3_M", true), ("TQ1_0", false), ("TQ2_0", false), ("MXFP4", false),
     ("Q2_K", true), ("Q3_K", true), ("Q4_K", true), ("Q5_K", true), ("Q6_K", true), ("Q8_K", true),
     ("Q8_0", true), ("Q4_0", true), ("Q4_1", true), ("Q5_0", true), ("Q5_1", true),

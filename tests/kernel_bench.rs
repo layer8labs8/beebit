@@ -85,6 +85,10 @@ fn bench_prefill_gemm_kernels() {
 
     let u2 = fill::<Tile4x256IQ2U>(n, 16, |t| t.d_f16 = [H; 4]);
     time("IQ2 f", &mut |o| gemm_iq2u_batch_flat(&u2, bpr, b_cnt, &acts, o));
+    let i1s = fill::<Tile4x256IQ1S>(n, 18, |t| t.d_f16 = [H; 4]);
+    time("IQ1_S", &mut |o| gemm_tile4_iq2_batch_flat(&i1s, bpr, b_cnt, &acts, o));
+    let u1 = fill::<Tile4x256IQ1U>(n, 19, |t| t.d_f16 = [H; 4]);
+    time("IQ1 f", &mut |o| gemm_iq2u_batch_flat(&u1, bpr, b_cnt, &acts, o));
     let u3 = fill::<Tile4x256IQ3U<true>>(n, 17, |t| t.d_f16 = [H; 4]);
     time("IQ3 f", &mut |o| gemm_iq3u_batch_flat(&u3, bpr, b_cnt, &acts, o));
 
@@ -149,6 +153,9 @@ fn bench_decode_iq_kernels() {
     go!("Q2_K", Tile4x256Q2K, gemv_tile4_q2k);
     go!("Q3_K", Tile4x256Q3K, gemv_tile4_q3k);
     go!("IQ4_XS", Tile4x256IQ4XS, gemv_tile4_iq4xs);
+    go!("IQ1_S", Tile4x256IQ1S, gemv_tile4_iq2);
+    go!("IQ1_M", Tile4x256IQ1M, gemv_tile4_iq2);
+    go!("IQ1 fast", Tile4x256IQ1U, gemv_iq2u);
     go!("IQ2_XXS", Tile4x256IQ2XXS, gemv_tile4_iq2);
     go!("IQ2_XS", Tile4x256IQ2XS, gemv_tile4_iq2);
     go!("IQ2_S", Tile4x256IQ2S, gemv_tile4_iq2);

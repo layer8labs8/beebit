@@ -26,10 +26,12 @@ pub enum GgmlType {
     IQ2XXS = 16,
     IQ2XS = 17,
     IQ3XXS = 18,
+    IQ1S = 19,
     IQ4NL = 20,
     IQ3S = 21,
     IQ2S = 22,
     IQ4XS = 23,
+    IQ1M = 29,
     BF16 = 30,
     I2S = 36,
 }
@@ -53,10 +55,12 @@ impl GgmlType {
             16 => Ok(Self::IQ2XXS),
             17 => Ok(Self::IQ2XS),
             18 => Ok(Self::IQ3XXS),
+            19 => Ok(Self::IQ1S),
             20 => Ok(Self::IQ4NL),
             21 => Ok(Self::IQ3S),
             22 => Ok(Self::IQ2S),
             23 => Ok(Self::IQ4XS),
+            29 => Ok(Self::IQ1M),
             30 => Ok(Self::BF16),
             36 => Ok(Self::I2S),
             other => Err(io::Error::new(
@@ -90,6 +94,8 @@ impl GgmlType {
             Self::IQ2S => (256, 82),
             Self::IQ3S => (256, 110),
             Self::IQ4XS => (256, 136),
+            Self::IQ1S => (256, 50),
+            Self::IQ1M => (256, 56),
             Self::I2S => (128, 32),
         }
     }
@@ -605,6 +611,19 @@ pub fn try_dequantize_row_slice(raw: &[u8], dtype: GgmlType, out: &mut [f32]) ->
                 }
             }
         }
+        GgmlType::IQ1S | GgmlType::IQ1M => {
+            let m = dtype == GgmlType::IQ1M;
+            for (bi, blk) in raw.chunks_exact(dtype.block_geometry().1).enumerate() {
+                let d = f16_to_f32(if m { iq1m_d(blk) } else { u16::from_le_bytes([blk[0], blk[1]]) });
+                let dst = &mut out[bi * 256..bi * 256 + 256];
+                for ib in 0..8 {
+                    let (w, ls) = if m { iq1_sub_block::<true>(blk, ib) } else { iq1_sub_block::<false>(&blk[2..], ib) };
+                    for k in 0..32 {
+                        dst[ib * 32 + k] = d * ls[k / 16] as f32 * (w[k] as f32 * 0.125);
+                    }
+                }
+            }
+        }
         GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S => {
             let bs = dtype.block_geometry().1;
             for (bi, blk) in raw.chunks_exact(bs).enumerate() {
@@ -753,6 +772,53 @@ pub fn dequantize_row_slice(raw: &[u8], dtype: GgmlType, out: &mut [f32]) {
         eprintln!("[BeeBit] Warning: {err}");
         out.fill(0.0);
     }
+}
+
+/// Bytes `i`, `i + 1` of `b`.
+#[inline(always)]
+fn u16_at(b: &[u8], i: usize) -> u16 {
+    u16::from_le_bytes([b[i], b[i + 1]])
+}
+
+/// The FP16 scale `d` of an `IQ1_M` block, stored in the top 4 bits of its four scale words.
+pub(crate) fn iq1m_d(blk: &[u8]) -> u16 {
+    (0..4).fold(0, |d, k| d | (blk[49 + 2 * k] as u16 >> 4) << (4 * k))
+}
+
+/// Grid index of values `8l .. 8l + 8` of 32-value sub-block `ib` of one `IQ1_S` (`body` = the 48 bytes after
+/// `d`) or `IQ1_M` (`M`, the whole block). Bit 11 is set where 1/8 is subtracted from the grid, not added.
+#[inline(always)]
+pub(crate) fn iq1_index<const M: bool>(body: &[u8], ib: usize, l: usize) -> usize {
+    let top = if M {
+        (body[32 + 2 * ib + l / 2] >> (4 * (l % 2))) as usize & 15
+    } else {
+        let h = u16_at(body, 32 + 2 * ib) as usize;
+        (h >> (3 * l)) & 7 | h >> 15 << 3
+    };
+    body[4 * ib + l] as usize | top << 8
+}
+
+/// The scales `s` (`0..8`) of the two 16-value halves of sub-block `ib`; the weights take `2s + 1`.
+#[inline(always)]
+pub(crate) fn iq1_scales<const M: bool>(body: &[u8], ib: usize) -> [u8; 2] {
+    if M {
+        let v = u16_at(body, 48 + ib / 2 * 2) >> (6 * (ib % 2));
+        [v as u8 & 7, (v >> 3) as u8 & 7]
+    } else {
+        [(body[33 + 2 * ib] >> 4) & 7; 2]
+    }
+}
+
+/// Values (+-1, +-7, +-9) and odd scales of the two halves of one `IQ1` sub-block (see [`iq1_index`]), as
+/// llama.cpp's `dequantize_row_iq1_*`. The weight is `d * scale / 8 * value`.
+pub fn iq1_sub_block<const M: bool>(body: &[u8], ib: usize) -> ([i8; 32], [i32; 2]) {
+    let mut w = [0i8; 32];
+    for (k, w) in w.iter_mut().enumerate() {
+        let i = iq1_index::<M>(body, ib, k / 8);
+        let g = (crate::iq_tables::IQ1_GRID[i & 2047] >> (2 * (k % 8))) as i8 & 3;
+        *w = 8 * (g - 1) + if i >> 11 != 0 { -1 } else { 1 };
+    }
+    (w, iq1_scales::<M>(body, ib).map(|s| 2 * s as i32 + 1))
 }
 
 /// Signed grid values and the odd scales `2 * s + 1` of the two 16-value halves of 32-value

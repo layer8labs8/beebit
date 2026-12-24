@@ -84,6 +84,22 @@ pub enum TiledMatrix {
         blocks_per_row: usize,
         data: AlignedBytes,
     },
+    /// Exact GGUF `IQ1_S` (raw block bytes kept), dotted with `Q8_K` activations.
+    IQ1S {
+        rows: usize,
+        cols: usize,
+        padded_rows: usize,
+        blocks_per_row: usize,
+        data: AlignedBytes,
+    },
+    /// Exact GGUF `IQ1_M` (raw block bytes kept), dotted with `Q8_K` activations.
+    IQ1M {
+        rows: usize,
+        cols: usize,
+        padded_rows: usize,
+        blocks_per_row: usize,
+        data: AlignedBytes,
+    },
     /// Exact GGUF `IQ2_XXS` (raw block bytes kept), dotted with `Q8_K` activations.
     IQ2XXS {
         rows: usize,
@@ -118,6 +134,14 @@ pub enum TiledMatrix {
     },
     /// Exact GGUF `IQ3_S` (grid indices, signs and scales kept), dotted with `Q8_K` activations.
     IQ3S {
+        rows: usize,
+        cols: usize,
+        padded_rows: usize,
+        blocks_per_row: usize,
+        data: AlignedBytes,
+    },
+    /// `IQ1_S` or `IQ1_M` with the weights unpacked to 3-bit codes (same values, faster decode).
+    IQ1U {
         rows: usize,
         cols: usize,
         padded_rows: usize,
@@ -217,9 +241,12 @@ impl TiledMatrix {
             | Self::IQ2XXS { rows, .. }
             | Self::IQ2XS { rows, .. }
             | Self::IQ2S { rows, .. }
+            | Self::IQ1S { rows, .. }
+            | Self::IQ1M { rows, .. }
             | Self::IQ3XXS { rows, .. }
             | Self::IQ3S { rows, .. }
             | Self::IQ2U { rows, .. }
+            | Self::IQ1U { rows, .. }
             | Self::IQ3XXSU { rows, .. }
             | Self::IQ3SU { rows, .. }
             | Self::Q5K { rows, .. }
@@ -246,9 +273,12 @@ impl TiledMatrix {
             | Self::IQ2XXS { cols, .. }
             | Self::IQ2XS { cols, .. }
             | Self::IQ2S { cols, .. }
+            | Self::IQ1S { cols, .. }
+            | Self::IQ1M { cols, .. }
             | Self::IQ3XXS { cols, .. }
             | Self::IQ3S { cols, .. }
             | Self::IQ2U { cols, .. }
+            | Self::IQ1U { cols, .. }
             | Self::IQ3XXSU { cols, .. }
             | Self::IQ3SU { cols, .. }
             | Self::Q5K { cols, .. }
@@ -275,9 +305,12 @@ impl TiledMatrix {
             | Self::IQ2XXS { data, .. }
             | Self::IQ2XS { data, .. }
             | Self::IQ2S { data, .. }
+            | Self::IQ1S { data, .. }
+            | Self::IQ1M { data, .. }
             | Self::IQ3XXS { data, .. }
             | Self::IQ3S { data, .. }
             | Self::IQ2U { data, .. }
+            | Self::IQ1U { data, .. }
             | Self::IQ3XXSU { data, .. }
             | Self::IQ3SU { data, .. }
             | Self::Q5K { data, .. }
@@ -304,9 +337,12 @@ impl TiledMatrix {
             | Self::IQ2XXS { blocks_per_row, .. }
             | Self::IQ2XS { blocks_per_row, .. }
             | Self::IQ2S { blocks_per_row, .. }
+            | Self::IQ1S { blocks_per_row, .. }
+            | Self::IQ1M { blocks_per_row, .. }
             | Self::IQ3XXS { blocks_per_row, .. }
             | Self::IQ3S { blocks_per_row, .. }
             | Self::IQ2U { blocks_per_row, .. }
+            | Self::IQ1U { blocks_per_row, .. }
             | Self::IQ3XXSU { blocks_per_row, .. }
             | Self::IQ3SU { blocks_per_row, .. }
             | Self::Q5K { blocks_per_row, .. }
@@ -350,9 +386,12 @@ impl TiledMatrix {
                 | (Self::IQ2XXS { .. }, Self::IQ2XXS { .. })
                 | (Self::IQ2XS { .. }, Self::IQ2XS { .. })
                 | (Self::IQ2S { .. }, Self::IQ2S { .. })
+                | (Self::IQ1S { .. }, Self::IQ1S { .. })
+                | (Self::IQ1M { .. }, Self::IQ1M { .. })
                 | (Self::IQ3XXS { .. }, Self::IQ3XXS { .. })
                 | (Self::IQ3S { .. }, Self::IQ3S { .. })
                 | (Self::IQ2U { .. }, Self::IQ2U { .. })
+                | (Self::IQ1U { .. }, Self::IQ1U { .. })
                 | (Self::IQ3XXSU { .. }, Self::IQ3XXSU { .. })
                 | (Self::IQ3SU { .. }, Self::IQ3SU { .. })
                 | (Self::Q5K { .. }, Self::Q5K { .. })
@@ -378,9 +417,12 @@ impl TiledMatrix {
             | Self::IQ2XXS { padded_rows, .. }
             | Self::IQ2XS { padded_rows, .. }
             | Self::IQ2S { padded_rows, .. }
+            | Self::IQ1S { padded_rows, .. }
+            | Self::IQ1M { padded_rows, .. }
             | Self::IQ3XXS { padded_rows, .. }
             | Self::IQ3S { padded_rows, .. }
             | Self::IQ2U { padded_rows, .. }
+            | Self::IQ1U { padded_rows, .. }
             | Self::IQ3XXSU { padded_rows, .. }
             | Self::IQ3SU { padded_rows, .. }
             | Self::Q5K { padded_rows, .. }
@@ -423,14 +465,20 @@ impl TiledMatrix {
             Self::pack_q5_1_from_raw(raw, rows, cols)
         } else if dtype == GgmlType::Q3K && cols % 256 == 0 {
             Self::pack_q3k_tiles_from_raw(raw, rows, cols)
-        } else if cols % 256 == 0 && is_iq23(dtype) && iq_unpack() {
+        } else if cols % 256 == 0 && is_iq123(dtype) && iq_unpack() {
             match dtype {
+                GgmlType::IQ1S => Self::unpack_iq1_from_raw::<false>(raw, rows, cols),
+                GgmlType::IQ1M => Self::unpack_iq1_from_raw::<true>(raw, rows, cols),
                 GgmlType::IQ2XXS => Self::unpack_iq2_from_raw::<0>(raw, rows, cols),
                 GgmlType::IQ2XS => Self::unpack_iq2_from_raw::<1>(raw, rows, cols),
                 GgmlType::IQ2S => Self::unpack_iq2_from_raw::<2>(raw, rows, cols),
                 GgmlType::IQ3XXS => Self::unpack_iq3_from_raw::<false>(raw, rows, cols),
                 _ => Self::unpack_iq3_from_raw::<true>(raw, rows, cols),
             }
+        } else if dtype == GgmlType::IQ1S && cols % 256 == 0 {
+            Self::pack_iq2_tiles_from_raw::<3, 48>(raw, rows, cols)
+        } else if dtype == GgmlType::IQ1M && cols % 256 == 0 {
+            Self::pack_iq2_tiles_from_raw::<4, 56>(raw, rows, cols)
         } else if dtype == GgmlType::IQ2XXS && cols % 256 == 0 {
             Self::pack_iq2_tiles_from_raw::<0, 64>(raw, rows, cols)
         } else if dtype == GgmlType::IQ2XS && cols % 256 == 0 {
@@ -719,11 +767,11 @@ impl TiledMatrix {
         Self::Q3K { rows, cols, padded_rows, blocks_per_row, data }
     }
 
-    /// Exact repack of GGUF `IQ2_XXS` (`F = 0`), `IQ2_XS` (`F = 1`) or `IQ2_S` (`F = 2`) rows into
-    /// `Tile4x256IQ2<F, N>`: each row's block bytes after `d` are kept unchanged.
+    /// Exact repack of GGUF `IQ2_XXS` (`F = 0`), `IQ2_XS` (`F = 1`), `IQ2_S` (`F = 2`), `IQ1_S` (`F = 3`) or `IQ1_M`
+    /// (`F = 4`) rows into `Tile4x256IQ2<F, N>`: each row's block bytes after `d` are kept unchanged.
     pub fn pack_iq2_tiles_from_raw<const F: u8, const N: usize>(raw: &[u8], rows: usize, cols: usize) -> Self {
         assert_eq!(cols % 256, 0);
-        let bs = N + 2;
+        let bs = if F == 4 { N } else { N + 2 };
         let padded_rows = (rows + 3) & !3;
         let blocks_per_row = cols / 256;
         let n_tiles = (padded_rows / 4) * blocks_per_row;
@@ -740,14 +788,17 @@ impl TiledMatrix {
                         continue;
                     }
                     let o = (r * blocks_per_row + b) * bs;
-                    tile.d_f16[r_local] = u16::from_le_bytes([raw[o], raw[o + 1]]);
-                    tile.body[r_local].copy_from_slice(&raw[o + 2..o + bs]);
+                    let blk = &raw[o..o + bs];
+                    tile.d_f16[r_local] = if F == 4 { crate::gguf::iq1m_d(blk) } else { u16::from_le_bytes([blk[0], blk[1]]) };
+                    tile.body[r_local].copy_from_slice(&blk[bs - N..]);
                 }
             }
         }
         match F {
             0 => Self::IQ2XXS { rows, cols, padded_rows, blocks_per_row, data },
             1 => Self::IQ2XS { rows, cols, padded_rows, blocks_per_row, data },
+            3 => Self::IQ1S { rows, cols, padded_rows, blocks_per_row, data },
+            4 => Self::IQ1M { rows, cols, padded_rows, blocks_per_row, data },
             _ => Self::IQ2S { rows, cols, padded_rows, blocks_per_row, data },
         }
     }
@@ -826,6 +877,14 @@ impl TiledMatrix {
         let bpr = cols / 256;
         let data = Self::iq_tiles_from_raw(raw, 66 + 8 * F as usize, rows, bpr, crate::iq_fast::unpack_iq2_block::<F>);
         Self::IQ2U { rows, cols, padded_rows: (rows + 3) & !3, blocks_per_row: bpr, data }
+    }
+
+    /// `IQ1_S` or `IQ1_M` (`M`) rows as `Tile4x256IQ1U`.
+    pub fn unpack_iq1_from_raw<const M: bool>(raw: &[u8], rows: usize, cols: usize) -> Self {
+        assert_eq!(cols % 256, 0);
+        let bpr = cols / 256;
+        let data = Self::iq_tiles_from_raw(raw, if M { 56 } else { 50 }, rows, bpr, crate::iq_fast::unpack_iq1_block::<M>);
+        Self::IQ1U { rows, cols, padded_rows: (rows + 3) & !3, blocks_per_row: bpr, data }
     }
 
     /// `IQ3_XXS` (`S = false`) or `IQ3_S` (`S = true`) rows as `Tile4x256IQ3U<S>`.
@@ -1334,9 +1393,12 @@ impl TiledMatrix {
                 | Self::IQ2XXS { data, .. }
                 | Self::IQ2XS { data, .. }
                 | Self::IQ2S { data, .. }
+                | Self::IQ1S { data, .. }
+                | Self::IQ1M { data, .. }
                 | Self::IQ3XXS { data, .. }
                 | Self::IQ3S { data, .. }
                 | Self::IQ2U { data, .. }
+                | Self::IQ1U { data, .. }
                 | Self::IQ3XXSU { data, .. }
                 | Self::IQ3SU { data, .. }
                 | Self::Q5K { data, .. }
@@ -1432,6 +1494,20 @@ impl TiledMatrix {
                 blocks_per_row,
                 data: concat_tile_slabs::<Tile4x256IQ2S>(&slab_refs, blocks_per_row),
             },
+            Self::IQ1S { .. } => Self::IQ1S {
+                rows: total_rows,
+                cols,
+                padded_rows: total_rows,
+                blocks_per_row,
+                data: concat_tile_slabs::<Tile4x256IQ1S>(&slab_refs, blocks_per_row),
+            },
+            Self::IQ1M { .. } => Self::IQ1M {
+                rows: total_rows,
+                cols,
+                padded_rows: total_rows,
+                blocks_per_row,
+                data: concat_tile_slabs::<Tile4x256IQ1M>(&slab_refs, blocks_per_row),
+            },
             Self::IQ3XXS { .. } => Self::IQ3XXS {
                 rows: total_rows,
                 cols,
@@ -1452,6 +1528,13 @@ impl TiledMatrix {
                 padded_rows: total_rows,
                 blocks_per_row,
                 data: concat_tile_slabs::<Tile4x256IQ2U>(&slab_refs, blocks_per_row),
+            },
+            Self::IQ1U { .. } => Self::IQ1U {
+                rows: total_rows,
+                cols,
+                padded_rows: total_rows,
+                blocks_per_row,
+                data: concat_tile_slabs::<Tile4x256IQ1U>(&slab_refs, blocks_per_row),
             },
             Self::IQ3XXSU { .. } => Self::IQ3XXSU {
                 rows: total_rows,
@@ -1547,6 +1630,12 @@ impl TiledMatrix {
             Self::IQ2S { blocks_per_row, data, .. } => {
                 slab_gemv_q8k::<Tile4x256IQ2S>(data, *blocks_per_row, rg, act)
             }
+            Self::IQ1S { blocks_per_row, data, .. } => {
+                slab_gemv_q8k::<Tile4x256IQ1S>(data, *blocks_per_row, rg, act)
+            }
+            Self::IQ1M { blocks_per_row, data, .. } => {
+                slab_gemv_q8k::<Tile4x256IQ1M>(data, *blocks_per_row, rg, act)
+            }
             Self::IQ3XXS { blocks_per_row, data, .. } => {
                 slab_gemv_q8k::<Tile4x256IQ3XXS>(data, *blocks_per_row, rg, act)
             }
@@ -1555,6 +1644,9 @@ impl TiledMatrix {
             }
             Self::IQ2U { blocks_per_row, data, .. } => {
                 slab_gemv_q8k::<Tile4x256IQ2U>(data, *blocks_per_row, rg, act)
+            }
+            Self::IQ1U { blocks_per_row, data, .. } => {
+                slab_gemv_q8k::<Tile4x256IQ1U>(data, *blocks_per_row, rg, act)
             }
             Self::IQ3XXSU { blocks_per_row, data, .. } => {
                 slab_gemv_q8k::<Tile4x256IQ3U<false>>(data, *blocks_per_row, rg, act)
@@ -1602,6 +1694,14 @@ impl TiledMatrix {
                 let t = tiles_from_bytes::<Tile4x256IQ2S>(data);
                 Some(gemv_tile4_iq2s_scalar(&t[rg * blocks_per_row..(rg + 1) * blocks_per_row], act))
             }
+            Self::IQ1S { blocks_per_row, data, .. } => {
+                let t = tiles_from_bytes::<Tile4x256IQ1S>(data);
+                Some(gemv_tile4_iq2_scalar(&t[rg * blocks_per_row..(rg + 1) * blocks_per_row], act))
+            }
+            Self::IQ1M { blocks_per_row, data, .. } => {
+                let t = tiles_from_bytes::<Tile4x256IQ1M>(data);
+                Some(gemv_tile4_iq2_scalar(&t[rg * blocks_per_row..(rg + 1) * blocks_per_row], act))
+            }
             Self::IQ3XXS { blocks_per_row, data, .. } => {
                 let t = tiles_from_bytes::<Tile4x256IQ3XXS>(data);
                 Some(gemv_tile4_iq3xxs_scalar(&t[rg * blocks_per_row..(rg + 1) * blocks_per_row], act))
@@ -1612,6 +1712,10 @@ impl TiledMatrix {
             }
             Self::IQ2U { blocks_per_row, data, .. } => {
                 let t = tiles_from_bytes::<Tile4x256IQ2U>(data);
+                Some(gemv_iq2u_scalar(&t[rg * blocks_per_row..(rg + 1) * blocks_per_row], act))
+            }
+            Self::IQ1U { blocks_per_row, data, .. } => {
+                let t = tiles_from_bytes::<Tile4x256IQ1U>(data);
                 Some(gemv_iq2u_scalar(&t[rg * blocks_per_row..(rg + 1) * blocks_per_row], act))
             }
             Self::IQ3XXSU { blocks_per_row, data, .. } => {
@@ -1900,6 +2004,16 @@ impl TiledMatrix {
                     data, *blocks_per_row, rg0, n_rg, batch_acts, batch_acts_t, out_batch,
                 );
             }
+            Self::IQ1S { blocks_per_row, data, .. } => {
+                slab_gemm_batch_multi_q8k::<Tile4x256IQ1S>(
+                    data, *blocks_per_row, rg0, n_rg, batch_acts, batch_acts_t, out_batch,
+                );
+            }
+            Self::IQ1M { blocks_per_row, data, .. } => {
+                slab_gemm_batch_multi_q8k::<Tile4x256IQ1M>(
+                    data, *blocks_per_row, rg0, n_rg, batch_acts, batch_acts_t, out_batch,
+                );
+            }
             Self::IQ3XXS { blocks_per_row, data, .. } => {
                 slab_gemm_batch_multi_q8k::<Tile4x256IQ3XXS>(
                     data, *blocks_per_row, rg0, n_rg, batch_acts, batch_acts_t, out_batch,
@@ -1912,6 +2026,11 @@ impl TiledMatrix {
             }
             Self::IQ2U { blocks_per_row, data, .. } => {
                 slab_gemm_batch_multi_q8k::<Tile4x256IQ2U>(
+                    data, *blocks_per_row, rg0, n_rg, batch_acts, batch_acts_t, out_batch,
+                );
+            }
+            Self::IQ1U { blocks_per_row, data, .. } => {
+                slab_gemm_batch_multi_q8k::<Tile4x256IQ1U>(
                     data, *blocks_per_row, rg0, n_rg, batch_acts, batch_acts_t, out_batch,
                 );
             }
@@ -2023,6 +2142,16 @@ impl TiledMatrix {
                     data, *blocks_per_row, rg0, n_rg, b_cnt, acts_block_major, acts_t_block_major, out_batch,
                 );
             }
+            Self::IQ1S { blocks_per_row, data, .. } => {
+                slab_gemm_batch_flat_q8k::<Tile4x256IQ1S>(
+                    data, *blocks_per_row, rg0, n_rg, b_cnt, acts_block_major, acts_t_block_major, out_batch,
+                );
+            }
+            Self::IQ1M { blocks_per_row, data, .. } => {
+                slab_gemm_batch_flat_q8k::<Tile4x256IQ1M>(
+                    data, *blocks_per_row, rg0, n_rg, b_cnt, acts_block_major, acts_t_block_major, out_batch,
+                );
+            }
             Self::IQ3XXS { blocks_per_row, data, .. } => {
                 slab_gemm_batch_flat_q8k::<Tile4x256IQ3XXS>(
                     data, *blocks_per_row, rg0, n_rg, b_cnt, acts_block_major, acts_t_block_major, out_batch,
@@ -2035,6 +2164,11 @@ impl TiledMatrix {
             }
             Self::IQ2U { blocks_per_row, data, .. } => {
                 slab_gemm_batch_flat_q8k::<Tile4x256IQ2U>(
+                    data, *blocks_per_row, rg0, n_rg, b_cnt, acts_block_major, acts_t_block_major, out_batch,
+                );
+            }
+            Self::IQ1U { blocks_per_row, data, .. } => {
+                slab_gemm_batch_flat_q8k::<Tile4x256IQ1U>(
                     data, *blocks_per_row, rg0, n_rg, b_cnt, acts_block_major, acts_t_block_major, out_batch,
                 );
             }
@@ -2189,6 +2323,20 @@ impl TiledMatrix {
                 blocks_per_row: bpr,
                 data: interleave_tile_slabs::<Tile4x256IQ2S>(da, db, n_groups, bpr, strip_groups),
             },
+            (Self::IQ1S { data: da, .. }, Self::IQ1S { data: db, .. }) => Self::IQ1S {
+                rows: total_rows,
+                cols,
+                padded_rows: total_rows,
+                blocks_per_row: bpr,
+                data: interleave_tile_slabs::<Tile4x256IQ1S>(da, db, n_groups, bpr, strip_groups),
+            },
+            (Self::IQ1M { data: da, .. }, Self::IQ1M { data: db, .. }) => Self::IQ1M {
+                rows: total_rows,
+                cols,
+                padded_rows: total_rows,
+                blocks_per_row: bpr,
+                data: interleave_tile_slabs::<Tile4x256IQ1M>(da, db, n_groups, bpr, strip_groups),
+            },
             (Self::IQ3XXS { data: da, .. }, Self::IQ3XXS { data: db, .. }) => Self::IQ3XXS {
                 rows: total_rows,
                 cols,
@@ -2209,6 +2357,13 @@ impl TiledMatrix {
                 padded_rows: total_rows,
                 blocks_per_row: bpr,
                 data: interleave_tile_slabs::<Tile4x256IQ2U>(da, db, n_groups, bpr, strip_groups),
+            },
+            (Self::IQ1U { data: da, .. }, Self::IQ1U { data: db, .. }) => Self::IQ1U {
+                rows: total_rows,
+                cols,
+                padded_rows: total_rows,
+                blocks_per_row: bpr,
+                data: interleave_tile_slabs::<Tile4x256IQ1U>(da, db, n_groups, bpr, strip_groups),
             },
             (Self::IQ3XXSU { data: da, .. }, Self::IQ3XXSU { data: db, .. }) => Self::IQ3XXSU {
                 rows: total_rows,

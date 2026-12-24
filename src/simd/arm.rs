@@ -4,7 +4,7 @@
 //! instruction (Apple M1, Neoverse N1, Cortex-A76 and newer) are picked at run time.
 
 use super::*;
-use crate::iq_fast::{IQ2_VALUES, IQ3S_VALUES, IQ3XXS_VALUES};
+use crate::iq_fast::{Tile4x256U3, IQ1_VALUES, IQ2_VALUES, IQ3S_VALUES, IQ3XXS_VALUES};
 
 /// Tokens that share one unpacked piece of weights.
 const TOKENS: usize = 16;
@@ -538,7 +538,7 @@ q8k_by_row!(Tile4x256Q3K; true, 1.0, s8x4, |self| {
 q8k_by_row!(Tile4x256IQ4XS; false, 1.0, s8x4, |self| {
     by_piece(four!(r, low8(self.sc[r].as_ptr() as *const u8)))
 });
-q8k_by_row!(Tile4x256IQ2U; true, 0.125, u8x4, |self| {
+q8k_by_row!(Tile4x256U3<ONE>, const ONE: bool; true, 0.125, u8x4, |self| {
     by_piece(four!(r, odd_scales(vld1_u8(self.sc[r].as_ptr()))))
 });
 q8k_by_row!(Tile4x256IQ3U<S>, const S: bool; false, iq3_d_mul::<S>(), u8x4, |self| {
@@ -607,10 +607,10 @@ impl ArmTile for Tile4x256IQ4XS {
     }
 }
 
-impl ArmTile for Tile4x256IQ2U {
+impl<const ONE: bool> ArmTile for Tile4x256U3<ONE> {
     #[inline(always)]
     unsafe fn weights<const ODD: bool>(&self, s: usize) -> Rows {
-        let values = vld1q_s8(IQ2_VALUES.as_ptr());
+        let values = vld1q_s8(if ONE { IQ1_VALUES.as_ptr() } else { IQ2_VALUES.as_ptr() });
         rows!(r, {
             let (raw, neg) = (load32(self.qs[r].as_ptr().add(s / 4 * 32)), load32(self.neg[r].as_ptr()));
             both!(i, vqtbl1q_s8(values, vorrq_u8(bits!(raw[i], 2 * (s % 4), 3), bits!(neg[i], s as i8 - 2, 4))))
@@ -781,6 +781,11 @@ mod tests {
             // Magnitude code 3 does not exist.
             t.qs.iter_mut().flatten().for_each(|q| *q &= !(*q & (*q >> 1) & 0x55));
         });
+        check!(Tile4x256IQ1U, q8k, gemm_q8k_arm, gemv_q8k_arm, gemv_iq2u_scalar, d_f16; |t| {
+            t.qs.iter_mut().flatten().for_each(|q| *q &= !(*q & (*q >> 1) & 0x55));
+        });
+        check!(Tile4x256IQ1S, q8k, gemm_q8k_arm, gemv_q8k_arm, gemv_tile4_iq2_scalar, d_f16; |_| ());
+        check!(Tile4x256IQ1M, q8k, gemm_q8k_arm, gemv_q8k_arm, gemv_tile4_iq2_scalar, d_f16; |_| ());
         check!(Tile4x256IQ3U<false>, q8k, gemm_q8k_arm, gemv_q8k_arm, gemv_iq3u_scalar::<false>, d_f16; |_| ());
         check!(Tile4x256IQ3U<true>, q8k, gemm_q8k_arm, gemv_q8k_arm, gemv_iq3u_scalar::<true>, d_f16; |_| ());
         check!(Tile4x256IQ2XXS, q8k, gemm_q8k_arm, gemv_q8k_arm, gemv_tile4_iq2xxs_scalar, d_f16; |_| ());

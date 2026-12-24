@@ -4338,7 +4338,7 @@ fn test_hf_model_support_marks() {
     assert_eq!(q("Qwen3-0.6B-UD-IQ2_XXS.gguf"), Some(("IQ2_XXS".into(), true)));
     assert_eq!(q("Llama-3.2-1B-Instruct-IQ2_XS.gguf"), Some(("IQ2_XS".into(), true)));
     assert_eq!(q("qwen2.5-1.5b-instruct-q4_k_m.gguf"), Some(("Q4_K_M".into(), true)));
-    assert_eq!(q("model-IQ1_S.gguf"), Some(("IQ1_S".into(), false)));
+    assert_eq!(q("model-IQ1_S.gguf"), Some(("IQ1_S".into(), true)));
     assert_eq!(q("gpt-oss-20b-MXFP4.gguf"), Some(("MXFP4".into(), false)));
     assert_eq!(q("x-Q4_0_4_4.gguf"), Some(("Q4_0_4_4".into(), false)));
     assert_eq!(q("gemma-3-1b-it-BF16.gguf"), Some(("BF16".into(), true)));

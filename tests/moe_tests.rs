@@ -188,6 +188,10 @@ fn random_blocks(t: GgmlType, n: usize, std: f32, seed: u64) -> (Vec<u8>, Vec<f3
                     put(&mut blk[0..2], d);
                     put(&mut blk[2..4], d * -15.0);
                 }
+                GgmlType::IQ1M => {
+                    let d = f32_to_f16(d);
+                    (0..4).for_each(|k| blk[49 + 2 * k] = blk[49 + 2 * k] & 15 | (d >> (4 * k) & 15) as u8 * 16);
+                }
                 _ => put(&mut blk[0..2], d),
             }
         }
@@ -463,13 +467,17 @@ fn check_against_reference(c: &Synth, tag: &str) {
             eprintln!("  pos {i}: cosine {:.6}", cosine(g, r));
         }
         worst = worst.min(cosine(g, r));
-        top1 += usize::from(argmax(g) == argmax(r));
+        let (a, b) = (argmax(g), argmax(r));
+        top1 += usize::from(a == b);
+        // The words of a random model are often nearly tied, and the 8-bit activations may swap those: over 48
+        // models every swap had a lead under 0.1 rms. A clear lead must hold for every token.
+        let rms = (r.iter().map(|v| v * v).sum::<f32>() / r.len() as f32).sqrt();
+        assert!(r[b] - r[a] < 0.15 * rms, "{tag}: token {i}: word {a} instead of {b}");
     }
     eprintln!("{tag}: worst cosine {worst:.5}, top-1 agreement {top1}/{}", tokens.len());
     // The 8-bit activations alone give 0.9995 after one layer; every further layer amplifies that.
     let limit = if c.n_layer == 1 { 0.998 } else { 0.997 };
     assert!(worst > limit, "{tag}: logits differ from the f32 reference (cosine {worst})");
-    assert!(top1 * 10 >= tokens.len() * 9, "{tag}: top-1 agreement {top1}/{}", tokens.len());
 }
 
 #[test]
@@ -637,6 +645,8 @@ fn moe_low_bit_experts() {
         // Experts whose width is not a multiple of 256 (Gemma 4: 704) have 32-value blocks below.
         (IQ2XXS, IQ4NL, 320),
         (Q4K, Q5_1, 320),
+        (IQ1S, IQ1M, 256),
+        (IQ1M, IQ1S, 256),
     ];
     for (i, (gate_up, down, n_ff)) in cases.into_iter().enumerate() {
         let tag = format!("low_{gate_up:?}_{down:?}");

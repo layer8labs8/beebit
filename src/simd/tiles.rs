@@ -274,9 +274,77 @@ pub struct Tile4x256Q4 {
     pub dmin_f16: [u16; 4],
     pub sc: [[u8; 4]; 8],
     pub mn: [[u8; 8]; 4],
-    /// `[pair in 0..4][row in 0..4][byte in 0..32]`
-    /// Low nibble = sub-block `2*pair`, high nibble = sub-block `2*pair + 1`.
+    /// On ARM `[pair in 0..4][row in 0..4][byte in 0..32]`: low nibble = sub-block `2*pair`, high nibble =
+    /// sub-block `2*pair + 1`. On x86 every row has 128 bytes in the order of `lanes::nibble_at`.
     pub qs: [[[u8; 32]; 4]; 4],
+}
+
+impl Tile4x256Q4 {
+    /// Byte of `qs` and shift of value `e` (0..32) of sub-block `s` of row `r`.
+    #[inline(always)]
+    fn place(s: usize, r: usize, e: usize) -> (usize, usize) {
+        if BY_LANE {
+            let (at, shift) = nibble_at(2 * s + e / 16, e % 16);
+            (128 * r + at, shift)
+        } else {
+            (128 * (s / 2) + 32 * r + e, 4 * (s % 2))
+        }
+    }
+
+    /// 4-bit value `e` (0..32) of sub-block `s` of row `r`.
+    #[inline(always)]
+    pub fn q(&self, s: usize, r: usize, e: usize) -> u8 {
+        let (at, shift) = Self::place(s, r, e);
+        (self.qs.as_flattened().as_flattened()[at] >> shift) & 0x0F
+    }
+
+    /// Stores the values of row `r`, given as in a GGUF `Q4_K` block: 32 bytes per two sub-blocks, the first
+    /// one in the low nibbles.
+    pub fn set_row(&mut self, r: usize, raw: &[u8]) {
+        assert_eq!(raw.len(), 128);
+        if !BY_LANE {
+            for (pair, raw) in raw.chunks_exact(32).enumerate() {
+                self.qs[pair][r].copy_from_slice(raw);
+            }
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2() {
+            let row = &mut self.qs.as_flattened_mut().as_flattened_mut()[128 * r..][..128];
+            // SAFETY: AVX2 checked, the lengths are checked here and inside.
+            return unsafe { nib_pack_avx2(raw, row.try_into().expect("128 bytes")) };
+        }
+        for i in 0..256 {
+            let (s, e) = (i / 32, i % 32);
+            let (at, shift) = Self::place(s, r, e);
+            let n = (raw[s / 2 * 32 + e] >> (4 * (s % 2))) & 0x0F;
+            let b = &mut self.qs.as_flattened_mut().as_flattened_mut()[at];
+            *b = *b & !(0x0F << shift) | n << shift;
+        }
+    }
+
+    /// Stores the values (0..16) of row `r`, given by sub-block.
+    pub fn set_codes(&mut self, r: usize, codes: &[[u8; 32]; 8]) {
+        self.set_row(r, &std::array::from_fn::<u8, 128, _>(|i| {
+            let (pair, j) = (i / 32, i % 32);
+            codes[2 * pair][j] & 0x0F | codes[2 * pair + 1][j] << 4
+        }));
+    }
+
+    /// The tile in the order the GPU kernels read.
+    pub fn for_gpu(&self) -> Self {
+        if !BY_LANE {
+            return *self;
+        }
+        let mut t = Self { qs: [[[0; 32]; 4]; 4], ..*self };
+        for r in 0..4 {
+            for i in 0..256 {
+                let (s, e) = (i / 32, i % 32);
+                t.qs[s / 2][r][e] |= self.q(s, r, e) << (4 * (s % 2));
+            }
+        }
+        t
+    }
 }
 
 /// 4-Row x 256-Column Interleaved 8-Bit SIMD Super-Tile (1096 bytes = 8.56 bits/weight).
@@ -705,8 +773,6 @@ impl TileFormat for Tile4x256Q4_1 {
 }
 
 impl TileFormat for Tile4x256Q4 {
-    const NEEDS_TRANSPOSED_Q8K: bool = true;
-
     #[inline]
     fn gemv_q8k(tiles: &[Self], act: &[Q8KBlock]) -> [f32; 4] {
         gemv_tile4_q4(tiles, act)
@@ -718,10 +784,10 @@ impl TileFormat for Tile4x256Q4 {
         bpr: usize,
         b_cnt: usize,
         acts_flat: &[Q8KBlock],
-        acts_t_flat: &[Q8KBlock],
+        _acts_t_flat: &[Q8KBlock],
         out_batch: &mut [[f32; 4]],
     ) {
-        gemm_tile4_q4_batch_flat(tiles, bpr, b_cnt, acts_flat, acts_t_flat, out_batch);
+        gemm_tile4_q4_batch_flat(tiles, bpr, b_cnt, acts_flat, out_batch);
     }
 
     #[inline]
@@ -729,10 +795,11 @@ impl TileFormat for Tile4x256Q4 {
         tiles: &[Self],
         bpr: usize,
         batch_acts: &[&[Q8KBlock]],
-        batch_acts_t: &[&[Q8KBlock]],
+        _batch_acts_t: &[&[Q8KBlock]],
         out_batch: &mut [[f32; 4]],
     ) {
-        gemm_tile4_q4_batch_multi(tiles, bpr, batch_acts, batch_acts_t, out_batch);
+        let flat: Vec<Q8KBlock> = (0..bpr).flat_map(|b| batch_acts.iter().map(move |a| a[b])).collect();
+        gemm_tile4_q4_batch_flat(tiles, bpr, batch_acts.len(), &flat, out_batch);
     }
 
     #[inline]

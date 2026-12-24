@@ -1890,7 +1890,10 @@ fn upload_tiled_matrix(
             data,
             ..
         } => {
-            let buf = alloc_copy_bytes(api, ctx, data.as_slice(), used)?;
+            let tiles: Vec<Tile4x256Q4> = tiles_from_bytes::<Tile4x256Q4>(data).iter().map(Tile4x256Q4::for_gpu).collect();
+            // SAFETY: the tile is plain bytes without padding.
+            let bytes = unsafe { std::slice::from_raw_parts(tiles.as_ptr() as *const u8, std::mem::size_of_val(&tiles[..])) };
+            let buf = alloc_copy_bytes(api, ctx, bytes, used)?;
             Ok(GpuMatrix {
                 kind: GpuMatKind::Q4,
                 rows: *rows,

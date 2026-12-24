@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 const BEESTREAM_MAGIC: &[u8; 8] = b"BEESTRM2";
-const BEESTREAM_VERSION: u32 = 2;
+const BEESTREAM_VERSION: u32 = 3;
 const BEESTREAM_HEADER_BYTES: usize = 64;
 
 thread_local! {

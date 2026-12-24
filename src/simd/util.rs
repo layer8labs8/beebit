@@ -58,23 +58,6 @@ pub(super) unsafe fn hsum2_epi32_pairs(a0: __m256i, a1: __m256i) -> __m128i {
     _mm_add_epi32(_mm_unpacklo_epi32(s0, s1), _mm_unpackhi_epi32(s0, s1))
 }
 
-/// Shuffles that turn a broadcast of the 4 row scales `[r0 r1 r2 r3]` (u8) into i16 lanes of one row.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-pub(super) unsafe fn row_scale_shuffles() -> [__m256i; 4] {
-    let f = |r: i16| _mm256_set1_epi16(i16::MIN | r);
-    [f(0), f(1), f(2), f(3)]
-}
-
-/// The 4 row scales of one sub-block in every 32-bit lane (see [`row_scale_shuffles`]).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-pub(super) unsafe fn row_scales(sc: &[u8; 4]) -> __m256i {
-    _mm256_set1_epi32(i32::from_le_bytes(*sc))
-}
-
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]

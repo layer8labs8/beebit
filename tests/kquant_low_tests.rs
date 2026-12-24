@@ -3,10 +3,9 @@
 
 use beebit::gguf::{dequantize_row_slice, f16_to_f32, f32_to_f16, GgmlType};
 use beebit::simd::{
-    gemm_tile4_q5k_batch_flat, gemm_tile4_q6_batch_flat, gemm_tile4_q8_0_batch_flat, gemv_tile4_q5k, gemv_tile4_q6, gemv_tile4_q8_0, gemv_tile4_q8_0_scalar,
-    iq_unpacked_tile_bytes, quantize_f32_to_q8_0, quantize_f32_to_q8k, tiles_from_bytes, Q8KBlock, Q8_0SuperBlock, Tile4x256Q5K,
-    Tile4x256Q6,
-    Tile4x256Q8_0, TiledMatrix,
+    gemm_tile4_q4_batch_flat, gemm_tile4_q5k_batch_flat, gemm_tile4_q6_batch_flat, gemm_tile4_q8_0_batch_flat, gemv_tile4_q4, gemv_tile4_q5k, gemv_tile4_q6, gemv_tile4_q8_0, gemv_tile4_q8_0_scalar,
+    iq_unpacked_tile_bytes, quantize_f32_to_q8_0, quantize_f32_to_q8k, tiles_from_bytes, Q8KBlock, Q8_0SuperBlock, Tile4x256Q4,
+    Tile4x256Q5K, Tile4x256Q6, Tile4x256Q8_0, TiledMatrix,
 };
 
 /// One test switches SIMD off for the whole program: it takes `write`, the others `read`.
@@ -316,14 +315,18 @@ fn q8_0_exact() {
     }
 }
 
-/// `Q5_K`: the tiles keep the file's values, decode gives the exact integer sums (also the largest ones),
+/// `Q4_K` and `Q5_K`: the tiles keep the file's values, decode gives the exact integer sums (also the largest ones),
 /// batch the bits of decode; and the copy for the GPU has the order its kernels read.
+macro_rules! nibble_exact {
+    ($name:ident, $kind:ident, $matrix:ident, $tile:ty, $gemv:ident, $gemm:ident, $low:expr, |$g:ident, $s:ident, $r:ident, $e:ident| $gpu_high:expr) => {
 #[test]
-fn q5_k_exact() {
+fn $name() {
+    // Bytes of a block, and where its low 4 bits start; in between are the high bits of `Q5_K`.
+    const BYTES: usize = $low + 128;
     let _simd = SIMD.read().unwrap_or_else(|e| e.into_inner());
     let (rows, cols, bpr, b) = (7usize, 1024usize, 4usize, 70usize);
-    let mut raw = bytes(rows * bpr * 176, 21);
-    for (i, blk) in raw.chunks_exact_mut(176).enumerate() {
+    let mut raw = bytes(rows * bpr * BYTES, 21);
+    for (i, blk) in raw.chunks_exact_mut(BYTES).enumerate() {
         blk[0..2].copy_from_slice(&f32_to_f16(0.002 + (i % 13) as f32 * 0.0005).to_le_bytes());
         blk[2..4].copy_from_slice(&f32_to_f16(0.001 + (i % 7) as f32 * 0.0005).to_le_bytes());
         match i % 5 {
@@ -332,22 +335,24 @@ fn q5_k_exact() {
             _ => {}
         }
     }
-    let m = TiledMatrix::from_gguf_raw(&raw, GgmlType::Q5K, rows, cols, false);
-    let TiledMatrix::Q5K { data, .. } = &m else { panic!("expected Q5_K tiles") };
-    let tiles = tiles_from_bytes::<Tile4x256Q5K>(data);
+    let m = TiledMatrix::from_gguf_raw(&raw, GgmlType::$kind, rows, cols, false);
+    let TiledMatrix::$matrix { data, .. } = &m else { panic!("wrong tiles") };
+    let tiles = tiles_from_bytes::<$tile>(data);
     // Value `i` (0..256) of a block of the file.
     let value = |blk: &[u8], i: usize| {
         let (s, e) = (i / 32, i % 32);
-        (blk[48 + s / 2 * 32 + e] >> (4 * (s % 2))) & 15 | ((blk[16 + e] >> s) & 1) << 4
+        let high = if $low == 48 { (blk[16 + e] >> s) & 1 } else { 0 };
+        (blk[$low + s / 2 * 32 + e] >> (4 * (s % 2))) & 15 | high << 4
     };
     for row in 0..rows {
         for k in 0..bpr {
-            let (tile, blk) = (&tiles[row / 4 * bpr + k], &raw[(row * bpr + k) * 176..][..176]);
+            let (tile, blk) = (&tiles[row / 4 * bpr + k], &raw[(row * bpr + k) * BYTES..][..BYTES]);
             let gpu = tile.for_gpu();
             for i in 0..256 {
                 let (s, e) = (i / 32, i % 32);
                 assert_eq!(tile.q(s, row % 4, e), value(blk, i), "row {row} block {k} value {i}");
-                let g = (gpu.qs[s / 2][row % 4][e] >> (4 * (s % 2))) & 15 | ((gpu.qh[row % 4][e] >> s) & 1) << 4;
+                let high = { let ($g, $s, $r, $e) = (&gpu, s, row % 4, e); $gpu_high };
+                let g = (gpu.qs[s / 2][row % 4][e] >> (4 * (s % 2))) & 15 | high << 4;
                 assert_eq!(g, value(blk, i), "GPU order: row {row} block {k} value {i}");
             }
         }
@@ -370,12 +375,12 @@ fn q5_k_exact() {
     }
     let n_rg = rows.div_ceil(4);
     let mut out = vec![[0.0f32; 4]; n_rg * b];
-    gemm_tile4_q5k_batch_flat(tiles, bpr, b, &flat, &mut out);
+    $gemm(tiles, bpr, b, &flat, &mut out);
     for rg in 0..n_rg {
         let row = &tiles[rg * bpr..(rg + 1) * bpr];
         for t in 0..b {
             let act: Vec<Q8KBlock> = (0..bpr).map(|k| flat[k * b + t]).collect();
-            let got = gemv_tile4_q5k(row, &act);
+            let got = $gemv(row, &act);
             for r in 0..4 {
                 for (tile, a) in row.iter().zip(&act) {
                     let dot = |s: usize| (0..32).map(|e| tile.q(s, r, e) as i32 * a.qs[32 * s + e] as i32).sum::<i32>();
@@ -385,12 +390,16 @@ fn q5_k_exact() {
                     let (mut one, mut a1) = (*tile, *a);
                     a1.d = 1.0;
                     (one.d_f16, one.dmin_f16) = ([f32_to_f16(1.0); 4], [0; 4]);
-                    assert_eq!(gemv_tile4_q5k(&[one], &[a1])[r], isum as f32, "sum {rg} {t} {r}");
+                    assert_eq!($gemv(&[one], &[a1])[r], isum as f32, "sum {rg} {t} {r}");
                     (one.d_f16, one.dmin_f16) = ([0; 4], [f32_to_f16(1.0); 4]);
-                    assert_eq!(gemv_tile4_q5k(&[one], &[a1])[r], -bias as f32, "minimums {rg} {t} {r}");
+                    assert_eq!($gemv(&[one], &[a1])[r], -bias as f32, "minimums {rg} {t} {r}");
                 }
                 assert_eq!(out[rg * b + t][r].to_bits(), got[r].to_bits(), "batch differs from decode: {rg} {t} {r}");
             }
         }
     }
 }
+    };
+}
+nibble_exact!(q4_k_exact, Q4K, Q4, Tile4x256Q4, gemv_tile4_q4, gemm_tile4_q4_batch_flat, 16, |_g, _s, _r, _e| 0);
+nibble_exact!(q5_k_exact, Q5K, Q5K, Tile4x256Q5K, gemv_tile4_q5k, gemm_tile4_q5k_batch_flat, 48, |g, s, r, e| (g.qh[r][e] >> s) & 1);

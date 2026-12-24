@@ -1,6 +1,6 @@
-//! The weight order of the x86 `Q2_K`, `Q3_K`, `Q5_K`, `Q6_K`, `IQ4_XS` and unpacked `IQ2` and `IQ3` kernels.
+//! The weight order of the x86 `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS` and unpacked `IQ2` and `IQ3` kernels.
 //!
-//! These formats have one scale per 16 values (`Q5_K`, `IQ3`, `IQ4_XS`: 32, two neighbours with the same one). Their tiles are rearranged so that a sub-block stays in
+//! These formats have one scale per 16 values (`Q4_K`, `Q5_K`, `IQ3`, `IQ4_XS`: 32, two neighbours with the same one). Their tiles are rearranged so that a sub-block stays in
 //! one 32-bit lane: values `4j .. 4j + 4` of sub-block `s` are the lane `4 (s % 2) + s % 8 / 2` of vector
 //! `[s / 8][j]`, and the activations are put in the same order. A lane sums 16 products before its one
 //! multiplication by the scale. The scales are stored even sub-blocks first (`Q6_K`: lane by lane). ARM keeps the file's order.
@@ -354,30 +354,81 @@ impl LaneActs {
     }
 }
 
+/// Activations of one block by lanes for `Q4_K` and `Q5_K`, whose values are unsigned and whose minimums take the
+/// sums of the block as they are. The engine calls a kernel for 16 to 32 row groups at a time and every call
+/// rearranges the activations again: with [`LaneActs`] and its unused sums prompts were read 2-5% slower.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub(crate) struct PlainActs {
+    /// `[j][half 0, half 1]`.
+    pub x: [[i8; 64]; 4],
+    /// Sums of the 32-value sub-blocks.
+    pub bsums: [i16; 8],
+    pub d: f32,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl PlainActs {
+    pub const ZERO: Self = Self { x: [[0; 64]; 4], bsums: [0; 8], d: 0.0 };
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn set(&mut self, a: &Q8KBlock) {
+        for h in 0..2 {
+            let p = a.qs.as_ptr().add(128 * h) as *const __m256i;
+            let v = |c: usize| _mm256_loadu_si256(p.add(c));
+            let x = transpose4_avx2([v(0), v(1), v(2), v(3)]);
+            for j in 0..4 {
+                _mm256_store_si256((self.x[j].as_mut_ptr() as *mut __m256i).add(h), x[j]);
+            }
+        }
+        self.bsums = a.bsums;
+        self.d = a.d;
+    }
+
+    /// The vectors `[h][j]`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn half(&self, h: usize) -> [__m256i; 4] {
+        let v = |j: usize| _mm256_load_si256((self.x[j].as_ptr() as *const __m256i).add(h));
+        [v(0), v(1), v(2), v(3)]
+    }
+
+    /// The vectors `j` with both halves.
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    pub unsafe fn both(&self) -> [__m512i; 4] {
+        let v = |j: usize| _mm512_load_si512(self.x[j].as_ptr() as *const __m512i);
+        [v(0), v(1), v(2), v(3)]
+    }
+}
+
 /// Tokens that share one unpacked tile. With 16 the tile was fetched from memory too often: 5-12% slower.
 #[cfg(target_arch = "x86_64")]
 pub(crate) const LANE_TOKENS: usize = 64;
 
-/// Runs `$body` for every tile `$t` and every group of up to [`LANE_TOKENS`] tokens `$x` with their outputs
+/// `$off` is the offset for [`LaneActs`], or `plain` for [`PlainActs`]. Runs `$body` for every tile `$t` and every group of up to [`LANE_TOKENS`] tokens `$x` with their outputs
 /// `$o`; the activations of a group are rearranged once per block. Blocks are added in decode order.
 #[cfg(target_arch = "x86_64")]
 macro_rules! lane_batch {
-    ($off:expr, $tiles:ident, $bpr:ident, $b_cnt:ident, $acts:ident, $out:ident, |$t:ident, $x:ident, $o:ident| $body:block) => {
+    (plain, $($rest:tt)*) => { lane_batch!(@ PlainActs, (), $($rest)*) };
+    (@ $acts_t:ident, ($($off:expr)?), $tiles:ident, $bpr:ident, $b_cnt:ident, $acts:ident, $out:ident, |$t:ident, $x:ident, $o:ident| $body:block) => {
         let n_rg = $tiles.len() / $bpr;
         $out[..n_rg * $b_cnt].fill([0.0; 4]);
         // Clears only what is used: most batches of a MoE expert have a few tokens.
-        let mut x = [const { std::mem::MaybeUninit::<LaneActs>::uninit() }; LANE_TOKENS];
+        let mut x = [const { std::mem::MaybeUninit::<$acts_t>::uninit() }; LANE_TOKENS];
         let used = LANE_TOKENS.min($b_cnt);
         for x in &mut x[..used] {
-            x.write(LaneActs::ZERO);
+            x.write($acts_t::ZERO);
         }
         // SAFETY: the first `used` were written above.
-        let x = std::slice::from_raw_parts_mut(x.as_mut_ptr() as *mut LaneActs, used);
+        let x = std::slice::from_raw_parts_mut(x.as_mut_ptr() as *mut $acts_t, used);
         for first in (0..$b_cnt).step_by(LANE_TOKENS) {
             let n = LANE_TOKENS.min($b_cnt - first);
             for b in 0..$bpr {
                 for (a, x) in $acts[b * $b_cnt + first..][..n].iter().zip(x.iter_mut()) {
-                    x.set(a, $off);
+                    x.set(a $(, $off)?);
                 }
                 for j in 0..n_rg {
                     let $t = &$tiles[j * $bpr + b];
@@ -391,6 +442,7 @@ macro_rules! lane_batch {
             }
         }
     };
+    ($off:expr, $($rest:tt)*) => { lane_batch!(@ LaneActs, ($off), $($rest)*) };
 }
 #[cfg(target_arch = "x86_64")]
 pub(crate) use lane_batch;

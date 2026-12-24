@@ -328,9 +328,10 @@ impl TiledMatrix {
         )
     }
 
+    /// No kernel reads the transposed copies since `Q4_K` has the lane order.
     #[inline]
     pub fn needs_transposed_q8k(&self) -> bool {
-        cfg!(target_arch = "x86_64") && matches!(self, Self::Q4 { .. })
+        false
     }
 
     #[inline]
@@ -1069,13 +1070,7 @@ impl TiledMatrix {
                             tile.sc[s][r_local] = sc[s];
                             tile.mn[r_local][s] = mn[s];
                         }
-                        let qs_src = &blk[16..144];
-                        // In Q4_K, chunk `pair` (0..4) already stores sub-block `2*pair` in low nibble
-                        // and sub-block `2*pair + 1` in high nibble across 32 bytes!
-                        for pair in 0..4 {
-                            tile.qs[pair][r_local]
-                                .copy_from_slice(&qs_src[pair * 32..pair * 32 + 32]);
-                        }
+                        tile.set_row(r_local, &blk[16..144]);
                     }
                 } else if dtype == GgmlType::Q4_0 {
                     // Exact sign-folded repack of up to 8 x Q4_0 blocks into Tile4x256Q4
@@ -1141,14 +1136,7 @@ impl TiledMatrix {
                                 0
                             };
                         }
-                        for pair in 0..4 {
-                            let s0 = 2 * pair;
-                            let s1 = 2 * pair + 1;
-                            for j in 0..32 {
-                                tile.qs[pair][r_local][j] =
-                                    (nibbles[s0][j] & 0x0F) | ((nibbles[s1][j] & 0x0F) << 4);
-                            }
-                        }
+                        tile.set_codes(r_local, &nibbles);
                     }
                 } else {
                     // General asymmetric Q4_K-style quantizer for F32/F16/BF16/Q5_K/Q6_K/Q8_0
@@ -1792,7 +1780,7 @@ impl TiledMatrix {
     /// against all `batch_acts` tokens simultaneously (`up to 8x` less weight bandwidth & unpacking!).
     ///
     /// `batch_acts_t` must hold the same activations as `batch_acts`, converted with
-    /// [`transpose_q8k_subblocks`] (only the Q4 kernel reads it).
+    /// [`transpose_q8k_subblocks`] (no kernel reads it now).
     #[inline]
     pub fn gemm_row_group_batch(
         &self,

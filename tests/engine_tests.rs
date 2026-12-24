@@ -580,11 +580,11 @@ fn test_tile4_q2_and_q3_lloyd_max_accuracy() {
 }
 
 
-/// Batched Q4 GEMM (sub-block-transposed activations) must match the per-token GEMV kernel
+/// Batched Q4 GEMM must match the per-token GEMV kernel
 /// for every token, including a zero activation block (skipped path) and odd batch sizes.
 #[test]
 fn test_gemm_tile4_q4_batch_matches_per_token_gemv() {
-    use beebit::simd::{gemm_tile4_q4_batch, transpose_q8k_subblocks};
+    use beebit::simd::gemm_tile4_q4_batch_flat;
 
     let rows = 8;
     let cols = 1024;
@@ -608,23 +608,12 @@ fn test_gemm_tile4_q4_batch_matches_per_token_gemv() {
             quantize_f32_to_q8k(&x, &mut blk);
             acts.push(blk);
         }
-        let acts_t: Vec<Vec<Q8KBlock>> = acts
-            .iter()
-            .map(|row| {
-                let mut out = row.clone();
-                for (s, d) in row.iter().zip(out.iter_mut()) {
-                    transpose_q8k_subblocks(s, d);
-                }
-                out
-            })
-            .collect();
-        let refs: Vec<&[Q8KBlock]> = acts.iter().map(|v| v.as_slice()).collect();
-        let refs_t: Vec<&[Q8KBlock]> = acts_t.iter().map(|v| v.as_slice()).collect();
+        let flat: Vec<Q8KBlock> = (0..blocks_per_row).flat_map(|k| acts.iter().map(move |a| a[k])).collect();
 
         for rg in 0..rows / 4 {
             let sl = &tiles[rg * blocks_per_row..(rg + 1) * blocks_per_row];
             let mut out = vec![[0.0f32; 4]; b];
-            gemm_tile4_q4_batch(sl, &refs, &refs_t, &mut out);
+            gemm_tile4_q4_batch_flat(sl, blocks_per_row, b, &flat, &mut out);
             for t in 0..b {
                 let want = gemv_tile4_q4(sl, &acts[t]);
                 for k in 0..4 {
@@ -1470,7 +1459,7 @@ fn test_bitnet_w158a8_and_exact_relu2_zero_skip_parity() {
 
 #[test]
 fn test_flat_q4_and_q6_batch_gemm_bit_exact_vs_gemv() {
-    use beebit::simd::{gemm_tile4_q4_batch_flat, gemm_tile4_q6_batch_flat, gemv_tile4_q6, transpose_q8k_subblocks, Tile4x256Q6};
+    use beebit::simd::{gemm_tile4_q4_batch_flat, gemm_tile4_q6_batch_flat, gemv_tile4_q6, Tile4x256Q6};
 
     let rows = 16usize;
     let cols = 1024usize;
@@ -1505,7 +1494,6 @@ fn test_flat_q4_and_q6_batch_gemm_bit_exact_vs_gemv() {
     for &b in &[1usize, 3, 4, 5, 13, 32] {
         let mut acts_tok = Vec::with_capacity(b);
         let mut acts_flat = vec![Q8KBlock::default(); bpr * b];
-        let mut acts_t_flat = vec![Q8KBlock::default(); bpr * b];
         for bi in 0..b {
             let mut x = det_rand(3000 + bi as u64, cols, 1.8);
             if bi == 2 {
@@ -1515,14 +1503,13 @@ fn test_flat_q4_and_q6_batch_gemm_bit_exact_vs_gemv() {
             quantize_f32_to_q8k(&x, &mut blk);
             for k in 0..bpr {
                 acts_flat[k * b + bi] = blk[k];
-                transpose_q8k_subblocks(&blk[k], &mut acts_t_flat[k * b + bi]);
             }
             acts_tok.push(blk);
         }
 
         let n_rg = rows / 4;
         let mut out_q4 = vec![[0.0f32; 4]; n_rg * b];
-        gemm_tile4_q4_batch_flat(q4_tiles, bpr, b, &acts_flat, &acts_t_flat, &mut out_q4);
+        gemm_tile4_q4_batch_flat(q4_tiles, bpr, b, &acts_flat, &mut out_q4);
         let mut out_q6 = vec![[0.0f32; 4]; n_rg * b];
         gemm_tile4_q6_batch_flat(q6_tiles, bpr, b, &acts_flat, &mut out_q6);
 

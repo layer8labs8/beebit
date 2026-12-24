@@ -61,7 +61,7 @@ fn bench_prefill_gemm_kernels() {
         println!("{name:8} {:6.1} GMAC/s", macs / best / 1e9);
     };
     let q4 = fill::<Tile4x256Q4>(n, 1, |t| { t.d_f16 = [H; 4]; t.dmin_f16 = [H; 4]; });
-    time("Q4_K", &mut |o| gemm_tile4_q4_batch_flat(&q4, bpr, b_cnt, &acts, &acts, o));
+    time("Q4_K", &mut |o| gemm_tile4_q4_batch_flat(&q4, bpr, b_cnt, &acts, o));
     let q5 = fill::<Tile4x256Q5K>(n, 2, |t| { t.d_f16 = [H; 4]; t.dmin_f16 = [H; 4]; });
     time("Q5_K", &mut |o| gemm_tile4_q5k_batch_flat(&q5, bpr, b_cnt, &acts, o));
     let q6 = fill::<Tile4x256Q6>(n, 3, |t| t.d_f16 = [H; 4]);

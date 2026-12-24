@@ -3,8 +3,8 @@
 use super::*;
 
 // ------------------------------------------------------------------------------------------
-// Native Q5_0 (`Tile4x256Q5_0`, 704 B) kernels; those of Q5_K (`Tile4x256Q5K`, 720 B) are at the end and use
-// the lane order of `lanes` on x86.
+// Native Q5_0 (`Tile4x256Q5_0`, 704 B) kernels; those of Q5_K (`Tile4x256Q5K`, 720 B) are at the end; on
+// x86 they are shared with Q4_K, see `q4k`.
 // Unsigned 5-bit q in 0..=31 => max(maddubs(q, x)) = 31*128*2 = 7,936.
 // Summing 8 k-steps in i16 would overflow (63,488 > 32,767), so batched GEMM splits k=0..4
 // and k=4..8 into two i16 accumulators (<= 31,744 each), widens both via madd_epi16, and adds in i32.
@@ -532,10 +532,10 @@ pub fn gemv_tile4_q5k(tiles: &[Tile4x256Q5K], act: &[Q8KBlock]) -> [f32; 4] {
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx512_vnni() {
-            return unsafe { gemv_tile4_q5k_vnni(tiles, act) };
+            return unsafe { gemv_nib_vnni(tiles, act) };
         }
         if has_avx2_fma_f16c() {
-            return unsafe { gemv_tile4_q5k_avx2(tiles, act) };
+            return unsafe { gemv_nib_avx2(tiles, act) };
         }
     }
     #[cfg(target_arch = "aarch64")]
@@ -576,241 +576,21 @@ pub(super) fn q5k_pack_row(blk: &[u8], tile: &mut Tile4x256Q5K, r: usize) {
 #[target_feature(enable = "avx2")]
 unsafe fn q5k_pack_row_avx2(qh: &[u8], qs: &[u8], tile: &mut Tile4x256Q5K, r: usize) {
     assert!(qh.len() == 32 && qs.len() == 128);
-    let (m0f, one) = (_mm256_set1_epi8(0x0F), _mm256_set1_epi8(1));
+    let one = _mm256_set1_epi8(1);
     let hb = _mm256_loadu_si256(qh.as_ptr() as *const __m256i);
-    let (mut low, mut high) = ([[_mm256_setzero_si256(); 4]; 2], _mm256_setzero_si256());
+    let mut high = _mm256_setzero_si256();
     for h in 0..2 {
-        let (mut l, mut b) = ([_mm256_setzero_si256(); 4], [_mm256_setzero_si256(); 4]);
-        for k in 0..4 {
-            let s = 4 * h + k;
-            let raw = _mm256_loadu_si256(qs.as_ptr().add(s / 2 * 32) as *const __m256i);
-            l[k] = _mm256_and_si256(if s % 2 == 0 { raw } else { _mm256_srli_epi16::<4>(raw) }, m0f);
-            b[k] = _mm256_and_si256(_mm256_srl_epi16(hb, _mm_cvtsi32_si128(s as i32)), one);
+        let mut b = [_mm256_setzero_si256(); 4];
+        for (k, b) in b.iter_mut().enumerate() {
+            *b = _mm256_and_si256(_mm256_srl_epi16(hb, _mm_cvtsi32_si128((4 * h + k) as i32)), one);
         }
-        low[h] = transpose4_avx2(l);
         for (j, v) in transpose4_avx2(b).into_iter().enumerate() {
             high = _mm256_or_si256(high, _mm256_sll_epi16(v, _mm_cvtsi32_si128((h + 2 * j) as i32)));
         }
     }
     let row = &mut tile.qs.as_flattened_mut().as_flattened_mut()[128 * r..][..128];
-    store4_avx2(&low, row.try_into().expect("128 bytes"));
+    nib_pack_avx2(qs, row.try_into().expect("128 bytes"));
     _mm256_storeu_si256(tile.qh[r].as_mut_ptr() as *mut __m256i, high);
-}
-
-/// The values of half `h` of row `r` by lanes.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-#[inline]
-unsafe fn q5k_values_avx2(tile: &Tile4x256Q5K, r: usize, h: usize) -> [__m256i; 4] {
-    let (m0f, m10) = (_mm256_set1_epi8(0x0F), _mm256_set1_epi8(0x10));
-    let p = (tile.qs.as_ptr() as *const u8).add(128 * r + 32 * h);
-    let (a, b) = (_mm256_loadu_si256(p as *const __m256i), _mm256_loadu_si256(p.add(64) as *const __m256i));
-    let c = _mm256_loadu_si256(tile.qh[r].as_ptr() as *const __m256i);
-    let c = if h == 0 { c } else { _mm256_srli_epi16::<1>(c) };
-    let f = |lo: __m256i, hi: __m256i| _mm256_or_si256(_mm256_and_si256(lo, m0f), _mm256_and_si256(hi, m10));
-    [
-        f(a, _mm256_slli_epi16::<4>(c)),
-        f(_mm256_srli_epi16::<4>(a), _mm256_slli_epi16::<2>(c)),
-        f(b, c),
-        f(_mm256_srli_epi16::<4>(b), _mm256_srli_epi16::<2>(c)),
-    ]
-}
-
-/// The scales of half `h` of row `r`; every 32-bit lane holds its sub-block's scale twice as i16.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-#[inline]
-unsafe fn q5k_scales_avx2(tile: &Tile4x256Q5K, r: usize, h: usize) -> __m256i {
-    let sc = _mm256_broadcastsi128_si256(_mm_loadu_si128(tile.sc[4 * h].as_ptr() as *const __m128i));
-    let first = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, -1, 0, -1, 4, -1, 4, -1, 8, -1, 8, -1, 12, -1, 12, -1));
-    _mm256_shuffle_epi8(sc, _mm256_add_epi16(first, _mm256_set1_epi16(r as i16)))
-}
-
-/// Scaled sums of one half row. 8 products are at most `8 * 31 * 127` and fit in i16.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-#[inline]
-unsafe fn q5k_dot_avx2(q: &[__m256i; 4], x: &[__m256i; 4], scale: __m256i) -> __m256i {
-    let a = _mm256_add_epi16(_mm256_maddubs_epi16(q[0], x[0]), _mm256_maddubs_epi16(q[1], x[1]));
-    let b = _mm256_add_epi16(_mm256_maddubs_epi16(q[2], x[2]), _mm256_maddubs_epi16(q[3], x[3]));
-    _mm256_madd_epi16(_mm256_add_epi16(a, b), scale)
-}
-
-/// Scaled sums of two rows (`[h][j]` values, `[h]` scales) for the four tokens `x`: `[row a, row b]` as two
-/// pairs of partial sums per token. Every loaded vector is used more than once.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-#[inline]
-unsafe fn q5k_dot_2x4_avx2(
-    qa: *const __m256i,
-    qb: *const __m256i,
-    sa: *const __m256i,
-    sb: *const __m256i,
-    x: [*const __m256i; 4],
-) -> [__m128i; 4] {
-    macro_rules! half {
-        ($h:expr) => {{
-            let (mut a0, mut a1, mut a2, mut a3);
-            let (mut b0, mut b1, mut b2, mut b3);
-            {
-                let (wa, wb) = (*qa.add(4 * $h), *qb.add(4 * $h));
-                let (x0, x1, x2, x3) = (*x[0].add($h), *x[1].add($h), *x[2].add($h), *x[3].add($h));
-                a0 = _mm256_maddubs_epi16(wa, x0);
-                a1 = _mm256_maddubs_epi16(wa, x1);
-                a2 = _mm256_maddubs_epi16(wa, x2);
-                a3 = _mm256_maddubs_epi16(wa, x3);
-                b0 = _mm256_maddubs_epi16(wb, x0);
-                b1 = _mm256_maddubs_epi16(wb, x1);
-                b2 = _mm256_maddubs_epi16(wb, x2);
-                b3 = _mm256_maddubs_epi16(wb, x3);
-            }
-            for j in 1..4 {
-                let (wa, wb) = (*qa.add(4 * $h + j), *qb.add(4 * $h + j));
-                let k = 2 * j + $h;
-                let (x0, x1, x2, x3) = (*x[0].add(k), *x[1].add(k), *x[2].add(k), *x[3].add(k));
-                a0 = _mm256_add_epi16(a0, _mm256_maddubs_epi16(wa, x0));
-                a1 = _mm256_add_epi16(a1, _mm256_maddubs_epi16(wa, x1));
-                a2 = _mm256_add_epi16(a2, _mm256_maddubs_epi16(wa, x2));
-                a3 = _mm256_add_epi16(a3, _mm256_maddubs_epi16(wa, x3));
-                b0 = _mm256_add_epi16(b0, _mm256_maddubs_epi16(wb, x0));
-                b1 = _mm256_add_epi16(b1, _mm256_maddubs_epi16(wb, x1));
-                b2 = _mm256_add_epi16(b2, _mm256_maddubs_epi16(wb, x2));
-                b3 = _mm256_add_epi16(b3, _mm256_maddubs_epi16(wb, x3));
-            }
-            let (sa, sb) = (*sa.add($h), *sb.add($h));
-            (
-                _mm256_madd_epi16(a0, sa), _mm256_madd_epi16(a1, sa),
-                _mm256_madd_epi16(a2, sa), _mm256_madd_epi16(a3, sa),
-                _mm256_madd_epi16(b0, sb), _mm256_madd_epi16(b1, sb),
-                _mm256_madd_epi16(b2, sb), _mm256_madd_epi16(b3, sb),
-            )
-        }};
-    }
-    let u = half!(0);
-    let v = half!(1);
-    [
-        hsum2_epi32_pairs(_mm256_add_epi32(u.0, v.0), _mm256_add_epi32(u.4, v.4)),
-        hsum2_epi32_pairs(_mm256_add_epi32(u.1, v.1), _mm256_add_epi32(u.5, v.5)),
-        hsum2_epi32_pairs(_mm256_add_epi32(u.2, v.2), _mm256_add_epi32(u.6, v.6)),
-        hsum2_epi32_pairs(_mm256_add_epi32(u.3, v.3), _mm256_add_epi32(u.7, v.7)),
-    ]
-}
-
-/// The float scales of a tile and its minimums as i16.
-#[cfg(target_arch = "x86_64")]
-struct Q5kMins {
-    d: __m128,
-    dmin: __m128,
-    mn: [__m128i; 4],
-}
-
-#[cfg(target_arch = "x86_64")]
-impl Q5kMins {
-    #[target_feature(enable = "avx2,fma,f16c")]
-    #[inline]
-    unsafe fn of(tile: &Tile4x256Q5K) -> Self {
-        let mn = |r: usize| _mm_cvtepu8_epi16(_mm_loadl_epi64(tile.mn[r].as_ptr() as *const __m128i));
-        Self {
-            d: _mm_cvtph_ps(_mm_loadl_epi64(tile.d_f16.as_ptr() as *const __m128i)),
-            dmin: _mm_cvtph_ps(_mm_loadl_epi64(tile.dmin_f16.as_ptr() as *const __m128i)),
-            mn: [mn(0), mn(1), mn(2), mn(3)],
-        }
-    }
-
-    /// `acc + (d * a) * isum - (dmin * a) * (mn . bsums)` of the four rows.
-    #[target_feature(enable = "avx2,fma,f16c")]
-    #[inline]
-    unsafe fn add4(&self, ad: f32, bsums: __m128i, isum: __m128i, acc: __m128) -> __m128 {
-        let m = |r: usize| _mm_madd_epi16(self.mn[r], bsums);
-        let bias = hsum4_epi32_128_fast(m(0), m(1), m(2), m(3));
-        let ad = _mm_set1_ps(ad);
-        let acc = _mm_fmadd_ps(_mm_mul_ps(self.d, ad), _mm_cvtepi32_ps(isum), acc);
-        _mm_fnmadd_ps(_mm_mul_ps(self.dmin, ad), _mm_cvtepi32_ps(bias), acc)
-    }
-}
-
-/// Sums of the 32-value sub-blocks.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-#[inline]
-unsafe fn q5k_bsums(a: &LaneActs) -> __m128i {
-    // The first halves of all sub-blocks come before the second ones.
-    let s = _mm256_load_si256(a.sums.as_ptr() as *const __m256i);
-    _mm_add_epi16(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn gemv_tile4_q5k_avx2(tiles: &[Tile4x256Q5K], act: &[Q8KBlock]) -> [f32; 4] {
-    let mut acc = _mm_setzero_ps();
-    for (tile, a) in tiles.iter().zip(act) {
-        prefetch_next_tile(tile);
-        let mut isum = [_mm256_setzero_si256(); 4];
-        for h in 0..2 {
-            let p = a.qs.as_ptr().add(128 * h) as *const __m256i;
-            let x = |c: usize| _mm256_loadu_si256(p.add(c));
-            let x = transpose4_avx2([x(0), x(1), x(2), x(3)]);
-            for r in 0..4 {
-                let v = q5k_dot_avx2(&q5k_values_avx2(tile, r, h), &x, q5k_scales_avx2(tile, r, h));
-                isum[r] = _mm256_add_epi32(isum[r], v);
-            }
-        }
-        let bsums = _mm_loadu_si128(a.bsums.as_ptr() as *const __m128i);
-        acc = Q5kMins::of(tile).add4(a.d, bsums, hsum4_epi32_avx2(isum[0], isum[1], isum[2], isum[3]), acc);
-    }
-    let mut out = [0.0f32; 4];
-    _mm_storeu_ps(out.as_mut_ptr(), acc);
-    out
-}
-
-/// The values of the four rows by lanes, and their scales as i32.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
-#[inline]
-unsafe fn q5k_rows_vnni(tile: &Tile4x256Q5K) -> [([__m512i; 4], __m512i); 4] {
-    let (m0f, m10) = (_mm512_set1_epi8(0x0F), _mm512_set1_epi8(0x10));
-    let sc = _mm512_castsi256_si512(_mm256_loadu_si256(tile.sc.as_ptr() as *const __m256i));
-    // Sub-blocks 0..4 twice, then 4..8 twice.
-    let sc = _mm512_shuffle_i64x2::<0b01_01_00_00>(sc, sc);
-    let mut rows = [([m0f; 4], m0f); 4];
-    for (r, row) in rows.iter_mut().enumerate() {
-        let p = (tile.qs.as_ptr() as *const __m512i).add(2 * r);
-        let (a, b) = (_mm512_loadu_si512(p), _mm512_loadu_si512(p.add(1)));
-        let c = _mm512_broadcast_i64x4(_mm256_loadu_si256(tile.qh[r].as_ptr() as *const __m256i));
-        let c = _mm512_srlv_epi64(c, _mm512_setr_epi64(0, 0, 0, 0, 1, 1, 1, 1));
-        // (lo & 0x0F) | (hi & 0x10)
-        let f = |lo: __m512i, hi: __m512i| _mm512_ternarylogic_epi32::<0xF8>(_mm512_and_si512(lo, m0f), hi, m10);
-        let q = [
-            f(a, _mm512_slli_epi16::<4>(c)),
-            f(_mm512_srli_epi16::<4>(a), _mm512_slli_epi16::<2>(c)),
-            f(b, c),
-            f(_mm512_srli_epi16::<4>(b), _mm512_srli_epi16::<2>(c)),
-        ];
-        let scale = _mm512_and_si512(_mm512_srl_epi32(sc, _mm_cvtsi32_si128(8 * r as i32)), _mm512_set1_epi32(0xFF));
-        *row = (q, scale);
-    }
-    rows
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
-unsafe fn gemv_tile4_q5k_vnni(tiles: &[Tile4x256Q5K], act: &[Q8KBlock]) -> [f32; 4] {
-    let z = _mm512_setzero_si512();
-    let mut acc = _mm_setzero_ps();
-    for (tile, a) in tiles.iter().zip(act) {
-        prefetch_next_tile(tile);
-        let (x, _) = lane_acts_vnni(a);
-        let rows = q5k_rows_vnni(tile);
-        let mut isum = [z; 4];
-        for r in 0..4 {
-            isum[r] = lane_dot_vnni(&rows[r].0, &x, z, rows[r].1);
-        }
-        let bsums = _mm_loadu_si128(a.bsums.as_ptr() as *const __m128i);
-        acc = Q5kMins::of(tile).add4(a.d, bsums, hsum4_epi32_avx512(&isum), acc);
-    }
-    let mut out = [0.0f32; 4];
-    _mm_storeu_ps(out.as_mut_ptr(), acc);
-    out
 }
 
 /// Block-major batched GEMM over `Tile4x256Q5K` (`acts_flat[b * b_cnt + bi]`): each tile is unpacked once
@@ -827,103 +607,13 @@ pub fn gemm_tile4_q5k_batch_flat(
         let n_rg = tiles.len() / bpr;
         assert!(n_rg * bpr == tiles.len() && out_batch.len() >= n_rg * b_cnt && acts_flat.len() >= bpr * b_cnt);
         if has_avx512_vnni() {
-            return unsafe { gemm_tile4_q5k_batch_flat_vnni(tiles, bpr, b_cnt, acts_flat, out_batch) };
+            return unsafe { gemm_nib_vnni(tiles, bpr, b_cnt, acts_flat, out_batch) };
         }
-        return unsafe { gemm_tile4_q5k_batch_flat_avx2(tiles, bpr, b_cnt, acts_flat, out_batch) };
+        return unsafe { gemm_nib_avx2(tiles, bpr, b_cnt, acts_flat, out_batch) };
     }
     #[cfg(target_arch = "aarch64")]
     if has_neon() {
         return gemm_q8k_arm(tiles, bpr, b_cnt, acts_flat, out_batch);
     }
     gemm_tile4_q8k_by_gemv(tiles, bpr, b_cnt, acts_flat, out_batch, gemv_tile4_q5k);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn gemm_tile4_q5k_batch_flat_avx2(
-    tiles: &[Tile4x256Q5K],
-    bpr: usize,
-    b_cnt: usize,
-    acts_flat: &[Q8KBlock],
-    out_batch: &mut [[f32; 4]],
-) {
-    let z = _mm256_setzero_si256();
-    lane_batch!(0, tiles, bpr, b_cnt, acts_flat, out_batch, |tile, acts, out| {
-        let mins = Q5kMins::of(tile);
-        // By row, then by half.
-        let (mut q, mut scale) = ([[[z; 4]; 2]; 4], [[z; 2]; 4]);
-        for r in 0..4 {
-            for h in 0..2 {
-                q[r][h] = q5k_values_avx2(tile, r, h);
-                scale[r][h] = q5k_scales_avx2(tile, r, h);
-            }
-        }
-        // Two rows and four tokens at a time: every loaded vector is used more than once. Each pair of rows has its
-        // own loop over the tokens (in one loop the compiler keeps the activations for both pairs and spills
-        // everything), with plain pointers (iterators stayed real calls).
-        let n = acts.len();
-        let (acts, out) = (acts.as_ptr(), out.as_mut_ptr() as *mut [f32; 4]);
-        let whole = n / 4 * 4;
-        let mut part = std::mem::MaybeUninit::<[[__m128i; 2]; LANE_TOKENS]>::uninit();
-        let part = part.as_mut_ptr() as *mut [__m128i; 2];
-        for p in 0..2 {
-            let (qa, qb) = (q[2 * p].as_ptr() as *const __m256i, q[2 * p + 1].as_ptr() as *const __m256i);
-            let (sa, sb) = (scale[2 * p].as_ptr(), scale[2 * p + 1].as_ptr());
-            let mut i = 0;
-            while i < whole {
-                let x = |t: usize| acts.add(i + t) as *const __m256i;
-                let s = q5k_dot_2x4_avx2(qa, qb, sa, sb, [x(0), x(1), x(2), x(3)]);
-                (*part.add(i))[p] = s[0];
-                (*part.add(i + 1))[p] = s[1];
-                (*part.add(i + 2))[p] = s[2];
-                (*part.add(i + 3))[p] = s[3];
-                i += 4;
-            }
-        }
-        let mut i = 0;
-        while i < whole {
-            let [ab, cd] = *part.add(i); // written above for every i < whole
-            let i4 = _mm_add_epi32(_mm_unpacklo_epi64(ab, cd), _mm_unpackhi_epi64(ab, cd));
-            let (a, o) = (&*acts.add(i), out.add(i) as *mut f32);
-            _mm_storeu_ps(o, mins.add4(a.d, q5k_bsums(a), i4, _mm_loadu_ps(o)));
-            i += 1;
-        }
-        while i < n {
-            let (a, o) = (&*acts.add(i), out.add(i) as *mut f32);
-            let mut isum = [z; 4];
-            for h in 0..2 {
-                let x = a.half(h);
-                for r in 0..4 {
-                    isum[r] = _mm256_add_epi32(isum[r], q5k_dot_avx2(&q[r][h], &x, scale[r][h]));
-                }
-            }
-            let i4 = hsum4_epi32_avx2(isum[0], isum[1], isum[2], isum[3]);
-            _mm_storeu_ps(o, mins.add4(a.d, q5k_bsums(a), i4, _mm_loadu_ps(o)));
-            i += 1;
-        }
-    });
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
-unsafe fn gemm_tile4_q5k_batch_flat_vnni(
-    tiles: &[Tile4x256Q5K],
-    bpr: usize,
-    b_cnt: usize,
-    acts_flat: &[Q8KBlock],
-    out_batch: &mut [[f32; 4]],
-) {
-    let z = _mm512_setzero_si512();
-    lane_batch!(0, tiles, bpr, b_cnt, acts_flat, out_batch, |tile, acts, out| {
-        let (mins, rows) = (Q5kMins::of(tile), q5k_rows_vnni(tile));
-        for (a, o) in acts.iter().zip(out) {
-            let x = a.both();
-            let mut isum = [z; 4];
-            for r in 0..4 {
-                isum[r] = lane_dot_vnni(&rows[r].0, &x, z, rows[r].1);
-            }
-            let i4 = hsum4_epi32_avx512(&isum);
-            _mm_storeu_ps(o.as_mut_ptr(), mins.add4(a.d, q5k_bsums(a), i4, _mm_loadu_ps(o.as_ptr())));
-        }
-    });
 }

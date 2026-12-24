@@ -21,6 +21,8 @@ pub const KV_BLOCK_TOKENS: usize = 16;
 const ARENA_MAGIC: &[u8; 8] = b"BEEKVA02";
 const ARENA_HEADER_BYTES: u64 = 24; // 8B magic + 16B model_sig
 const RECORD_HEADER_BYTES: u64 = 32; // 16B hash + 4B num_layers + 4B kv_dim + 8B payload_bytes
+/// The arena of one model never grows past this; then new blocks replace the oldest ones.
+const MAX_ARENA_BYTES: u64 = 4 << 30;
 
 struct CachedBlock {
     /// Contiguous `[K_f16 | V_f16]` slice of length `2 * num_layers * KV_BLOCK_TOKENS * kv_dim`.
@@ -37,7 +39,11 @@ pub struct RadixCacheStats {
 
 pub struct RadixKvCache {
     arena_file: Option<File>,
-    arena_end: u64,
+    /// Hash of the block in every record of the arena, in file order (0 = empty). All records have the same size.
+    slots: Vec<u128>,
+    /// The record the next block goes to.
+    next_slot: usize,
+    max_slots: usize,
     disk_index: HashMap<u128, u64>,
     model_sig: u128,
     num_layers: usize,
@@ -52,7 +58,7 @@ pub struct RadixKvCache {
 }
 
 impl RadixKvCache {
-    /// Creates a new persistent Radix KV-Cache backed by a single append-only `.beekv` arena file.
+    /// Creates a new persistent Radix KV-Cache backed by a single `.beekv` arena file of limited size.
     /// `cache_dir`: optional directory on disk (e.g. `models/.beekv`) for cross-restart persistence.
     pub fn new(
         model_path: &Path,
@@ -67,22 +73,24 @@ impl RadixKvCache {
             ((max_ram_mb.max(8) * 1024 * 1024) / (payload_bytes as usize).max(1)).max(4);
 
         let mut arena_file = None;
-        let mut arena_end = ARENA_HEADER_BYTES;
+        let max_slots = (MAX_ARENA_BYTES / (RECORD_HEADER_BYTES + payload_bytes)).max(64) as usize;
+        let mut slots = Vec::new();
         let mut disk_index = HashMap::new();
         let disabled = cfg.gdn.is_some();
 
         if let Some(ref dir) = cache_dir.filter(|_| !disabled) {
             if fs::create_dir_all(dir).is_ok() {
                 let arena_path = dir.join(format!("arena_{model_sig:032x}.beekv"));
-                if let Ok((f, end, idx)) = open_and_index_arena(
+                if let Ok((f, s, idx)) = open_and_index_arena(
                     &arena_path,
                     model_sig,
                     cfg.num_layers,
                     cfg.kv_dim,
                     payload_bytes,
+                    max_slots,
                 ) {
                     arena_file = Some(f);
-                    arena_end = end;
+                    slots = s;
                     disk_index = idx;
                 }
             }
@@ -90,7 +98,9 @@ impl RadixKvCache {
 
         Self {
             arena_file,
-            arena_end,
+            next_slot: next_slot(&slots, max_slots),
+            slots,
+            max_slots,
             disk_index,
             model_sig,
             num_layers: cfg.num_layers,
@@ -187,7 +197,7 @@ impl RadixKvCache {
     }
 
     /// Persists all newly computed complete 16-token blocks in `tokens` (from `already_cached` onward)
-    /// into both RAM LRU and the single append-only SSD `.beekv` arena file in one sequential burst.
+    /// into both RAM LRU and the SSD `.beekv` arena file.
     pub fn store_prefix(&mut self, tokens: &[u32], already_cached: usize, kv: &KvCache) -> usize {
         if self.disabled {
             return 0;
@@ -195,9 +205,7 @@ impl RadixKvCache {
         let hashes = self.block_hashes(tokens);
         let start_blk = already_cached / KV_BLOCK_TOKENS;
         let total_elems = self.elems_per_block;
-        let payload_bytes = (total_elems * 4) as u64;
         let mut stored = 0usize;
-        let mut sought_to_end = false;
 
         for (b_idx, &h) in hashes.iter().enumerate().skip(start_blk) {
             let pos_start = b_idx * KV_BLOCK_TOKENS;
@@ -222,35 +230,7 @@ impl RadixKvCache {
             }
 
             if !on_disk {
-                if let Some(ref mut f) = self.arena_file {
-                    if !sought_to_end {
-                        if f.seek(SeekFrom::Start(self.arena_end)).is_ok() {
-                            sought_to_end = true;
-                        }
-                    }
-                    if sought_to_end {
-                        let mut hdr = [0u8; RECORD_HEADER_BYTES as usize];
-                        hdr[0..16].copy_from_slice(&h.to_le_bytes());
-                        hdr[16..20].copy_from_slice(&(self.num_layers as u32).to_le_bytes());
-                        hdr[20..24].copy_from_slice(&(self.kv_dim as u32).to_le_bytes());
-                        hdr[24..32].copy_from_slice(&payload_bytes.to_le_bytes());
-                        let raw_bytes = unsafe {
-                            std::slice::from_raw_parts(
-                                kv_f16.as_ptr() as *const u8,
-                                kv_f16.len() * 2,
-                            )
-                        };
-                        if f.write_all(&hdr).is_ok() && f.write_all(raw_bytes).is_ok() {
-                            let payload_off = self.arena_end + RECORD_HEADER_BYTES;
-                            self.disk_index.insert(h, payload_off);
-                            self.arena_end = payload_off + payload_bytes;
-                        } else {
-                            // Truncate back to last clean boundary on write error
-                            let _ = f.set_len(self.arena_end);
-                            sought_to_end = false;
-                        }
-                    }
-                }
+                self.write_arena_block(h, &kv_f16);
             }
 
             if !in_ram {
@@ -259,12 +239,57 @@ impl RadixKvCache {
             }
         }
 
-        if sought_to_end {
-            if let Some(ref mut f) = self.arena_file {
-                let _ = f.flush();
-            }
-        }
         stored
+    }
+
+    /// Bytes from one record of the arena to the next.
+    fn slot_bytes(&self) -> u64 {
+        RECORD_HEADER_BYTES + (self.elems_per_block * 4) as u64
+    }
+
+    /// Writes one block into the next record. Once the arena is full that is the oldest one: it was emptied
+    /// before, so a program that ends halfway leaves an empty record, never one with wrong values. The empty
+    /// record also shows the next start where to go on.
+    fn write_arena_block(&mut self, h: u128, kv_f16: &[u16]) {
+        let slot_bytes = self.slot_bytes();
+        let Some(f) = self.arena_file.as_mut() else { return };
+        let slot = self.next_slot;
+        let start = ARENA_HEADER_BYTES + slot as u64 * slot_bytes;
+        let mut hdr = [0u8; RECORD_HEADER_BYTES as usize];
+        hdr[0..16].copy_from_slice(&h.to_le_bytes());
+        hdr[16..20].copy_from_slice(&(self.num_layers as u32).to_le_bytes());
+        hdr[20..24].copy_from_slice(&(self.kv_dim as u32).to_le_bytes());
+        hdr[24..32].copy_from_slice(&(slot_bytes - RECORD_HEADER_BYTES).to_le_bytes());
+        // SAFETY: any `u16` slice is readable as twice as many bytes.
+        let raw = unsafe { std::slice::from_raw_parts(kv_f16.as_ptr() as *const u8, kv_f16.len() * 2) };
+        let mut put = |at: u64, bytes: &[u8]| f.seek(SeekFrom::Start(at)).and_then(|_| f.write_all(bytes));
+        let next = (slot + 1) % self.max_slots;
+        let ok = if slot == self.slots.len() {
+            put(start, &hdr).and_then(|_| put(start + RECORD_HEADER_BYTES, raw))
+        } else {
+            put(start + RECORD_HEADER_BYTES, raw).and_then(|_| put(start, &hdr))
+        }
+        // Empty the record after this one.
+        .and_then(|_| if next < self.slots.len() { put(ARENA_HEADER_BYTES + next as u64 * slot_bytes, &[0; 16]) } else { Ok(()) });
+        if ok.is_err() {
+            if slot == self.slots.len() {
+                // The disk is full: back to the last whole record.
+                let _ = f.set_len(start);
+            } else {
+                let _ = put(start, &[0; 16]);
+            }
+            return;
+        }
+        if slot == self.slots.len() {
+            self.slots.push(h);
+        } else {
+            self.slots[slot] = h;
+        }
+        self.disk_index.insert(h, start + RECORD_HEADER_BYTES);
+        if let Some(old) = self.slots.get_mut(next).filter(|_| next != slot) {
+            self.disk_index.remove(&std::mem::take(old));
+        }
+        self.next_slot = next;
     }
 
     fn read_arena_block(
@@ -312,13 +337,22 @@ impl Drop for RadixKvCache {
     }
 }
 
+/// The record to write next: the empty one, else a new one at the end, else the first.
+fn next_slot(slots: &[u128], max_slots: usize) -> usize {
+    slots.iter().position(|&h| h == 0).unwrap_or(if slots.len() < max_slots { slots.len() } else { 0 })
+}
+
+/// The arena file, the block hash of every record in it, and where each block's values are.
+type Arena = (File, Vec<u128>, HashMap<u128, u64>);
+
 fn open_and_index_arena(
     path: &Path,
     model_sig: u128,
     num_layers: usize,
     kv_dim: usize,
     expected_payload_bytes: u64,
-) -> io::Result<(File, u64, HashMap<u128, u64>)> {
+    max_slots: usize,
+) -> io::Result<Arena> {
     let mut f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -341,7 +375,7 @@ fn open_and_index_arena(
         hdr[8..24].copy_from_slice(&model_sig.to_le_bytes());
         f.write_all(&hdr)?;
         f.flush()?;
-        return Ok((f, ARENA_HEADER_BYTES, index));
+        return Ok((f, Vec::new(), index));
     }
 
     let mut fh = [0u8; ARENA_HEADER_BYTES as usize];
@@ -356,12 +390,13 @@ fn open_and_index_arena(
         hdr[8..24].copy_from_slice(&model_sig.to_le_bytes());
         f.write_all(&hdr)?;
         f.flush()?;
-        return Ok((f, ARENA_HEADER_BYTES, index));
+        return Ok((f, Vec::new(), index));
     }
 
+    let mut slots = Vec::new();
     let mut pos = ARENA_HEADER_BYTES;
     let mut rh = [0u8; RECORD_HEADER_BYTES as usize];
-    while pos + RECORD_HEADER_BYTES <= file_len {
+    while slots.len() < max_slots && pos + RECORD_HEADER_BYTES <= file_len {
         if f.read_exact(&mut rh).is_err() {
             break;
         }
@@ -374,9 +409,13 @@ fn open_and_index_arena(
             Some(np) if np <= file_len => np,
             _ => break,
         };
-        if nl == num_layers && kd == kv_dim && payload_len == expected_payload_bytes {
+        if nl != num_layers || kd != kv_dim || payload_len != expected_payload_bytes {
+            break;
+        }
+        if h != 0 {
             index.insert(h, payload_off);
         }
+        slots.push(h);
         pos = next_pos;
         if f.seek(SeekFrom::Start(pos)).is_err() {
             break;
@@ -384,11 +423,18 @@ fn open_and_index_arena(
     }
 
     if pos < file_len {
-        // Self-heal any truncated trailing record from an interrupted write
+        // A record cut short by an interrupted write, or a file from before it had a limit
         let _ = f.set_len(pos);
     }
 
-    Ok((f, pos, index))
+    if slots.len() == max_slots && !slots.contains(&0) {
+        // Full without an empty record (a file from before the limit): empty the first, it is written next.
+        f.seek(SeekFrom::Start(ARENA_HEADER_BYTES))?;
+        f.write_all(&[0; 16])?;
+        index.remove(&std::mem::take(&mut slots[0]));
+    }
+
+    Ok((f, slots, index))
 }
 
 fn compute_model_fingerprint(path: &Path, cfg: &ModelConfig) -> u128 {
@@ -437,6 +483,87 @@ fn chain_hash_block(prev: u128, block: &[u32]) -> u128 {
 mod tests {
     use super::*;
 
+    /// One layer, 4 values per token; the RAM part holds one block, so reads come from the file.
+    fn tiny_cache((file, slots, disk_index): Arena, max_slots: usize) -> RadixKvCache {
+        RadixKvCache {
+            arena_file: Some(file),
+            next_slot: next_slot(&slots, max_slots),
+            slots,
+            max_slots,
+            disk_index,
+            model_sig: 7,
+            num_layers: 1,
+            kv_dim: 4,
+            elems_per_block: 64,
+            max_ram_blocks: 1,
+            ram_blocks: HashMap::new(),
+            lru: VecDeque::new(),
+            disabled: false,
+        }
+    }
+
+    /// The file stops growing at the limit, keeps the newest blocks with their own values, and goes on
+    /// at the right place after a restart, also after one in the middle of a write.
+    #[test]
+    fn arena_keeps_the_newest_blocks_and_does_not_grow() {
+        let dir = std::env::temp_dir().join(format!("beebit_arena_ring_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("arena.beekv");
+        const MAX: usize = 5;
+        let open = |max| tiny_cache(open_and_index_arena(&path, 7, 1, 4, 256, max).unwrap(), max);
+        let block = |h: u128| vec![h as u16 * 3 + 1; 128];
+        let holds = |c: &mut RadixKvCache, h: u128| {
+            let off = *c.disk_index.get(&h)?;
+            Some(c.read_arena_block(off, 64, 256, &mut None).unwrap().kv_f16 == block(h))
+        };
+        let size = |n: u64| ARENA_HEADER_BYTES + n * (RECORD_HEADER_BYTES + 256);
+        let mut c = open(MAX);
+        for h in 1..=40u128 {
+            c.write_arena_block(h, &block(h));
+            // A new start after some of the writes.
+            if h % 7 == 0 {
+                drop(c);
+                c = open(MAX);
+            }
+            assert!(fs::metadata(&path).unwrap().len() <= size(MAX as u64), "block {h}: the file grew");
+            // One record is empty once the file is full.
+            let kept = if h < MAX as u128 { h } else { MAX as u128 - 1 };
+            for old in 1..=h {
+                let want = (old > h - kept).then_some(true);
+                assert_eq!(holds(&mut c, old), want, "after block {h}: block {old}");
+            }
+        }
+        // The program ends after the values of the next block, before its header: nothing wrong is found.
+        let at = ARENA_HEADER_BYTES + c.next_slot as u64 * c.slot_bytes() + RECORD_HEADER_BYTES;
+        let f = c.arena_file.as_mut().unwrap();
+        f.seek(SeekFrom::Start(at)).unwrap();
+        f.write_all(&[9; 256]).unwrap();
+        drop(c);
+        let mut c = open(MAX);
+        assert_eq!(c.disk_index.len(), MAX - 1);
+        for h in 37..=40 {
+            assert_eq!(holds(&mut c, h), Some(true));
+        }
+        drop(c);
+        // A file from before the limit (here: a higher one, all records in use) is cut to it.
+        fs::remove_file(&path).unwrap();
+        let mut c = open(100);
+        for h in 1..=8 {
+            c.write_arena_block(h, &block(h));
+        }
+        drop(c);
+        let mut c = open(3);
+        assert_eq!(fs::metadata(&path).unwrap().len(), size(3));
+        c.write_arena_block(50, &block(50));
+        assert_eq!(holds(&mut c, 50), Some(true));
+        for h in c.disk_index.keys().copied().collect::<Vec<_>>() {
+            assert_eq!(holds(&mut c, h), Some(true), "cut file: block {h}");
+        }
+        drop(c);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A program started while the arena is open holds a copy of the file handle for a moment. The
     /// arena must be free for the next cache all the same.
     #[test]
@@ -444,22 +571,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("beebit_arena_lock_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("arena.beekv");
-        let open = || open_and_index_arena(&path, 7, 1, 4, 64);
-        let (file, arena_end, disk_index) = open().unwrap();
-        let copy = file.try_clone().unwrap();
-        let cache = RadixKvCache {
-            arena_file: Some(file),
-            arena_end,
-            disk_index,
-            model_sig: 7,
-            num_layers: 1,
-            kv_dim: 4,
-            elems_per_block: 16,
-            max_ram_blocks: 4,
-            ram_blocks: HashMap::new(),
-            lru: VecDeque::new(),
-            disabled: false,
-        };
+        let open = || open_and_index_arena(&path, 7, 1, 4, 256, 5);
+        let arena = open().unwrap();
+        let copy = arena.0.try_clone().unwrap();
+        let cache = tiny_cache(arena, 5);
         assert!(open().is_err(), "the arena must be locked while a cache uses it");
         drop(cache);
         let again = open();

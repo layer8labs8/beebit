@@ -74,7 +74,10 @@ length the model was trained for. It can also be set in the app's Settings, or p
 `--kv-type q8` keeps the context memory in 8 bits instead of 16 and needs about 44% less RAM (Qwen3-0.6B at 4096 tokens: 448 to
 252 MiB). It works on the CPU only.
 
-When a chat no longer fits, the oldest messages are dropped. The system prompt and the latest message stay.
+When a chat no longer fits, the oldest messages are dropped. The system prompt and the latest message stay. A reply that
+meets the end of the context is cut; the app says so, and the API returns `length` as the end reason.
+
+Text that was already read is kept on the disk (`.beekv` next to the models), at most 4 GiB per model.
 
 ## Speed
 

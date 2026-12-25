@@ -2081,6 +2081,9 @@ fn allow_reasoning(formatted: &mut String, arch: &str) {
     }
     // Gemma 4 thinks when its system turn starts with `<|think|>`.
     if formatted.starts_with("<bos><|turn>") && !formatted.contains("<|think|>") {
+        if formatted.ends_with(crate::tokenizer::GEMMA4_NO_THINKING) {
+            formatted.truncate(formatted.len() - crate::tokenizer::GEMMA4_NO_THINKING.len());
+        }
         const SYS: &str = "<bos><|turn>system\n";
         if formatted.starts_with(SYS) {
             formatted.insert_str(SYS.len(), "<|think|>\n");
@@ -3778,6 +3781,10 @@ mod api_json_tests {
         assert!(t.starts_with("<bos><|turn>system\n<|think|>\nBe brief.<turn|>"));
         allow_reasoning(&mut t, "gemma4");
         assert_eq!(t.matches("<|think|>").count(), 1);
+        // 12B and 26B: the empty thinking channel goes away when thinking is on.
+        let mut t = "<bos><|turn>user\nhi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>".to_string();
+        allow_reasoning(&mut t, "gemma4");
+        assert_eq!(t, "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\n");
     }
 
     #[test]

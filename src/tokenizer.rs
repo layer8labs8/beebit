@@ -473,6 +473,11 @@ impl BpeTokenizer {
                     }
                 }
                 out.push_str("<|turn>model\n");
+                // The 12B and 26B files close an empty thinking channel here; without it those
+                // models write one themselves at the start of every reply. E2B and E4B do not.
+                if self.chat_template.as_deref().is_some_and(|t| t.contains(r"'<|channel>thought\n<channel|>'")) {
+                    out.push_str(GEMMA4_NO_THINKING);
+                }
             }
             ChatTemplateFamily::Phi3 => {
                 for (role, content) in messages {
@@ -913,6 +918,9 @@ impl BpeTokenizer {
         String::from_utf8_lossy(&self.decode_bytes(token_ids)).into_owned()
     }
 }
+
+/// Empty thinking channel of the larger Gemma 4 models: the reply starts at once.
+pub(crate) const GEMMA4_NO_THINKING: &str = "<|channel>thought\n<channel|>";
 
 /// Incremental token-by-token UTF-8 decoder (F1).
 ///

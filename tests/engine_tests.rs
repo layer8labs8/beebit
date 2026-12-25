@@ -2552,6 +2552,20 @@ fn test_chat_templates_all_families() {
             "Assistant: ",
         ),
         (
+            "gemma4",
+            Some("{{- '<|turn>model\\n' -}}{%- if not enable_thinking -%}{{- '<|channel>thought\\n<channel|>' -}}{%- endif -%}"),
+            ChatTemplateFamily::Gemma4,
+            "<|turn>user\nHello<turn|>",
+            "<|turn>model\n<|channel>thought\n<channel|>",
+        ),
+        (
+            "gemma4",
+            Some("{{- '<|turn>model\\n' -}}{{- '<|channel>thought\\n' + thinking_text + '\\n<channel|>' -}}"),
+            ChatTemplateFamily::Gemma4,
+            "<|turn>user\nHello<turn|>",
+            "<|turn>model\n",
+        ),
+        (
             "gemma2",
             Some("<start_of_turn>user\n...<end_of_turn>"),
             ChatTemplateFamily::Gemma,

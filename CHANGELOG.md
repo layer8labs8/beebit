@@ -2,6 +2,54 @@
 
 All notable changes to BeeBit are documented in this file.
 
+## [0.9.6] - unreleased
+
+Speeds are tokens per second, v0.9.5 -> v0.9.6. Unless another machine is named: Kaggle, Intel Xeon @ 2.20 GHz, 4 vCPUs, AVX2,
+no GPU, both versions in turns on the same machine. 46 model files of all supported families were compared. Every file that
+v0.9.5 opens has the same perplexity.
+
+### Added
+- **`IQ1_S` and `IQ1_M` files.** Made for big models: Qwen3-30B-A3B `UD-IQ1_S` (9.0 GB) with 12.6 GB of free RAM reads 20.8 and writes 3.8, `Q4_K_M` there 3.0 and 1.3. Small models lose too much quality (Qwen3-8B: perplexity 11.9 instead of 6.1).
+- **Context length follows the free RAM,** from 2048 to 32768 tokens, and grows for a long request. The old model is freed before the next one opens.
+- **When a mixture-of-experts model does not fit in RAM, its experts are read from disk while you type.** After 20 seconds of typing the first word comes in 2 to 4 s instead of 18 s. A cold start still takes about 30 s on a slow disk.
+- `beebit bench --pauses` shows the middle, 95% and longest pause between tokens, and the speed and delay of the disk.
+
+### Changed
+- **Intel and AMD: new kernels for 2-bit to 8-bit formats.** `Q4_K_M` writes 4 to 19% faster, 2-bit and 3-bit files 5 to 39%; those also read 18 to 55% faster. `Q4_0`, `Q4_1`, `IQ4_NL` and BitNet are unchanged.
+
+  | Model | File | Reading | Writing |
+  | --- | --- | ---: | ---: |
+  | Qwen3-30B-A3B | `Q4_K_M` | 24.0 -> 33.3 | 9.8 -> 11.2 |
+  | Qwen3.5-35B-A3B | `UD-IQ3_XXS` | 19.0 -> 29.5 | 6.8 -> 8.6 |
+  | Qwen3.6-35B-A3B | `UD-Q4_K_M` | 16.6 -> 22.7 | 6.9 -> 8.2 |
+  | Ornith-1.5-35B-A3B | `Q4_K_M` | 22.0 -> 30.7 | 8.7 -> 10.3 |
+  | Qwen3-8B | `Q2_K` | 8.0 -> 12.0 | 3.8 -> 5.3 |
+  | Qwen3-8B | `Q4_K_M` | 12.0 -> 12.5 | 4.4 -> 4.9 |
+  | Qwen3-8B | `Q6_K` | 9.4 -> 12.2 | 3.1 -> 3.7 |
+  | Qwen3.5-9B | `Q4_K_M` | 12.0 -> 14.5 | 3.9 -> 4.4 |
+
+- **ARM: own kernels for 2-bit to 8-bit formats.** Qwen3-1.7B on a 2-core ARM server (Neoverse-N2):
+
+  | File | Reading | Writing |
+  | --- | ---: | ---: |
+  | `Q4_K_M` | 13.5 -> 34.6 | 10.2 -> 13.0 |
+  | `Q5_K_M` | 8.0 -> 33.1 | 7.4 -> 10.4 |
+  | `Q8_0` | 3.7 -> 34.0 | 3.4 -> 13.1 |
+
+  A prompt of 128 tokens is read in 3 to 4 s with 2-bit and 3-bit files; before it took 16 to 97 s.
+- **Experts read from disk come faster, with shorter pauses:** Qwen3-30B-A3B `Q3_K_M` with 11 GB of free RAM writes 6.4 instead of 4.5, the longest pause is 0.81 s instead of 1.33 s. With 16 GB of RAM, `Q4_K_M` writes the first reply after a start at 3.6 instead of 3.0 (`bench`: 6.6 instead of 6.0). The 5.7 to 6.3 given for v0.9.3 were measured with `bench`, not with a real reply.
+- The text cache on disk stops at 4 GiB per model; new text replaces the oldest.
+
+### Fixed
+- **Less waiting before the next question.** Qwen3 and Qwen3.5 no longer read their own last reply again. Qwen3.5-4B after a reply of 500 tokens: 24 s -> 1.3 s. Qwen3-4B, all waiting of one test together: 638 s -> 272 s.
+- A chat much longer than the context answers at once again. With 200 earlier questions (Qwen3-0.6B, laptop): 36 s -> 1 s.
+- Ministral 3, Mistral Nemo and Mistral Small 3 did not understand where a question starts and ends, and could give stray answers.
+- Gemma 4 12B and 26B no longer start every reply with `<think>thought </think>` in the terminal and the API.
+- A reply cut at the end of the context is reported as cut (`length`), not as finished.
+- All threads work when experts are read from disk.
+- A closed model gives its memory back at once on Linux too.
+- The page says why a model did not open, and names a missing HuggingFace page or an unfinished download in plain words.
+
 ## [0.9.5] - 2026-12-23
 
 ### Changed

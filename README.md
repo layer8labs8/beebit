@@ -9,7 +9,7 @@
 
 **Run AI models on your own computer. No graphics card, nothing to install, works offline.**
 
-One file of about 2.6 MB, written in pure Rust with no external crates.
+One file of about 2.7 MB, written in pure Rust with no external crates.
 
 [![CI](https://github.com/layer8labs8/beebit/actions/workflows/ci.yml/badge.svg)](https://github.com/layer8labs8/beebit/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/layer8labs8/beebit?include_prereleases&style=flat&color=d49b2a)](https://github.com/layer8labs8/beebit/releases)
@@ -41,9 +41,9 @@ One file of about 2.6 MB, written in pure Rust with no external crates.
 
 ## Features
 
-- **Big models on a CPU.** Mixture-of-experts models up to 35B write 4.6 to 9.5 tokens per second on 4 CPU threads.
+- **Big models on a CPU.** Mixture-of-experts models up to 35B write about 8 to 11 tokens per second on 4 CPU threads.
 - **Works when RAM is short.** If such a model does not fit, BeeBit reads the missing parts from disk while it runs.
-- **Small files.** 1.58-bit to 8-bit GGUF models run in their original bits, without conversion.
+- **Small files.** 1-bit to 8-bit GGUF models run in their original bits, without conversion.
 - **Your choice of interface.** Desktop app, terminal, command line, HTTP API, MCP server and C library.
 - **Use it from your phone.** Scan a QR code and chat with the model that runs on your computer.
 
@@ -96,34 +96,36 @@ Tokens per second on a small cloud machine: Intel Xeon 2.20 GHz, 4 vCPUs, AVX2, 
 
 | Model | File | RAM for weights | Reading | Writing |
 | --- | --- | ---: | ---: | ---: |
-| Qwen3-30B-A3B | `Q4_K_M` | 17.3 GiB | 28 | **8.0–9.5** |
-| Qwen3-30B-A3B | `UD-IQ2_M` | 13.3 GiB | 17 | **7.8** |
-| Qwen3.5-35B-A3B | `Q4_K_M` | 19.5 GiB | 13 | **6.6** |
-| Qwen3.6-35B-A3B | `UD-Q4_K_M` | 19.6 GiB | 16 | **6.8** |
-| Ornith-1.5-35B-A3B | `Q4_K_M` | 19.4 GiB | 21 | **8.4** |
-| Gemma 4 26B-A4B | `UD-IQ2_M` | 11.8 GiB | 17 | **5.5** |
+| Qwen3-30B-A3B | `Q4_K_M` | 17.2 GiB | 33 | **11.2** |
+| Qwen3-30B-A3B | `UD-IQ2_M` | 12.7 GiB | 28 | **10.1** |
+| Ornith-1.5-35B-A3B | `Q4_K_M` | 19.3 GiB | 31 | **10.3** |
+| Qwen3.6-35B-A3B | `UD-Q4_K_M` | 19.6 GiB | 23 | **8.2** |
+| Qwen3.5-35B-A3B | `Q4_K_M` | 19.5 GiB | 23 | **7.8** |
+| Gemma 4 26B-A4B | QAT `Q4_0` | 13.2 GiB | 25 | **7.8** |
 
-On a machine limited to 16 GB of RAM, Qwen3-30B-A3B `Q4_K_M` writes 5.7 to 6.3 tokens per second, with part of the model on disk.
+With only 16 GB of RAM, a part of Qwen3-30B-A3B `Q4_K_M` stays on disk. The first reply after the start then begins after about
+45 seconds and is written at 3.3 to 4.5 tokens per second (`bench`: 6.6). A slow disk makes this slower, and this machine has one.
 
 **Dense models**
 
 | Model | File | Reading | Writing |
 | --- | --- | ---: | ---: |
-| Qwen3-8B | `Q4_K_M` | 12 | **4.3** |
-| Qwen3.5-9B | `Q4_K_M` | 11 | **3.4** |
-| Qwen3-14B | `Q4_K_M` | 6 | **2.1** |
+| Qwen3-8B | `Q4_K_M` | 12 | **4.9** |
+| Qwen3.5-9B | `Q4_K_M` | 14 | **4.4** |
+| Qwen3-14B | `Q4_K_M` | 8 | **2.5** |
 | Qwen3.8-27B | `UD-Q4_K_M` | 3 | **1.2** |
 
 A dense model reads all its weights for every token, a mixture-of-experts model only a small part.
 That is why the 30B model writes faster than the 8B one. [More results](REFERENCE.md#speed).
 
-Measure your own computer with `beebit bench path/to/model.gguf`.
+Measure your own computer with `beebit bench path/to/model.gguf`. Add `--pauses` to see the longest wait between two words
+and how fast your disk is.
 
 ## Models
 
 - **Dense:** Qwen 2.5, Qwen3, Qwen3.5, Qwen3.8, Llama 3, Gemma 3, Gemma 4, Mistral, Ministral 3, Phi-4-mini, Ornith 1.5, DeepSeek-R1-Distill, BitNet b1.58
 - **Mixture-of-experts:** Qwen3 30B, Qwen3.5 35B, Qwen3.6 35B, Gemma 4 26B, Ornith 1.5 35B, Qwen1.5-MoE
-- **Formats:** `Q2_K` to `Q8_0`, `IQ2` to `IQ4`, `I2_S`, and files that mix them
+- **Formats:** `Q2_K` to `Q8_0`, `IQ1` to `IQ4`, `I2_S`, and files that mix them
 
 `beebit pull --list` shows models that are ready to download. The app can also search HuggingFace.
 [Full list, and what is not supported yet](REFERENCE.md#models-and-formats).
@@ -148,7 +150,8 @@ It listens only on your own computer unless you allow more ([security](SECURITY.
 ## Limitations
 
 - Big dense models are slow on a CPU. For a big model, choose a mixture-of-experts one.
-- 2-bit files are smaller, but answer worse than 4-bit ones, mostly in small models.
+- 1-bit and 2-bit files are smaller, but answer worse than 4-bit ones, mostly in small models. Use 1-bit files only for
+  models of about 30B and larger. For Gemma 4 26B take Google's QAT `Q4_0` file.
 - The GPU path is optional (OpenCL) and does not cover every model. On weak laptop GPUs the CPU is faster.
 - No pictures or audio, text only.
 

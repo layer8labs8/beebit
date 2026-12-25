@@ -3,13 +3,6 @@
 What is planned, in order. Finished work is in the [changelog](CHANGELOG.md). Plans can change;
 ideas and votes are welcome in the [issues](https://github.com/layer8labs8/beebit/issues).
 
-## v0.9.6: speed on ordinary computers
-
-- Faster kernels for 2-bit to 8-bit models on Intel, AMD and ARM CPUs
-- Faster start and shorter pauses when a mixture-of-experts model does not fit in RAM
-- `bench` shows the pauses between tokens and the speed of the disk
-- `IQ1` files
-
 ## v0.9.7: phones and formats
 
 - Android

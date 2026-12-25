@@ -81,45 +81,64 @@ Text that was already read is kept on the disk (`.beekv` next to the models), at
 
 ## Speed
 
-Intel Xeon 2.20 GHz, 4 vCPUs, AVX2, no GPU, model in RAM, measured for v0.9.4. Reading and writing are in tokens per second. The
-writing speed of big models depends mostly on how fast the RAM is.
+Intel Xeon 2.20 GHz, 4 vCPUs, AVX2, no GPU, model in RAM, measured for v0.9.6. Reading (a prompt of 256 tokens) and
+writing (a chat reply) are in tokens per second. The writing speed of big models depends mostly on how fast the RAM is, and
+machines of this kind differ a little from each other.
 
 **Mixture-of-experts models**
 
 | Model | File | Weights in RAM | Reading | Writing |
 | --- | --- | ---: | ---: | ---: |
-| Qwen3-30B-A3B | `Q4_K_M` | 17.3 GiB | 28 | 8.0–9.5 |
-| | `UD-IQ3_XXS` | 15.0 GiB | 20 | 8.4 |
-| | `UD-IQ2_M` | 13.3 GiB | 17 | 7.8 |
-| Qwen3.5-35B-A3B | `Q4_K_M` | 19.5 GiB | 13 | 6.6 |
-| | `UD-IQ3_XXS` | 14.9 GiB | 16 | 6.8 |
-| | `UD-Q2_K_XL` | 14.9 GiB | 18 | 6.5 |
-| Qwen3.6-35B-A3B | `UD-Q4_K_M` | 19.6 GiB | 16 | 6.8 |
-| Ornith-1.5-35B-A3B | `Q4_K_M` | 19.4 GiB | 21 | 8.4 |
-| Gemma 4 26B-A4B | `UD-Q4_K_M` | 16.2 GiB | 14 | 4.6 |
-| | `UD-IQ2_M` | 11.8 GiB | 17 | 5.5 |
+| Qwen3-30B-A3B | `Q4_K_M` | 17.2 GiB | 33 | 11.2 |
+| | `UD-IQ2_M` | 12.7 GiB | 28 | 10.1 |
+| Ornith-1.5-35B-A3B | `Q4_K_M` | 19.3 GiB | 31 | 10.3 |
+| Qwen3.6-35B-A3B | `UD-Q4_K_M` | 19.6 GiB | 23 | 8.2 |
+| Qwen3.5-35B-A3B | `Q4_K_M` | 19.5 GiB | 23 | 7.8 |
+| | `UD-IQ3_XXS` | 14.4 GiB | 29 | 8.6 |
+| Gemma 4 26B-A4B | QAT `Q4_0` | 13.2 GiB | 25 | 7.8 |
+| | `UD-IQ2_M` | 11.4 GiB | 25 | 7.8 |
 
-After 2048 tokens of chat, Qwen3-30B-A3B `Q4_K_M` writes 5.8 tokens per second.
+A long chat is slower: after 4000 tokens Qwen3-30B-A3B `Q4_K_M` writes about 6 tokens per second, after 8000 about 4.5.
 
 **Dense models**
 
 | Model | File | Reading | Writing |
 | --- | --- | ---: | ---: |
-| Qwen3-8B | `Q4_K_M` | 12 | 4.3 |
-| Mistral-7B-v0.3 | `Q4_K_M` | 12–14 | 3.5 |
-| Qwen3.5-9B | `Q4_K_M` | 11 | 3.4 |
-| Ornith-1.5-9B | `Q4_K_M` | 12 | 3.8 |
-| Qwen3-14B | `Q4_K_M` | 6 | 2.1 |
+| Qwen3-8B | `Q4_K_M` | 12 | 4.9 |
+| Mistral-7B-v0.3 | `Q4_K_M` | 13 | 5.1 |
+| Qwen3.5-9B | `Q4_K_M` | 14 | 4.4 |
+| Ornith-1.5-9B | `Q4_K_M` | 15 | 4.4 |
+| Qwen3-14B | `Q4_K_M` | 8 | 2.5 |
+| | `UD-IQ3_XXS` | 8 | 2.6 |
 | Qwen3.8-27B | `UD-Q4_K_M` | 3 | 1.2 |
-| Qwen3-0.6B | `Q3_K_M` | 143 | 37 |
-| Qwen3.5-0.8B | `Q4_K_M` | 79 | 27 |
-| Llama-3.2-1B | `IQ3_M` | 67 | 20 |
-| Qwen2.5-1.5B | `Q5_K_M` | 60 | 17 |
-| Qwen3.5-2B | `Q4_K_M` | 45 | 13 |
-| Gemma 4 E2B | `Q4_K_M` | 99 | 9.8 |
-| Ministral-3-3B | `Q4_K_M` | 24 | 7.9 |
-| Gemma 4 E4B | `Q4_K_M` | 33 | 6.0 |
-| Qwen3.5-4B | `Q4_K_M` | 16 | 5.2 |
+| Qwen3.5-4B | `Q4_K_M` | 28 | 8.0 |
+| Gemma 4 E4B | `Q4_K_M` | 44 | 7.4 |
+| Phi-4-mini | `Q4_K_M` | 34 | 8.1 |
+| Gemma 3 4B | `Q4_K_M` | 35 | 9.3 |
+| Ministral-3-3B | `Q4_K_M` | 37 | 10.3 |
+| Llama-3.2-3B | `Q4_K_M` | 40 | 11.6 |
+| Qwen3-1.7B | `Q4_K_M` | 78 | 21 |
+| Qwen2.5-1.5B | `Q4_K_M` | 84 | 23 |
+| BitNet b1.58 2B | `I2_S` | 34 | 24 |
+| Qwen3-0.6B | `Q4_0` | 184 | 49 |
+
+**One model, all formats** (Qwen3-8B). Perplexity on a short English text shows how much quality is lost, lower is better:
+
+| File | Size | Reading | Writing | Perplexity |
+| --- | ---: | ---: | ---: | ---: |
+| `UD-IQ1_S` | 2.3 GB | 12 | 6.2 | 11.9 |
+| `UD-IQ2_M` | 3.1 GB | 11 | 4.5 | 6.9 |
+| `Q2_K` | 3.3 GB | 12 | 5.3 | 6.7 |
+| `UD-IQ3_XXS` | 3.4 GB | 12 | 4.5 | 6.2 |
+| `UD-Q2_K_XL` | 3.5 GB | 12 | 5.0 | 6.5 |
+| `Q3_K_M` | 4.1 GB | 13 | 5.2 | 6.3 |
+| `IQ4_XS` | 4.6 GB | 9 | 4.4 | 6.1 |
+| `Q4_K_M` | 5.0 GB | 12 | 4.9 | 6.1 |
+| `Q5_K_M` | 5.9 GB | 12 | 3.9 | 6.2 |
+| `Q6_K` | 6.7 GB | 12 | 3.7 | 6.1 |
+| `Q8_0` | 8.7 GB | 7 | 3.0 | 6.2 |
+
+`Q4_K_M` is a good first choice. The loss in 1-bit and 2-bit files depends on the model: with Mistral 7B and Phi-4-mini it is much larger.
 
 ## HTTP API
 

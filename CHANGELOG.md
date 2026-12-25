@@ -49,7 +49,7 @@ v0.9.5 opens has the same perplexity.
 - A reply cut at the end of the context is reported as cut (`length`), not as finished.
 - All threads work when experts are read from disk.
 - A closed model gives its memory back at once on Linux too.
-- When the browser blocks saving, the page says so and what to allow. Before, it said there was no room left.
+- **Chats no longer disappear.** BeeBit keeps them itself in `~/.beebit/chats`, one file per chat, not in the browser. They stay when the port or the browser changes or the browser saves nothing, and there is no limit of 40 chats. Old chats move there when the app opens. On a phone the chats stay in the phone's browser.
 - The page says why a model did not open, and names a missing HuggingFace page or an unfinished download in plain words.
 
 ## [0.9.5] - 2026-12-23

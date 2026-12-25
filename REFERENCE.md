@@ -37,6 +37,12 @@ phone uses the model that is running there. Phone access is off by default and n
 so use it on your own network. If the page does not open, allow BeeBit in the firewall. Some routers keep devices apart: connect
 the phone to the computer's hotspot, or the computer to the phone's. Internet is not needed.
 
+### Chats
+
+BeeBit keeps the chats of the app in `~/.beebit/chats` (`C:\Users\<you>\.beebit\chats` on Windows), one JSON file per chat. They do not
+leave the computer, and deleting a chat deletes its file. `BEEBIT_HOME` moves the whole folder. A phone keeps its own chats in its browser.
+If other people have an account on the same computer, start with `--api-key`: without it they can open the page and read the chats.
+
 ## Models and formats
 
 Names for `beebit pull`, checked with SHA-256 after the download:

@@ -1,4 +1,5 @@
 pub mod c_api;
+pub mod chats;
 pub mod engine;
 pub mod fast_head;
 pub mod gguf;

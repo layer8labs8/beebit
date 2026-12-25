@@ -1145,27 +1145,83 @@ function closeNav() { document.body.classList.remove('nav-open'); }
 // On a phone the focus would open the keyboard over the reply.
 function focusInput() { if (!onTouch) elInput.focus(); }
 
-function loadChats() {
-  let saved = null;
+// On the computer BeeBit keeps the chats itself, in `~/.beebit/chats`. A browser keeps its data per
+// port and may be set to keep none. On a phone the chats stay in the phone's browser.
+let chatsOnDisk = false;
+let lastSave = Promise.resolve();
+const newChatId = () => 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+const isChat = c => !!c && /^c_[a-z0-9_]{1,62}$/.test(c.id) && Array.isArray(c.messages);
+// One after another, so that an older text never replaces a newer one.
+function toDisk(path, data) {
+  const body = JSON.stringify(data);
+  lastSave = lastSave.then(async () => {
+    try {
+      const r = await api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+      if (r.ok) return true;
+      const err = await r.json().catch(() => ({}));
+      throw new Error((err.error && err.error.message) || `Failed (${r.status})`);
+    } catch (e) {
+      showNote('This change to your chats was not saved. ' + e.message);
+      return false;
+    }
+  });
+  return lastSave;
+}
+const chatToDisk = c => toDisk('/api/beebit/chats', { id: c.id, title: c.title, messages: c.messages });
+
+async function readDisk() {
+  if (!isLocal) return null;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) state.chats = JSON.parse(raw);
-    saved = JSON.parse(localStorage.getItem(TABS_KEY));
-  } catch (_) {}
-  if (!Array.isArray(state.chats) || state.chats.length === 0) {
-    state.chats = [];
-    newChat();
-    return;
+    const r = await api('/api/beebit/chats', { cache: 'no-store' });
+    if (!r.ok) return null;
+    return (await r.text()).split('\n').flatMap(line => {
+      try { const c = JSON.parse(line); return isChat(c) ? [c] : []; } catch (_) { return []; }
+    });
+  } catch (_) { return null; }
+}
+async function loadChats() {
+  const onDisk = await readDisk();
+  let chats = [], saved = null;
+  try { chats = JSON.parse(localStorage.getItem(STORAGE_KEY)) || []; } catch (_) {}
+  try { saved = JSON.parse(localStorage.getItem(TABS_KEY)); } catch (_) {}
+  if (!Array.isArray(chats)) chats = [];
+  chatsOnDisk = !!onDisk;
+  if (onDisk) {
+    // Chats that an older version left in the browser move to the disk.
+    const known = new Set(onDisk.map(c => c.id));
+    let moved = true;
+    for (const c of chats) {
+      if (!c || !Array.isArray(c.messages) || !c.messages.length || known.has(c.id)) continue;
+      if (!isChat(c)) c.id = newChatId();
+      onDisk.push(c);
+      moved = await chatToDisk(c) && moved;
+    }
+    if (moved) try { localStorage.removeItem(STORAGE_KEY); } catch (_) {}
+    const made = c => parseInt(c.id.slice(2), 10) || 0;
+    chats = onDisk.sort((a, b) => made(b) - made(a));
   }
-  const known = id => state.chats.some(c => c.id === id);
+  state.chats = chats;
+  state.tabs = [];
+  if (!chats.length) return newChat();
+  const known = id => chats.some(c => c.id === id);
   if (saved && Array.isArray(saved.open)) state.tabs = saved.open.filter(known);
-  if (!state.tabs.length) state.tabs = [state.chats[0].id];
+  if (!state.tabs.length) state.tabs = [chats[0].id];
   state.activeId = saved && state.tabs.includes(saved.active) ? saved.active : state.tabs[0];
+}
+async function showChats() {
+  await loadChats();
+  renderSidebar();
+  renderThread();
 }
 function saveTabs() {
   try { localStorage.setItem(TABS_KEY, JSON.stringify({ open: state.tabs, active: state.activeId })); } catch (_) {}
 }
-function saveChats() {
+// `chat` is the one that changed.
+function saveChats(chat) {
+  if (chatsOnDisk) {
+    if (chat && chat.messages.length && state.chats.includes(chat)) chatToDisk(chat);
+    return;
+  }
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state.chats.slice(0, 40)));
   } catch (e) {
@@ -1178,7 +1234,7 @@ function activeChat() {
   return state.chats.find(c => c.id === state.activeId) || state.chats[0];
 }
 function newChat() {
-  const c = { id: 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6), title: 'New chat', messages: [] };
+  const c = { id: newChatId(), title: 'New chat', messages: [] };
   state.chats.unshift(c);
   state.tabs.push(c.id);
   state.activeId = c.id;
@@ -1240,6 +1296,7 @@ function leaveTab(id) {
 function deleteChat(id, ev) {
   ev.stopPropagation();
   state.chats = state.chats.filter(c => c.id !== id);
+  if (chatsOnDisk) toDisk('/api/beebit/chats/delete', { id });
   leaveTab(id);
 }
 
@@ -2146,6 +2203,7 @@ async function sendOrStop() {
   if (!text && !state.files.length) return;
 
   const chat = activeChat();
+  if (!chat) return; // the chats are still being read
   if (!chat.messages.length) setTitle(chat, text, state.files);
   const question = { role: 'user', content: text };
   if (state.files.length) question.files = state.files;
@@ -2162,7 +2220,7 @@ async function sendOrStop() {
 async function runReply(chat, old) {
   const assistantMsg = { role: 'assistant', content: '', stats: null };
   chat.messages.push(assistantMsg);
-  if (!old) saveChats();
+  if (!old) saveChats(chat);
   showNote('');
   renderThread();
   const putBack = () => {
@@ -2318,7 +2376,7 @@ async function runReply(chat, old) {
     toEnd();
     grown.disconnect();
     elScroll.removeEventListener('scroll', onScroll);
-    saveChats();
+    saveChats(chat);
     if (activeNode.isConnected) focusInput();
   }
 }
@@ -2373,6 +2431,7 @@ elPhoneNew.addEventListener('click', () => phoneAction('new_code'));
 
 async function connectWithKey() {
   document.getElementById('key-modal').classList.remove('open');
+  if (isLocal && !chatsOnDisk && !state.streaming) { showNote(''); await showChats(); }
   await refreshServer();
 }
 document.getElementById('key-form').addEventListener('submit', (e) => {
@@ -2392,10 +2451,7 @@ setInterval(async () => {
   } catch (_) {}
 }, 5000);
 
-loadChats();
-renderSidebar();
-renderThread();
-refreshServer();
+showChats().then(refreshServer);
 </script>
 </body>
 </html>

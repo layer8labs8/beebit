@@ -952,6 +952,14 @@ fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option
         return write_json_error(&mut stream, "403 Forbidden", "Only allowed on the computer itself", cors_ref);
     }
 
+    // The saved chats: only for BeeBit's own page on this computer, not for other pages it lets in.
+    if matches!(path, "/api/beebit/chats" | "/api/beebit/chats/delete") {
+        let other_page = origin_header.as_deref().is_some_and(|o| !host_header.as_deref().is_some_and(|h| is_own_origin(o, h)));
+        if !peer_is_loopback || other_page {
+            return write_json_error(&mut stream, "403 Forbidden", "Only allowed on the computer itself", cors_ref);
+        }
+    }
+
     if content_length > MAX_HTTP_BODY_BYTES {
         return write_json_error(
             &mut stream,
@@ -1087,6 +1095,28 @@ fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option
             match opened {
                 Ok(_) => write_response(&mut stream, "200 OK", "application/json", &format_phone_json(&shared), cors_ref),
                 Err(msg) => write_json_error(&mut stream, "409 Conflict", &msg, cors_ref),
+            }
+        }
+        ("GET", "/api/beebit/chats") => {
+            let all = crate::chats::list(&crate::chats::dir());
+            write_response(&mut stream, "200 OK", "application/x-ndjson", &all, cors_ref)
+        }
+        ("POST", "/api/beebit/chats" | "/api/beebit/chats/delete") => {
+            let id = if validate_json_object(body_str) { json_get_string(body_str, "id") } else { None };
+            let Some(id) = id.filter(|id| crate::chats::is_id(id)) else {
+                return write_json_error(&mut stream, "400 Bad Request", "Missing or invalid chat 'id'", cors_ref);
+            };
+            let dir = crate::chats::dir();
+            let done = if path.ends_with("/delete") {
+                crate::chats::delete(&dir, &id)
+            } else {
+                crate::chats::save(&dir, &id, body_str)
+            };
+            match done {
+                Ok(()) => write_response(&mut stream, "200 OK", "application/json", "{\"ok\":true}", cors_ref),
+                Err(e) => {
+                    write_json_error(&mut stream, "500 Internal Server Error", &format!("{}: {e}", dir.display()), cors_ref)
+                }
             }
         }
         ("POST", "/api/beebit/browse") => {

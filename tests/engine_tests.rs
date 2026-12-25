@@ -3997,6 +3997,24 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
         }
     }
 
+    // The saved chats are only for BeeBit's own page: not for a page of another local program, and a
+    // bad id never reaches the disk.
+    for (method, path) in [("GET", "/api/beebit/chats"), ("POST", "/api/beebit/chats"), ("POST", "/api/beebit/chats/delete")] {
+        let r = send_http(&format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:11434\r\nOrigin: http://127.0.0.1:3000\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(r.starts_with("HTTP/1.1 403"), "{method} {path} from another page: {r}");
+    }
+    for body in ["", "{}", r#"{"id":"../x","messages":[]}"#, r#"{"id":7}"#, r#"{"id":"c_1""#] {
+        for path in ["/api/beebit/chats", "/api/beebit/chats/delete"] {
+            let r = send_http(&format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ));
+            assert!(r.starts_with("HTTP/1.1 400"), "{path} {body}: {r}");
+        }
+    }
+
     // Phone access: its own listener, where everything but the page needs the code.
     assert!(is_own_origin("http://192.168.1.5:11434", "192.168.1.5:11434"));
     assert!(!is_own_origin("http://evil.example", "192.168.1.5:11434"));
@@ -4032,6 +4050,8 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
         ("GET", "/api/beebit/phone", code, "", "403"),
         ("POST", "/api/beebit/phone", code, r#"{"action":"off"}"#, "403"),
         ("POST", "/api/beebit/browse", code, "", "403"),
+        ("GET", "/api/beebit/chats", code, "", "403"),
+        ("POST", "/api/beebit/chats/delete", code, r#"{"id":"c_1"}"#, "403"),
     ] {
         let r = from_phone(method, path, headers, body);
         assert!(r.starts_with(&format!("HTTP/1.1 {want}")), "phone {method} {path}: want {want}, got {r}");

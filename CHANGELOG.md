@@ -12,6 +12,7 @@ v0.9.5 opens has the same perplexity.
 - **`IQ1_S` and `IQ1_M` files.** Made for big models: Qwen3-30B-A3B `UD-IQ1_S` (9.0 GB) with 12.6 GB of free RAM reads 20.8 and writes 3.8, `Q4_K_M` there 3.0 and 1.3. Small models lose too much quality (Qwen3-8B: perplexity 11.9 instead of 6.1).
 - **Context length follows the free RAM,** from 2048 to 32768 tokens, and grows for a long request. The old model is freed before the next one opens.
 - **When a mixture-of-experts model does not fit in RAM, its experts are read from disk while you type.** After 20 seconds of typing the first word comes in 2 to 4 s instead of 18 s. A cold start still takes about 30 s on a slow disk.
+- **NVIDIA Nemotron 3.5 Bolt** E2B and E4B in the catalog (`nemotron-bolt-e2b`, `nemotron-bolt-e4b`) and in the model search. They are built on Gemma 4.
 - `beebit bench --pauses` shows the middle, 95% and longest pause between tokens, and the speed and delay of the disk.
 
 ### Changed

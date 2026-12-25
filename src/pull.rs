@@ -148,6 +148,24 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         sha256: "88c00229914083cd112853aab84ed51b87bdf6b9ce42f532d8c85c7c63b1730a",
         summary: "Microsoft Phi-4-mini Instruct 3.8B Q4_K_M (2.32 GiB)",
     },
+    ModelCatalogEntry {
+        name: "nemotron-bolt-e2b",
+        aliases: &["nemotron-bolt:e2b", "nemotron-3.5-bolt-e2b"],
+        filename: "NVIDIA-Nemotron-3.5-Bolt-E2B-BF16.i1-Q4_K_M.gguf",
+        url: "https://huggingface.co/mradermacher/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16-i1-GGUF/resolve/main/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16.i1-Q4_K_M.gguf",
+        size_bytes: 3_426_667_584,
+        sha256: "ed36273e40534cf10b3fc4823f5f5b2ceb4beb9a8c2523240ba60b6ffe8f2640",
+        summary: "NVIDIA Nemotron 3.5 Bolt E2B Q4_K_M (3.19 GiB)",
+    },
+    ModelCatalogEntry {
+        name: "nemotron-bolt-e4b",
+        aliases: &["nemotron-bolt:e4b", "nemotron-3.5-bolt-e4b"],
+        filename: "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf",
+        url: "https://huggingface.co/unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF/resolve/main/NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf",
+        size_bytes: 5_060_482_240,
+        sha256: "84ff34f5834b929043f5ae74799e8d562d4056998f6a5923ceb44831e8ad84d6",
+        summary: "NVIDIA Nemotron 3.5 Bolt E4B UD-Q4_K_XL (4.71 GiB)",
+    },
 ];
 
 pub fn lookup_catalog(spec: &str) -> Option<&'static ModelCatalogEntry> {
@@ -621,6 +639,8 @@ pub const SUPPORTED_FAMILIES: &[SupportedFamily] = &[
     SupportedFamily { arch: "llama", label: "Llama 3.x", search: "Llama-3", keep: &["llama-3.#-#", "llama-3-#", "r1-distill-llama"] },
     SupportedFamily { arch: "gemma3", label: "Gemma 3", search: "gemma-3-", keep: &["gemma-3-#"] },
     SupportedFamily { arch: "gemma4", label: "Gemma 4 (E2B - 12B, 26B-A4B MoE)", search: "gemma-4-", keep: &["gemma-4-e#b", "gemma-4-12b", "gemma-4-26b-a4b"] },
+    // NVIDIA's models built on Gemma 4.
+    SupportedFamily { arch: "gemma4", label: "NVIDIA Nemotron 3.5 Bolt (E2B, E4B)", search: "Nemotron-3.5-Bolt-E", keep: &["nemotron-3.5-bolt-e#b"] },
     SupportedFamily { arch: "phi3", label: "Phi-4-mini", search: "Phi-4-mini", keep: &["phi-4-mini"] },
     SupportedFamily { arch: "mistral3", label: "Ministral 3 (3B - 14B)", search: "Ministral-3-", keep: &["ministral-3-#"] },
     // Older Mistral files say `llama`; the repo name tells them apart from Llama 3.
@@ -776,7 +796,7 @@ pub fn addon_note(filename: &str) -> Option<&'static str> {
     let n = filename.to_ascii_lowercase();
     if n.contains("mmproj") {
         Some("vision add-on, not a chat model")
-    } else if n.starts_with("mtp-") || n.starts_with("eagle3-") {
+    } else if n.starts_with("mtp-") || n.starts_with("eagle3-") || n.starts_with("dflash-") {
         Some("draft model add-on, not a chat model")
     } else if n.contains("imatrix") {
         Some("quantization data, not a chat model")

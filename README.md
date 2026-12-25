@@ -123,7 +123,7 @@ and how fast your disk is.
 
 ## Models
 
-- **Dense:** Qwen 2.5, Qwen3, Qwen3.5, Qwen3.8, Llama 3, Gemma 3, Gemma 4, Mistral, Ministral 3, Phi-4-mini, Ornith 1.5, DeepSeek-R1-Distill, BitNet b1.58
+- **Dense:** Qwen 2.5, Qwen3, Qwen3.5, Qwen3.8, Llama 3, Gemma 3, Gemma 4, Nemotron 3.5 Bolt, Mistral, Ministral 3, Phi-4-mini, Ornith 1.5, DeepSeek-R1-Distill, BitNet b1.58
 - **Mixture-of-experts:** Qwen3 30B, Qwen3.5 35B, Qwen3.6 35B, Gemma 4 26B, Ornith 1.5 35B, Qwen1.5-MoE
 - **Formats:** `Q2_K` to `Q8_0`, `IQ1` to `IQ4`, `I2_S`, and files that mix them
 

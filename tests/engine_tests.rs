@@ -4673,7 +4673,7 @@ fn hf_repo_is_judged_by_its_chat_models() {
     assert_eq!(pick(&unknown).as_deref(), Some("m-Q2_K.gguf"));
     assert_eq!(pick(&[("m-00001-of-00002.gguf", 9), ("m-00002-of-00002.gguf", 5)]).as_deref(), Some("m-00001-of-00002.gguf"));
     assert_eq!(pick(&[("mmproj-F16.gguf", 985)]), None);
-    for n in ["Model.mmproj-f16.gguf", "eagle3-gpt-oss-20b-Q8_0.gguf", "Qwen3.5-4B-imatrix.gguf"] {
+    for n in ["Model.mmproj-f16.gguf", "eagle3-gpt-oss-20b-Q8_0.gguf", "dflash-NVIDIA-Nemotron-3.5-Bolt-E4B-Q8_0.gguf", "Qwen3.5-4B-imatrix.gguf"] {
         assert!(addon_note(n).is_some(), "{n}");
     }
     assert!(addon_note("Qwen3-0.6B-Q4_0.gguf").is_none());

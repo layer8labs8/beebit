@@ -13,7 +13,11 @@ One file of about 2.7 MB, written in pure Rust with no external crates.
 
 [![CI](https://github.com/layer8labs8/beebit/actions/workflows/ci.yml/badge.svg)](https://github.com/layer8labs8/beebit/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/layer8labs8/beebit?include_prereleases&style=flat&color=d49b2a)](https://github.com/layer8labs8/beebit/releases)
+[![Stars](https://img.shields.io/github/stars/layer8labs8/beebit?style=flat&color=d49b2a&label=stars)](#star-history)
+[![Downloads](https://img.shields.io/github/downloads/layer8labs8/beebit/total?style=flat&color=2c2c33&label=downloads)](https://github.com/layer8labs8/beebit/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Commercial-2c2c33?style=flat)](LICENSE)
+[![Dependencies: 0](https://img.shields.io/badge/crates-0%20dependencies-1f1f23?style=flat)](Cargo.lock)
+[![Binary size](https://img.shields.io/badge/binary-~2.7%20MB-1f1f23?style=flat)](#quick-start)
 
 [Quick start](#quick-start) · [Speed](#speed) · [Models](#models) · [API](#use-it-from-other-programs) · [Sponsors](#sponsors) · [Reference](REFERENCE.md) · [Roadmap](ROADMAP.md)
 

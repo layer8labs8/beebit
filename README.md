@@ -47,6 +47,16 @@ One file of about 2.7 MB, written in pure Rust with no external crates.
 - **Your choice of interface.** Desktop app, terminal, command line, HTTP API, MCP server and C library.
 - **Use it from your phone.** Scan a QR code and chat with the model that runs on your computer.
 
+## New in 0.9.6
+
+- **Faster on Intel and AMD.** `Q4_K_M` files write 4 to 19% faster, 2-bit and 3-bit files 5 to 39%.
+- **Much faster on ARM.** Qwen3-1.7B `Q4_K_M` reads a prompt 2.6 times faster.
+- **Less waiting between questions.** Qwen3 and Qwen3.5 no longer read their own last reply again.
+- **Your chats stay with you.** They are kept in a folder on your computer, not in the browser.
+- **New models and files.** NVIDIA Nemotron 3.5 Bolt, and 1-bit files for big models.
+
+[All changes](CHANGELOG.md)
+
 ## Quick start
 
 **1. Download** the file for your system from [Releases](https://github.com/layer8labs8/beebit/releases) and unpack it.
@@ -120,6 +130,13 @@ That is why the 30B model writes faster than the 8B one. [More results](REFERENC
 
 Measure your own computer with `beebit bench path/to/model.gguf`. Add `--pauses` to see the longest wait between two words
 and how fast your disk is.
+
+## How 0.9.6 was tested
+
+- **45 model files, 0.9.5 against 0.9.6** on the same machines: none got slower beyond the usual variation, and the quality score did not change.
+- **Two runs of two hours without a pause** (Qwen3 0.6B and 1.7B): 375 questions, no errors, and memory use stayed flat.
+- **A number hidden in a long text** of up to 8000 tokens: Qwen3 8B, 14B and 30B found it 21 out of 21 times.
+- **About 130 automatic tests** pass on x86 and on ARM.
 
 ## Models
 

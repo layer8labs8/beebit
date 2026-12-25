@@ -2,7 +2,7 @@
 
 All notable changes to BeeBit are documented in this file.
 
-## [0.9.6] - unreleased
+## [0.9.6] - 2026-12-25
 
 Speeds are tokens per second, v0.9.5 -> v0.9.6. Unless another machine is named: Kaggle, Intel Xeon @ 2.20 GHz, 4 vCPUs, AVX2,
 no GPU, both versions in turns on the same machine. 46 model files of all supported families were compared. Every file that

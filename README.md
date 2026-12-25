@@ -26,7 +26,7 @@ One file of about 2.7 MB, written in pure Rust with no external crates.
 <h2 align="center">Sponsors</h2>
 
 <p align="center">
-  <a href="mailto:layer8labs8@gmail.com?subject=BeeBit%20sponsorship">
+  <a href="SPONSORS.md">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/sponsor-dark.svg" />
       <img src="assets/sponsor-light.svg" width="880" alt="Your logo here. Become the first BeeBit sponsor." />

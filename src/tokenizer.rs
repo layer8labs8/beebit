@@ -593,6 +593,14 @@ impl BpeTokenizer {
         out
     }
 
+    /// Whether `text` begins with a control token, which `encode` never joins to what is before it.
+    pub fn starts_with_control(&self, text: &str) -> bool {
+        match self.spm {
+            Some(ref spm) => text.chars().next().and_then(|c| spm.specials.get(&c)).is_some_and(|l| l.iter().any(|(p, _)| text.starts_with(p.as_str()))),
+            None => self.special_tokens.iter().any(|(p, _)| !p.is_empty() && text.starts_with(p.as_str())),
+        }
+    }
+
     fn encode_piece(&self, piece: &str, out: &mut Vec<u32>) {
         if piece.is_empty() {
             return;

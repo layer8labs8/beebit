@@ -2007,7 +2007,7 @@ pub(crate) fn prepare_prompt_ids(
     formatted_prompt: &str,
     is_chat: bool,
 ) -> Result<Vec<u32>, String> {
-    let mut prompt_ids = st.tokenizer.encode(formatted_prompt);
+    let mut prompt_ids = if is_chat { encode_chat(st, formatted_prompt) } else { st.tokenizer.encode(formatted_prompt) };
     if !is_chat && st.tokenizer.add_bos_token {
         if let Some(bos) = st.tokenizer.bos_token_id {
             if prompt_ids.first().copied() != Some(bos) {
@@ -2026,7 +2026,15 @@ pub(crate) fn prepare_prompt_ids(
             st.engine.cfg.max_seq_len
         ));
     }
+    if is_chat {
+        st.radix_kv.said.start(formatted_prompt, &prompt_ids);
+    }
     Ok(prompt_ids)
+}
+
+/// Tokens of a chat prompt; earlier replies keep the tokens the model wrote them with.
+fn encode_chat(st: &ServerState, formatted: &str) -> Vec<u32> {
+    st.radix_kv.said.encode(formatted, |t| st.tokenizer.starts_with_control(t), |t| st.tokenizer.encode(t))
 }
 
 /// Architecture and size label of a local model, from the first 64 KiB of its file.
@@ -2102,7 +2110,7 @@ pub(crate) fn prepare_chat_prompt_ids(
         }
         formatted
     };
-    let len = |st: &ServerState, msgs: &[(String, String)]| st.tokenizer.encode(&render(st, msgs)).len();
+    let len = |st: &ServerState, msgs: &[(String, String)]| encode_chat(st, &render(st, msgs)).len();
     let full = len(st, messages);
     st.grow_context(true, |n| full <= budget(n));
     let ctx = st.engine.cfg.max_seq_len;
@@ -2420,6 +2428,9 @@ where
         }
     }
     drop(_burst);
+    if !stopped_by_seq {
+        st.radix_kv.said.finish(&full_text, &history);
+    }
 
     let tg_secs = t_tg.elapsed().as_secs_f64();
     let tok_s = if tg_secs > 0.0 {
@@ -2437,6 +2448,9 @@ where
         let fed = pos.min(history.len());
         st.engine.sync_kv_range_from_gpu(&mut st.kv, prompt_ids.len(), fed);
         st.radix_kv.store_prefix(&history[..fed], prompt_ids.len(), &st.kv);
+        if recurrent && fed == pos {
+            st.kv.save_recurrent(&history[..fed]);
+        }
     }
 
     let rss_end = process_rss_bytes();

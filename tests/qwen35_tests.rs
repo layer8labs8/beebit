@@ -571,6 +571,18 @@ fn qwen35_resumes_from_saved_state() {
         let want = decode(&mut eng.new_kv_cache(), &next, 0);
         assert!(got == want, "resumed logits differ from a full run");
     }
+    // Saved after the reply too: a prompt that repeats the reply goes on from there, a retry of the
+    // question from the earlier place, and after that the later one is gone (overwritten).
+    kv.save_recurrent(&next);
+    let mut third = next.clone();
+    third.extend(ids(60..66));
+    for _ in 0..2 {
+        assert_eq!(kv.resume_recurrent(&third), next.len());
+        let got = decode(&mut kv, &third[next.len()..], next.len());
+        assert!(got == decode(&mut eng.new_kv_cache(), &third, 0), "resumed after the reply: other logits");
+    }
+    assert_eq!(kv.resume_recurrent(&next), 10);
+    assert_eq!(kv.resume_recurrent(&third), 10, "the later state must go when the earlier one is used");
     let mut other = next.clone();
     other[4] ^= 1;
     assert_eq!(kv.resume_recurrent(&other), 0);

@@ -37,7 +37,51 @@ pub struct RadixCacheStats {
     pub stored_blocks: usize,
 }
 
+/// How many chats [`SaidTexts`] remembers.
+const MAX_SAID: usize = 8;
+
+/// The tokens the last chats really ran with. A model often splits its own words into other tokens
+/// than the tokenizer would (most often outside English), so a reply turned back into tokens would
+/// not match the cache, and the model would read it again.
+#[derive(Default)]
+pub struct SaidTexts {
+    said: VecDeque<(String, Vec<u32>)>,
+    /// The prompt being answered.
+    prompt: (String, Vec<u32>),
+}
+
+impl SaidTexts {
+    /// Tokens of `text`: those of the longest remembered chat it goes on from, then `encode` of the
+    /// rest. The rest must begin with a control token (`is_control`), so no word spans the joint.
+    pub fn encode(&self, text: &str, is_control: impl Fn(&str) -> bool, encode: impl Fn(&str) -> Vec<u32>) -> Vec<u32> {
+        let known = self.said.iter().filter(|(t, _)| text.starts_with(t.as_str()) && is_control(&text[t.len()..]));
+        match known.max_by_key(|(t, _)| t.len()) {
+            Some((t, ids)) => [ids.as_slice(), &encode(&text[t.len()..])].concat(),
+            None => encode(text),
+        }
+    }
+
+    pub fn start(&mut self, prompt: &str, ids: &[u32]) {
+        self.prompt = (prompt.to_string(), ids.to_vec());
+    }
+
+    /// `ids` are the prompt given to `start` and the reply `text`.
+    pub fn finish(&mut self, text: &str, ids: &[u32]) {
+        let (mut all, prompt_ids) = std::mem::take(&mut self.prompt);
+        if prompt_ids.is_empty() || !ids.starts_with(&prompt_ids) {
+            return;
+        }
+        all.push_str(text);
+        self.said.retain(|(t, _)| *t != all);
+        if self.said.len() == MAX_SAID {
+            self.said.pop_front();
+        }
+        self.said.push_back((all, ids.to_vec()));
+    }
+}
+
 pub struct RadixKvCache {
+    pub said: SaidTexts,
     arena_file: Option<File>,
     /// Hash of the block in every record of the arena, in file order (0 = empty). All records have the same size.
     slots: Vec<u128>,
@@ -97,6 +141,7 @@ impl RadixKvCache {
         }
 
         Self {
+            said: SaidTexts::default(),
             arena_file,
             next_slot: next_slot(&slots, max_slots),
             slots,
@@ -483,9 +528,43 @@ fn chain_hash_block(prev: u128, block: &[u32]) -> u128 {
 mod tests {
     use super::*;
 
+    /// The next question of a chat gets the tokens the model wrote, not those of the text.
+    #[test]
+    fn a_reply_keeps_its_own_tokens() {
+        let encode = |t: &str| t.bytes().map(u32::from).collect::<Vec<u32>>();
+        let control = |t: &str| t.starts_with('|');
+        let mut s = SaidTexts::default();
+        let ask = |s: &SaidTexts, t: &str| s.encode(t, control, encode);
+        assert_eq!(ask(&s, "|a|"), encode("|a|"));
+        s.start("|a|", &encode("|a|"));
+        let ran = [encode("|a|"), vec![900, 901]].concat(); // "word" in two tokens of its own
+        s.finish("word", &ran);
+        assert_eq!(ask(&s, "|a|word|b|"), [ran.clone(), encode("|b|")].concat());
+        assert_eq!(ask(&s, "|a|words|b|"), encode("|a|words|b|"), "another reply");
+        assert_eq!(ask(&s, "|x|word|b|"), encode("|x|word|b|"), "another chat");
+        // The second turn builds on the first; asking the first question again still finds it.
+        let p2 = ask(&s, "|a|word|b|");
+        s.start("|a|word|b|", &p2);
+        let ran2 = [p2, vec![902]].concat();
+        s.finish("ok", &ran2);
+        assert_eq!(ask(&s, "|a|word|b|ok|c|"), [ran2, encode("|c|")].concat());
+        assert_eq!(ask(&s, "|a|word|z|"), [ran, encode("|z|")].concat());
+        // A reply to a prompt that was not announced, or to another one, is not remembered.
+        s.finish("ok", &[1, 2]);
+        s.start("|q|", &encode("|q|"));
+        s.finish("ok", &[1, 2]);
+        assert_eq!(ask(&s, "|q|ok|"), encode("|q|ok|"));
+        for i in 0..20u32 {
+            s.start("|n|", &[7]);
+            s.finish(&i.to_string(), &[7, i]);
+        }
+        assert_eq!(s.said.len(), MAX_SAID);
+    }
+
     /// One layer, 4 values per token; the RAM part holds one block, so reads come from the file.
     fn tiny_cache((file, slots, disk_index): Arena, max_slots: usize) -> RadixKvCache {
         RadixKvCache {
+            said: SaidTexts::default(),
             arena_file: Some(file),
             next_slot: next_slot(&slots, max_slots),
             slots,

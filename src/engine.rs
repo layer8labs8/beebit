@@ -1084,8 +1084,9 @@ pub struct KvCache {
     /// Gated DeltaNet state of every recurrent layer (empty for other models), at `rs_off[l]`.
     pub rs: Vec<f32>,
     pub rs_off: Vec<usize>,
-    /// Copy of `rs` after a prefix of the current sequence (the tokens of that prefix).
-    rs_snap: Option<(Vec<u32>, Vec<f32>)>,
+    /// Copies of `rs` after prefixes of the current sequence, with the tokens of each prefix: the
+    /// last two places saved, shortest first (before a reply, and after it).
+    rs_snaps: Vec<(Vec<u32>, Vec<f32>)>,
 }
 
 impl KvCache {
@@ -1127,7 +1128,7 @@ impl KvCache {
             vs: vec![0.0f32; q8_len / KV_Q8_GROUP],
             rs: vec![0.0f32; rs_total],
             rs_off,
-            rs_snap: None,
+            rs_snaps: Vec::new(),
         }
     }
 
@@ -1143,7 +1144,7 @@ impl KvCache {
     pub fn reset_recurrent(&mut self) {
         self.rs.fill(0.0);
         // Positions from 0 on are about to be overwritten, so the saved prefix is gone too.
-        self.rs_snap = None;
+        self.rs_snaps.clear();
     }
 
     /// Remembers the recurrent state reached after exactly `tokens`, so that a later prompt that
@@ -1152,25 +1153,27 @@ impl KvCache {
         if self.rs.is_empty() {
             return;
         }
-        let (mut t, mut rs) = self.rs_snap.take().unwrap_or_default();
+        self.rs_snaps.retain(|(t, _)| t.len() < tokens.len() && tokens.starts_with(t));
+        let (mut t, mut rs) = if self.rs_snaps.len() == 2 { self.rs_snaps.remove(0) } else { Default::default() };
         t.clear();
         t.extend_from_slice(tokens);
         rs.clear();
         rs.extend_from_slice(&self.rs);
-        self.rs_snap = Some((t, rs));
+        self.rs_snaps.push((t, rs));
     }
 
-    /// Restores the saved state when `prompt` starts with its tokens and has at least one more.
-    /// Returns how many tokens need no prefill (0 = start over). K/V of those positions is still
-    /// in place: every sequence that restarts at position 0 drops the saved state.
+    /// Restores the longest saved state whose tokens `prompt` starts with, when it has at least one
+    /// more. Returns how many tokens need no prefill (0 = start over). K/V of those positions is
+    /// still in place: every sequence that restarts at position 0 drops the saved states, and one
+    /// that restarts at an earlier save drops the later one, whose positions it overwrites.
     pub fn resume_recurrent(&mut self, prompt: &[u32]) -> usize {
-        match &self.rs_snap {
-            Some((t, rs)) if t.len() < prompt.len() && prompt.starts_with(t) => {
-                self.rs.copy_from_slice(rs);
-                t.len()
-            }
-            _ => 0,
-        }
+        let Some(i) = self.rs_snaps.iter().rposition(|(t, _)| t.len() < prompt.len() && prompt.starts_with(t)) else {
+            return 0;
+        };
+        self.rs_snaps.truncate(i + 1);
+        let (t, rs) = &self.rs_snaps[i];
+        self.rs.copy_from_slice(rs);
+        t.len()
     }
 
     #[inline]

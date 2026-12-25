@@ -185,7 +185,7 @@ For licensing: **layer8labs8@gmail.com**
 ## Star history
 
 <p align="center">
-  <a href="https://www.star-history.com/layer8labs8/beebit">
+  <a href="https://www.star-history.com/#layer8labs8/beebit&Date">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=layer8labs8/beebit&type=Date&theme=dark" />
       <img src="https://api.star-history.com/svg?repos=layer8labs8/beebit&type=Date" width="700" alt="BeeBit star history" />

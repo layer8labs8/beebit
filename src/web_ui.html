@@ -1168,8 +1168,10 @@ function saveTabs() {
 function saveChats() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state.chats.slice(0, 40)));
-  } catch (_) {
-    showNote('The browser has no room left to save chats. Delete old chats to keep new ones.');
+  } catch (e) {
+    showNote(e && e.name === 'QuotaExceededError'
+      ? 'The browser has no room left to save chats. Delete old chats to keep new ones.'
+      : `This browser blocks saving, so chats are lost when the window closes. To keep them, allow cookies for ${location.hostname} in the browser settings.`);
   }
 }
 function activeChat() {

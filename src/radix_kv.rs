@@ -216,6 +216,7 @@ impl RadixKvCache {
         let total_elems = self.elems_per_block;
         let expected_bytes = total_elems * 4; // K + V u16 bytes
         let mut file_cursor: Option<u64> = None;
+        let mut ram_hits = Vec::new();
 
         for (b_idx, &h) in hashes.iter().enumerate() {
             let pos_start = b_idx * KV_BLOCK_TOKENS;
@@ -225,6 +226,7 @@ impl RadixKvCache {
 
             let blk_arc: Option<Arc<CachedBlock>> = if let Some(blk) = self.ram_blocks.get(&h) {
                 stats.ram_hits += 1;
+                ram_hits.push(h);
                 Some(Arc::clone(blk))
             } else if let Some(&payload_off) = self.disk_index.get(&h) {
                 let loaded = self.read_arena_block(payload_off, total_elems, expected_bytes, &mut file_cursor);
@@ -254,6 +256,10 @@ impl RadixKvCache {
                 src_off += n;
             }
             stats.matched_tokens = pos_start + KV_BLOCK_TOKENS;
+        }
+        // Touch from last block back to first so the shared prefix at the start stays in RAM longest.
+        for h in ram_hits.into_iter().rev() {
+            self.touch_ram_lru(h);
         }
         stats
     }
@@ -377,8 +383,17 @@ impl RadixKvCache {
         Some(CachedBlock { kv_f16 })
     }
 
+    fn touch_ram_lru(&mut self, h: u128) {
+        if self.lru.back() == Some(&h) || !self.ram_blocks.contains_key(&h) {
+            return;
+        }
+        self.lru.retain(|&k| k != h);
+        self.lru.push_back(h);
+    }
+
     fn insert_ram_lru(&mut self, h: u128, blk: Arc<CachedBlock>) {
         if self.ram_blocks.contains_key(&h) {
+            self.touch_ram_lru(h);
             return;
         }
         while self.ram_blocks.len() >= self.max_ram_blocks {
@@ -688,5 +703,111 @@ mod tests {
         assert!(again.is_ok(), "arena still locked: {:?}", again.err());
         drop(again);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ram_lru_promotes_hits_instead_of_evicting_fifo() {
+        let mut cache = RadixKvCache {
+            said: SaidTexts::default(),
+            arena_file: None,
+            next_slot: 0,
+            slots: Vec::new(),
+            max_slots: 0,
+            disk_index: HashMap::new(),
+            model_sig: 7,
+            num_layers: 1,
+            kv_dim: 4,
+            elems_per_block: 64,
+            max_ram_blocks: 2,
+            ram_blocks: HashMap::new(),
+            lru: VecDeque::new(),
+            disabled: false,
+        };
+        let cfg = ModelConfig {
+            arch: String::new(),
+            hidden_size: 4,
+            intermediate_size: 4,
+            num_layers: 1,
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 4,
+            q_dim: 4,
+            kv_dim: 4,
+            vocab_size: 256,
+            rms_eps: 1e-5,
+            rope_theta: 10000.0,
+            max_seq_len: 32,
+            train_ctx: 32,
+            kv_q8: false,
+            is_relu2: false,
+            gelu: false,
+            embed_scale: 1.0,
+            attn_scale: 0.5,
+            swa_window: 0,
+            swa_period: 0,
+            rope_theta_swa: 10000.0,
+            rope_linear_scale: 1.0,
+            rope_n_rot: 4,
+            rope_mscale: 1.0,
+            rope_orig_ctx: 0,
+            rope_yarn: None,
+            attn_temp_scale: 0.0,
+            attn_temp_floor: 0,
+            layer_dims: vec![crate::engine::LayerDims {
+                num_heads: 1,
+                num_kv_heads: 1,
+                head_dim: 4,
+                ffn: 4,
+                kv_src: 0,
+                recurrent: false,
+            }],
+            swa_layers: Vec::new(),
+            rope_n_rot_swa: 0,
+            v_norm: false,
+            final_softcap: 0.0,
+            logit_scale: 1.0,
+            ple_dim: 0,
+            gdn: None,
+            qwen4: None,
+            turbo_q4: false,
+            attn_out_gate: false,
+            embed_norm: false,
+            rope_swa_only: false,
+            post_norm_eps: 1e-5,
+        };
+        let mut kv = KvCache::new(&cfg);
+
+        // Two-block prefix (32 tokens + 1 trailing token) and an unrelated block.
+        let tok_ab: Vec<u32> = (0..33).collect();
+        let tok_a: Vec<u32> = (0..17).collect();
+        let tok_c: Vec<u32> = (200..217).collect();
+        let ab_hashes = cache.block_hashes(&tok_ab);
+        let (h_a, h_b) = (ab_hashes[0], ab_hashes[1]);
+        let h_c = cache.block_hashes(&tok_c)[0];
+
+        // Fill capacity with A (block 0, oldest) then B (block 1, newest).
+        cache.insert_ram_lru(h_a, Arc::new(CachedBlock { kv_f16: vec![1u16; 128] }));
+        cache.insert_ram_lru(h_b, Arc::new(CachedBlock { kv_f16: vec![2u16; 128] }));
+
+        // Restoring the 2-block prefix touches B then A, keeping the start block A longest.
+        let stats = cache.restore_prefix(&tok_ab, &mut kv);
+        assert_eq!(stats.ram_hits, 2);
+
+        // Inserting C must evict B, keeping A (start of the chat).
+        cache.insert_ram_lru(h_c, Arc::new(CachedBlock { kv_f16: vec![3u16; 128] }));
+        assert!(cache.ram_blocks.contains_key(&h_a), "start block A was evicted instead of block B");
+        assert!(!cache.ram_blocks.contains_key(&h_b), "later block B should have been evicted");
+        assert!(cache.ram_blocks.contains_key(&h_c));
+
+        // Single-block hit also promotes A over C.
+        let stats = cache.restore_prefix(&tok_a, &mut kv);
+        assert_eq!(stats.ram_hits, 1);
+        cache.insert_ram_lru(h_b, Arc::new(CachedBlock { kv_f16: vec![2u16; 128] }));
+        assert!(cache.ram_blocks.contains_key(&h_a), "hot block A was evicted instead of LRU block C");
+        assert!(!cache.ram_blocks.contains_key(&h_c), "cold block C should have been evicted");
+
+        // Evicted hashes must not be re-inserted into lru.
+        cache.touch_ram_lru(h_c);
+        assert!(!cache.lru.contains(&h_c));
     }
 }

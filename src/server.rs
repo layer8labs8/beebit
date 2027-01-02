@@ -895,6 +895,64 @@ fn serve_connection(stream: TcpStream, shared: Arc<Server>, phone_code: Option<&
     res
 }
 
+struct ParsedHeaders {
+    content_length: usize,
+    host: Option<String>,
+    origin: Option<String>,
+    auth: Option<String>,
+}
+
+const LONG_HEAD: &str = "431 Request Header Fields Too Large";
+
+fn parse_http_headers(
+    mut next_line: impl FnMut() -> std::io::Result<Option<String>>,
+) -> std::io::Result<Result<ParsedHeaders, (&'static str, &'static str)>> {
+    let mut content_length: Option<usize> = None;
+    let mut header_count = 0usize;
+    let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut auth: Option<String> = None;
+    loop {
+        let Some(line) = next_line()? else {
+            return Ok(Err((LONG_HEAD, "HTTP headers too long")));
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        header_count += 1;
+        if header_count > 128 {
+            return Ok(Err(("400 Bad Request", "Too many HTTP headers")));
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let val = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                if content_length.is_some() {
+                    return Ok(Err(("400 Bad Request", "Duplicate Content-Length header")));
+                }
+                match val.parse::<usize>() {
+                    Ok(n) => content_length = Some(n),
+                    Err(_) => return Ok(Err(("400 Bad Request", "Invalid Content-Length header"))),
+                }
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                if val.to_ascii_lowercase().contains("chunked") {
+                    return Ok(Err(("411 Length Required", "Chunked Transfer-Encoding is not supported")));
+                }
+            } else if k.eq_ignore_ascii_case("host") {
+                if host.is_some() {
+                    return Ok(Err(("400 Bad Request", "Duplicate Host header")));
+                }
+                host = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin = Some(val.to_string());
+            } else if k.eq_ignore_ascii_case("authorization") {
+                auth = Some(val.to_string());
+            }
+        }
+    }
+    Ok(Ok(ParsedHeaders { content_length: content_length.unwrap_or(0), host, origin, auth }))
+}
+
 /// `phone_code` is set for connections that came in through [`PhoneAccess`]: they must bring that
 /// code (or the `--api-key`) and never count as this computer, whatever address they come from.
 fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option<&str>) -> std::io::Result<()> {
@@ -912,7 +970,6 @@ fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option
         head_left -= reader.by_ref().take(head_left).read_line(&mut line)? as u64;
         Ok((head_left > 0).then_some(line))
     };
-    const LONG_HEAD: &str = "431 Request Header Fields Too Large";
     let Some(req_line) = next_line(&mut reader)? else {
         return write_json_error(&mut stream, LONG_HEAD, "Request line too long", None);
     };
@@ -927,53 +984,14 @@ fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option
     let path = parts[1].split('?').next().unwrap_or("/");
     let is_http_1_1 = parts.get(2).is_some_and(|v| v.eq_ignore_ascii_case("HTTP/1.1"));
 
-    let mut content_length = 0usize;
-    let mut header_count = 0usize;
-    let mut host_header: Option<String> = None;
-    let mut origin_header: Option<String> = None;
-    let mut auth_header: Option<String> = None;
-    loop {
-        let Some(line) = next_line(&mut reader)? else {
-            return write_json_error(&mut stream, LONG_HEAD, "HTTP headers too long", None);
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        header_count += 1;
-        if header_count > 128 {
-            return write_json_error(&mut stream, "400 Bad Request", "Too many HTTP headers", None);
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                match v.trim().parse::<usize>() {
-                    Ok(n) => content_length = n,
-                    Err(_) => {
-                        return write_json_error(
-                            &mut stream,
-                            "400 Bad Request",
-                            "Invalid Content-Length header",
-                            None,
-                        );
-                    }
-                }
-            } else if k.eq_ignore_ascii_case("host") {
-                if host_header.is_some() {
-                    return write_json_error(
-                        &mut stream,
-                        "400 Bad Request",
-                        "Duplicate Host header",
-                        None,
-                    );
-                }
-                host_header = Some(v.trim().to_string());
-            } else if k.eq_ignore_ascii_case("origin") {
-                origin_header = Some(v.trim().to_string());
-            } else if k.eq_ignore_ascii_case("authorization") {
-                auth_header = Some(v.trim().to_string());
-            }
-        }
-    }
+    let parsed = match parse_http_headers(|| next_line(&mut reader))? {
+        Ok(h) => h,
+        Err((status, msg)) => return write_json_error(&mut stream, status, msg, None),
+    };
+    let content_length = parsed.content_length;
+    let host_header = parsed.host;
+    let origin_header = parsed.origin;
+    let auth_header = parsed.auth;
 
     // Security: Enforce Host allowlist (blocks DNS rebinding on GET & POST), Origin allowlist, and API key.
     let (allowed_origins, required_api_key) = {
@@ -4157,6 +4175,26 @@ mod api_json_tests {
         skip_reasoning(&mut next);
         assert!(next.starts_with(&format!("{r}Hey.<｜end▁of▁sentence｜>")), "{next:?}");
         assert_eq!(json_output_mode(r#"{"format":"json"}"#), Some(None));
+    }
+
+    #[test]
+    fn http_headers_reject_duplicate_content_length_and_chunked() {
+        let parse = |raw: &str| {
+            let mut cursor = std::io::Cursor::new(raw);
+            parse_http_headers(|| {
+                let mut line = String::new();
+                cursor.read_line(&mut line).map(|_| Some(line))
+            })
+            .unwrap()
+        };
+
+        let h = parse("Host: localhost\r\nContent-Length: 42\r\n\r\n").ok().unwrap();
+        assert_eq!(h.content_length, 42);
+        assert_eq!(h.host.as_deref(), Some("localhost"));
+
+        assert_eq!(parse("Content-Length: 10\r\nContent-Length: 20\r\n\r\n").err().unwrap().0, "400 Bad Request");
+        assert_eq!(parse("Transfer-Encoding: gzip, chunked\r\n\r\n").err().unwrap().0, "411 Length Required");
+        assert_eq!(parse("Content-Length: abc\r\n\r\n").err().unwrap().0, "400 Bad Request");
     }
 }
 
